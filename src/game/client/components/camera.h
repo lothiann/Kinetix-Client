@@ -104,6 +104,9 @@ public:
 	int CamType() const { return m_CamType; }
 
 	void UpdateCamera();
+	bool RtFreeCamActive() const { return m_RtFreeCamActive; }
+	vec2 RtFreeCamPos() const { return m_RtFreeCamPos; }
+	void MoveRtFreeCam(vec2 Delta);
 	void ResetAutoSpecCamera();
 	bool SpectatingPlayer() const { return m_CanUseCameraInfo; }
 	bool CanUseAutoSpecCamera() const;
@@ -123,6 +126,8 @@ private:
 
 	bool m_ForceFreeview;
 	vec2 m_ForceFreeviewPos;
+	bool m_RtFreeCamActive;
+	vec2 m_RtFreeCamPos;
 	int m_GotoSwitchOffset;
 	int m_GotoTeleOffset;
 	ivec2 m_GotoSwitchLastPos;

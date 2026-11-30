@@ -612,6 +612,9 @@ void CHud::RenderTeambalanceWarning()
 
 void CHud::RenderCursor()
 {
+	if(GameClient()->m_BotNet.m_RtPfState == 1 && g_Config.m_KxRtPfMode == 3)
+		return;
+
         int CurWeapon = 0;
         vec2 TargetPos;
         float Alpha = 1.0f;

@@ -923,9 +923,8 @@ void CBotNet::RenderVectorField()
 // Clone the base world and strip everything except the local character
 // (same as the Pathfinder tab's setup: other players/entities removed so
 // the plan stays deterministic).
-static void RtPfSetupWorld(CGameWorld *pWorld, CGameWorld *pSrc, int LocalID)
+static void RtPfStripWorld(CGameWorld *pWorld, int LocalID)
 {
-	pWorld->CopyWorld(pSrc);
 	for(int Type = 0; Type < CGameWorld::NUM_ENTTYPES; Type++)
 	{
 		if(Type == CGameWorld::ENTTYPE_CHARACTER)
@@ -1010,8 +1009,10 @@ struct RtPfTailSeg
 
 void CBotNet::RtPfThreadWorker()
 {
+	const bool SharedSearch = m_RtPfAStar.Run.Algorithm <= 3;
+	CGameWorld *pBaseWorld = SharedSearch ? m_RtPfAStar.BaseWorld.get() : m_RtPfBaseWorld;
 	int LocalID = m_RtPfLocalID;
-	if(!m_RtPfBaseWorld || LocalID < 0)
+	if(!pBaseWorld || LocalID < 0)
 	{
 		m_RtPfThreadRunning.store(false);
 		return;
@@ -1019,27 +1020,38 @@ void CBotNet::RtPfThreadWorker()
 
 	// Worker owns the sim world for the whole run; RtPfThreadStop joins the
 	// thread on the main thread BEFORE deleting it, so plain new/delete is safe.
-	delete m_RtPfSimWorld;
-	m_RtPfSimWorld = new CGameWorld();
-	RtPfSetupWorld(m_RtPfSimWorld, m_RtPfBaseWorld, LocalID);
-	if(!m_RtPfSimWorld->Collision())
+	if(SharedSearch)
+	{
+		// Shared Pathfinder only simulates the local tee. Strip this
+		// isolated snapshot once, not after copying every entity per slice.
+		RtPfStripWorld(pBaseWorld, LocalID);
+	}
+	else
+	{
+		delete m_RtPfSimWorld;
+		m_RtPfSimWorld = new CGameWorld();
+		m_RtPfSimWorld->CopyWorld(pBaseWorld);
+		RtPfStripWorld(m_RtPfSimWorld, LocalID);
+	}
+	CCollision *pColl = pBaseWorld->Collision();
+	if(!pColl)
 	{
 		dbg_msg("rtpathfinder", "worker: no collision in sim world");
 		m_RtPfThreadRunning.store(false);
 		return;
 	}
 
-	const std::vector<vec2> *pFinishes = &RtPfActiveFinishTiles();
-	if(pFinishes->empty())
+	const std::vector<vec2> *pFinishes = SharedSearch ? &m_RtPfAStar.GoalTiles : &RtPfActiveFinishTiles();
+	const int InitialMode = m_RtPfRunMode;
+	if(pFinishes->empty() && InitialMode == 0)
 	{
 		dbg_msg("rtpathfinder", "worker: no finish tiles");
 		m_RtPfThreadRunning.store(false);
 		return;
 	}
 
-	CCollision *pColl = m_RtPfSimWorld->Collision();
 	float hookLength = 380.0f;
-	if(CCharacter *pBaseChar = m_RtPfBaseWorld->GetCharacterById(LocalID))
+	if(CCharacter *pBaseChar = pBaseWorld->GetCharacterById(LocalID))
 	{
 		float hl = pBaseChar->GetCore().m_Tuning.m_HookLength;
 		if(hl > 1.0f && hl < 10000.0f)
@@ -1052,7 +1064,7 @@ void CBotNet::RtPfThreadWorker()
 	PfAState cur;
 	mem_zero(&cur, sizeof(cur));
 	int curFreeze = 0;
-	int simTick = m_RtPfBaseWorld->GameTick();
+	int simTick = pBaseWorld->GameTick();
 	bool stateValid = false;
 	std::vector<RtPfChainStep> vChain; // committed ticks, for backtracking
 	std::vector<CNetObj_PlayerInput> vTried; // inputs already tried at the tick being generated
@@ -1080,13 +1092,14 @@ void CBotNet::RtPfThreadWorker()
 	// cursor or another player) instead of the finish flow field.
 	bool targetPointMode = false;
 	vec2 targetPoint(0, 0);
+	float targetStandRadius = 0.0f;
 
 	// distance guidance for scoring: the RT flow field (field mode) or
 	// straight-line distance to the nearest finish scaled like the tab's air
 	// heuristic (air mode).
 	auto fieldDist = [&](const vec2 &pos) -> float {
 		if(targetPointMode)
-			return distance(pos, targetPoint) / 16.0f;
+			return std::max(distance(pos, targetPoint) - targetStandRadius, 0.0f) / 16.0f;
 		if(guideAir)
 		{
 			float bestAir = 1e18f;
@@ -1128,6 +1141,334 @@ void CBotNet::RtPfThreadWorker()
 		vTailPath.clear();
 		vTailSegs.clear();
 	};
+
+	// Algorithms 0-3 run the SAME search the offline Pathfinder tab runs
+	// (PfRunSearch: identical A*/Beam/RHEA/BMCTS, chunk ladder, near-finish
+	// greedy walk, windowed polish). RT only adds a publisher: the verified
+	// plan is streamed into the mailbox while the Future Buffer Limit allows
+	// it. No slice horizon, no deadline, no partial-goal substitute — the
+	// search sees exactly what the offline search sees.
+	if(SharedSearch)
+	{
+		auto &Run = m_RtPfAStar.Run;
+		const int BufferLimit = m_RtPfBufferLimit;
+		const int InitialChunk = Run.ChunkSize;
+		std::vector<CNetObj_PlayerInput> vPlan; // verified inputs from the root
+		std::vector<vec2> vPlanPath;            // path[0] = root, path[m+1] = after tick m
+		std::vector<PfHookSeg> vPlanSegs;
+		size_t PlanIdx = 0;
+		size_t SegCursor = 0;
+		size_t SegPathCursor = 1; // plan path index where the next hook seg may sit
+		bool PlanReady = false;
+		int PlanStart = 0;            // first verified tick to publish (already played)
+		bool TruncatePending = false; // replace the live-prefix tail on the first chunk
+
+		// Target modes guide the search with a point flow field; finish modes
+		// keep the RT flow field built by the main thread.
+		std::vector<float> vPointFlow;
+		vec2 PointFlowTarget(0.0f, 0.0f);
+		auto fnUpdatePointFlow = [&]() {
+			if(Run.TargetValid && Run.pFlowField && !vPointFlow.empty() &&
+				Run.pFlowField == vPointFlow.data() && PointFlowTarget == Run.TargetPoint)
+				return;
+			Run.pFlowField = nullptr;
+			const int W = Run.MapWidth;
+			const int H = Run.MapHeight;
+			if(!Run.TargetValid || W <= 0 || H <= 0)
+				return;
+			auto fnWalkable = [&](int X, int Y) {
+				const int Idx = Y * W + X;
+				const int Tile = pColl->GetTileIndex(Idx);
+				const int Front = pColl->GetFrontTileIndex(Idx);
+				return (!Run.pForbiddenGrid || !Run.pForbiddenGrid[Idx]) &&
+					Tile != TILE_SOLID && Tile != TILE_NOHOOK && Tile != TILE_DEATH && Front != TILE_DEATH;
+			};
+			auto fnFreeze = [&](int X, int Y) {
+				const int Idx = Y * W + X;
+				const int Tile = pColl->GetTileIndex(Idx);
+				const int Front = pColl->GetFrontTileIndex(Idx);
+				return Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE ||
+					Front == TILE_FREEZE || Front == TILE_DFREEZE || Front == TILE_LFREEZE;
+			};
+			const vec2 Target = Run.TargetPoint;
+			const float Radius = Run.GoalRadius;
+			const int X0 = pf_clamp((int)floorf((Target.x - Radius) / 32.0f), 0, W - 1);
+			const int Y0 = pf_clamp((int)floorf((Target.y - Radius) / 32.0f), 0, H - 1);
+			const int X1 = pf_clamp((int)floorf((Target.x + Radius) / 32.0f), 0, W - 1);
+			const int Y1 = pf_clamp((int)floorf((Target.y + Radius) / 32.0f), 0, H - 1);
+			std::vector<std::pair<int, int>> vSources;
+			for(int Y = Y0; Y <= Y1; ++Y)
+				for(int X = X0; X <= X1; ++X)
+				{
+					const vec2 Nearest(std::clamp(Target.x, X * 32.0f, (X + 1) * 32.0f),
+						std::clamp(Target.y, Y * 32.0f, (Y + 1) * 32.0f));
+					if(distance(Target, Nearest) <= Radius && fnWalkable(X, Y) && (Run.FreezeSupport || !fnFreeze(X, Y)))
+						vSources.emplace_back(X, Y);
+				}
+			if(vSources.empty())
+				return;
+			vPointFlow.resize((size_t)W * H);
+			auto fnCancelled = [&] {
+				return m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
+					m_RtPfRebuildPending.load(std::memory_order_relaxed);
+			};
+			PfBfsFill(vPointFlow.data(), W, H, vSources, fnWalkable, fnFreeze, Run.FreezeSupport != 0, nullptr, fnCancelled);
+			if(fnCancelled())
+				return;
+			PointFlowTarget = Target;
+			Run.pFlowField = vPointFlow.data();
+		};
+		auto fnMarkSearchDone = [&]() {
+			std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+			if(!m_RtPfRebuildPending.load(std::memory_order_relaxed))
+				m_RtPfSearchDone.store(true, std::memory_order_relaxed);
+		};
+		while(!m_RtPfThreadCancel.load(std::memory_order_relaxed))
+		{
+			bool Reanchor = false;
+			{
+				std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+				if(m_RtPfRebuildPending.load(std::memory_order_relaxed))
+				{
+					m_RtPfRebuildPending.store(false, std::memory_order_relaxed);
+					Reanchor = true;
+				}
+			}
+			if(Reanchor)
+			{
+				PlanReady = false;
+				vPlan.clear();
+				vPlanPath.clear();
+				vPlanSegs.clear();
+				PlanIdx = 0;
+				SegCursor = 0;
+				SegPathCursor = 1;
+				PlanStart = 0;
+				TruncatePending = false;
+				{
+					// drop the previous root's live preview
+					std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+					m_RtPfPreviewPath.clear();
+				}
+				cur = m_RtPfRebuildCore;
+				curFreeze = m_RtPfRebuildFreeze;
+				simTick = m_RtPfAnchorTick;
+				Run.TargetPoint = m_RtPfTargetPoint;
+				Run.TargetValid = InitialMode != 0 && m_RtPfTargetValid;
+				if(InitialMode != 0)
+					fnUpdatePointFlow();
+				if(InitialMode != 0 && !Run.TargetValid)
+					continue;
+				Run.RootCore = cur;
+				Run.RootFreeze = curFreeze;
+				Run.RootJumpedTotal = cur.JumpedTotal;
+				Run.SimStartTick = simTick;
+				Run.GoalIdx = -1;
+				Run.ChunkSize = InitialChunk;
+				PfChunkResult Refined;
+				const bool Found = PfRunSearch(Run, Refined);
+				if(m_RtPfThreadCancel.load(std::memory_order_relaxed))
+					break;
+				if(m_RtPfRebuildPending.load(std::memory_order_relaxed))
+					continue; // a fresh root arrived while the search ran
+				if(!Found || Run.GoalIdx < 0)
+				{
+					fnMarkSearchDone();
+					dbg_msg("rtpathfinder", "RT search found no path from the current root");
+					continue;
+				}
+				if(!Refined.inputs.empty())
+				{
+					vPlan = std::move(Refined.inputs);
+					vPlanPath = std::move(Refined.traj);
+					vPlanSegs = std::move(Refined.hookSegs);
+				}
+				else
+				{
+					// Same reconstruction the offline Pathfinder tab runs
+					// (PfAStarReconstruct): chunk edges carry their stored
+					// per-tick trajectory, 1-tick edges become exact chords,
+					// frozen fast-forwards carry their cached inputs.
+					PfBuildNodeInputs(*Run.pSearch, Run.GoalIdx, vPlan);
+					PfBuildNodePath(*Run.pSearch, Run.GoalIdx, vPlanPath, vPlanSegs);
+				}
+				if(vPlan.empty())
+				{
+					fnMarkSearchDone();
+					dbg_msg("rtpathfinder", "RT search produced no playable inputs");
+					continue;
+				}
+				if(vPlanPath.size() != vPlan.size() + 1)
+				{
+					// Defensive: playback and reconstruct index the path per
+					// input, so never publish a misaligned plan.
+					const size_t n = pf_min(vPlan.size(), vPlanPath.empty() ? (size_t)0 : vPlanPath.size() - 1);
+					if(n == 0)
+					{
+						fnMarkSearchDone();
+						dbg_msg("rtpathfinder", "RT plan path is not aligned with its inputs");
+						continue;
+					}
+					vPlan.resize(n);
+					vPlanPath.resize(n + 1);
+				}
+				// The live prefix may already be on the tee: publish the
+				// verified plan from the played tick on, replacing the
+				// unplayed tail with the verified one.
+				{
+					std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+					PlanStart = pf_clamp(m_RtPfPlayIdx, 0, (int)vPlan.size());
+					bool Matches = true;
+					for(int i = 0; i < PlanStart && i < (int)m_RtPfInputs.size(); i++)
+					{
+						const CNetObj_PlayerInput &A = m_RtPfInputs[i];
+						const CNetObj_PlayerInput &B = vPlan[i];
+						if(A.m_Direction != B.m_Direction || A.m_Jump != B.m_Jump || A.m_Hook != B.m_Hook ||
+							A.m_TargetX != B.m_TargetX || A.m_TargetY != B.m_TargetY)
+						{
+							Matches = false;
+							break;
+						}
+					}
+					if(!Matches)
+						PlanStart = -1;
+				}
+				if(PlanStart < 0)
+				{
+					// The tee already took another branch: let it finish, the
+					// underrun path re-anchors at the live position.
+					fnMarkSearchDone();
+					continue;
+				}
+				PlanIdx = (size_t)PlanStart;
+				TruncatePending = PlanStart > 0;
+				PlanReady = true;
+				dbg_msg("rtpathfinder", "plan ready: %d ticks (algorithm %d, chunk %d)",
+					(int)vPlan.size(), Run.Algorithm, Run.ChunkSize);
+				continue;
+			}
+
+			if(!PlanReady)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				continue;
+			}
+
+			int Occupancy = 0;
+			bool Truncating = false;
+			bool PlanAbort = false;
+			{
+				std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+				if(m_RtPfRebuildPending.load(std::memory_order_relaxed))
+					continue;
+				if(TruncatePending)
+				{
+					// The tee may have played a few more live-prefix ticks while
+					// the search was finishing. Continue only when they agree
+					// with the verified plan; otherwise the branches diverged.
+					const int NowPlayed = pf_clamp(m_RtPfPlayIdx, 0, (int)vPlan.size());
+					bool Agree = true;
+					const int CmpTo = pf_min(NowPlayed, (int)m_RtPfInputs.size());
+					for(int i = PlanStart; i < CmpTo; i++)
+					{
+						const CNetObj_PlayerInput &A = m_RtPfInputs[i];
+						const CNetObj_PlayerInput &B = vPlan[i];
+						if(A.m_Direction != B.m_Direction || A.m_Jump != B.m_Jump || A.m_Hook != B.m_Hook ||
+							A.m_TargetX != B.m_TargetX || A.m_TargetY != B.m_TargetY)
+						{
+							Agree = false;
+							break;
+						}
+					}
+					if(!Agree)
+					{
+						m_RtPfOutInputs.clear();
+						m_RtPfOutPath.clear();
+						m_RtPfOutSegs.clear();
+						m_RtPfOutValid = false;
+						m_RtPfOutTruncateTo = -1;
+						PlanAbort = true;
+					}
+					else
+					{
+						PlanStart = NowPlayed;
+						PlanIdx = (size_t)PlanStart;
+						m_RtPfOutTruncateTo = PlanStart;
+						Truncating = true;
+					}
+					TruncatePending = false;
+				}
+				Occupancy = (int)m_RtPfInputs.size() - m_RtPfPlayIdx + (int)m_RtPfOutInputs.size();
+				if(Truncating)
+					Occupancy = (int)m_RtPfOutInputs.size(); // the unplayed tail is replaced
+			}
+			if(PlanAbort)
+			{
+				// Let the tee finish its prefix; the underrun path re-anchors.
+				fnMarkSearchDone();
+				PlanReady = false;
+				continue;
+			}
+			if(Occupancy < 0)
+				Occupancy = 0;
+			const int Left = (int)vPlan.size() - (int)PlanIdx;
+			if(Left <= 0)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				continue;
+			}
+			const int Space = BufferLimit > 0 ? BufferLimit - Occupancy : Left;
+			if(Space <= 0)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				continue;
+			}
+			const int N = pf_min(Space, Left);
+			{
+				std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+				if(m_RtPfRebuildPending.load(std::memory_order_relaxed))
+					continue;
+				const int Base = (int)m_RtPfOutInputs.size();
+				m_RtPfOutInputs.insert(m_RtPfOutInputs.end(), vPlan.begin() + PlanIdx, vPlan.begin() + PlanIdx + N);
+				m_RtPfOutPath.insert(m_RtPfOutPath.end(), vPlanPath.begin() + PlanIdx + 1, vPlanPath.begin() + PlanIdx + N + 1);
+				// Hook segments are ordered along the plan; map each one to
+				// the plan tick that reaches its tee position. The cursor
+				// keeps duplicate tee positions (hook fire while standing)
+				// monotonic across slices.
+				while(SegCursor < vPlanSegs.size())
+				{
+					int PathIdx = -1;
+					const int SearchFrom = pf_max(pf_max(1, (int)PlanIdx), (int)SegPathCursor);
+					for(int I = SearchFrom; I <= (int)PlanIdx + N; I++)
+					{
+						if(vPlanPath[I] == vPlanSegs[SegCursor].teePos)
+						{
+							PathIdx = I;
+							break;
+						}
+					}
+					if(PathIdx < 0)
+						break;
+					m_RtPfOutSegs.push_back({vPlanSegs[SegCursor].teePos, vPlanSegs[SegCursor].hookPos,
+						Base + (PathIdx - 1 - (int)PlanIdx)});
+					SegPathCursor = (size_t)PathIdx + 1;
+					SegCursor++;
+				}
+				m_RtPfOutValid = true;
+			}
+			PlanIdx += N;
+			if(PlanIdx >= vPlan.size())
+			{
+				// The whole verified plan is in the buffer. Nothing more to
+				// publish until the tee consumes it or a rebuild re-anchors.
+				std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+				if(!m_RtPfRebuildPending.load(std::memory_order_relaxed))
+					m_RtPfSearchDone.store(true, std::memory_order_relaxed);
+			}
+		}
+		m_RtPfThreadRunning.store(false);
+		return;
+	}
 
 	// DFS escape from a dead end: undo committed ticks down to the last
 	// choice step, restore the state from it and return (vTried then bans
@@ -1209,7 +1550,7 @@ void CBotNet::RtPfThreadWorker()
 
 	while(!m_RtPfThreadCancel.load(std::memory_order_relaxed))
 	{
-		int futureTicks = g_Config.m_KxRtPfFutureLimit ? pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 150) : 4096; // limit off: effectively unbounded (the solver caps itself)
+		int futureTicks = g_Config.m_KxRtPfFutureLimit ? pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 300) : 4096; // uncapped by UI; worker still yields at its internal safety ceiling
 		bool reanchor = false;
 		int unplayed = 0;
 		{
@@ -1332,7 +1673,7 @@ void CBotNet::RtPfThreadWorker()
 		// ── Goal: the plan reached a finish tile — nothing left to generate.
 		// The committed tail still plays out; the main thread stops the run
 		// when the LIVE tee arrives at a finish.
-		if(RtPfIsAtFinishPos(cur.Pos))
+		if(g_Config.m_KxRtPfMode == 0 && RtPfIsAtFinishPos(cur.Pos))
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			continue;
@@ -1404,21 +1745,17 @@ void CBotNet::RtPfThreadWorker()
 		// counter is low (setup moves, lateral crawls — net movement away from
 		// the stall anchor resets it); a stalled-out tick is a dead end and the
 		// DFS backtrack explores other branches.
-		const int TargetMode = pf_clamp(g_Config.m_KxRtPfMode, 0, 2);
+		const int TargetMode = pf_clamp(g_Config.m_KxRtPfMode, 0, 3);
 		targetPointMode = false;
-		if(TargetMode == 1)
+		targetStandRadius = (TargetMode == 2 || TargetMode == 3) ? (float)g_Config.m_KxRtPfStandRadius : 0.0f;
+		if(TargetMode != 0)
 		{
-			targetPoint = GameClient()->m_Controls.m_aMousePos[g_Config.m_ClDummy];
+			std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
+			targetPoint = m_RtPfTargetValid ? m_RtPfTargetPoint : cur.Pos;
 			targetPointMode = true;
-		}
-		else if(TargetMode == 2)
-		{
-			const int WantId = g_Config.m_KxRtPfTargetId;
-			if(WantId >= 0 && WantId < MAX_CLIENTS && WantId != LocalID &&
-				GameClient()->m_Snap.m_aCharacters[WantId].m_Active)
+			if(TargetMode == 2 && !m_RtPfTargetValid)
 			{
-				targetPoint = GameClient()->m_aClients[WantId].m_Predicted.m_Pos;
-				targetPointMode = true;
+				targetStandRadius = 0.0f;
 			}
 		}
 		CCharacter *pBot = RtPfPlaceBot(m_RtPfSimWorld, m_RtPfBaseWorld, LocalID, cur, curFreeze, simTick);
@@ -1432,7 +1769,19 @@ void CBotNet::RtPfThreadWorker()
 		CNetObj_PlayerInput aCands[128];
 		int nCands = 0;
 		bool singleTick = false;
-		if(!qPlan.empty())
+		const bool AtPointGoal = targetPointMode && distance(cur.Pos, targetPoint) <= targetStandRadius;
+		if(AtPointGoal)
+		{
+			qPlan.clear();
+			mem_zero(&aCands[0], sizeof(aCands[0]));
+			aCands[0].m_Direction = cur.Vel.x > 0.5f ? -1 : cur.Vel.x < -0.5f ? 1 : 0;
+			const vec2 Aim = targetPoint - cur.Pos;
+			aCands[0].m_TargetX = (int)Aim.x;
+			aCands[0].m_TargetY = (int)Aim.y;
+			nCands = 1;
+			singleTick = true;
+		}
+		else if(!qPlan.empty())
 		{
 			aCands[0] = qPlan.front();
 			qPlan.erase(qPlan.begin());
@@ -1459,7 +1808,7 @@ void CBotNet::RtPfThreadWorker()
 				if(targetPointMode)
 				{
 					const vec2 Delta = targetPoint - Pos;
-					return length(Delta) > 0.01f ? normalize(Delta) : vec2(0, 0);
+					return length(Delta) > targetStandRadius ? normalize(Delta) : vec2(0, 0);
 				}
 				if(guideAir)
 				{
@@ -1490,7 +1839,10 @@ void CBotNet::RtPfThreadWorker()
 			bool BestSeqSafe = false;
 			std::vector<CNetObj_PlayerInput> vBestSeq;
 			const auto SearchStart = std::chrono::steady_clock::now();
-			const int BudgetMs = pf_clamp(g_Config.m_KxRtPfBudgetMs, 0, 50);
+			const int ConfiguredBudgetMs = pf_clamp(g_Config.m_KxRtPfBudgetMs, 0, 50);
+			const int Perf = pf_clamp(g_Config.m_KxRtPfPerf, 1, 100);
+			const int BudgetMs = ConfiguredBudgetMs == 0 ? 0 :
+				std::max(1, ConfiguredBudgetMs * Perf / 100);
 			for(int pi = 0; pi < Population; ++pi)
 			{
 				if(BudgetMs > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - SearchStart).count() >= BudgetMs)
@@ -1569,7 +1921,7 @@ void CBotNet::RtPfThreadWorker()
 					}
 					if(pBot->m_FreezeTime > 0)
 					{
-						if(g_Config.m_KxPfFreezeSupport == 0)
+						if(g_Config.m_KxRtPfFreezeSupport == 0)
 						{
 							Died = true;
 							break;
@@ -1614,7 +1966,7 @@ void CBotNet::RtPfThreadWorker()
 		if(nCands == 0)
 		{
 			// Fallback: the original candidate fan when the sequence search finds nothing.
-			int HookAngles = PfEffortHookAngles();
+			const int HookAngles = g_Config.m_KxRtPfEffort >= 2 ? 32 : 24;
 			// KHelpersBuildCandidates works on the Helpers planner snapshot; the RT
 			// worker keeps its state as PfAState - same fields, convert explicitly.
 			KHelpersState curK;
@@ -1676,7 +2028,7 @@ void CBotNet::RtPfThreadWorker()
 			// progress — like the Pathfinder planner's windows — then commit
 			// ONLY this candidate's first tick. A queued sequence tick is
 			// already validated, so it is simulated for a single tick only.
-			const int EvalDepth = singleTick ? 1 : 12;
+			const int EvalDepth = singleTick ? 1 : pf_clamp(g_Config.m_KxRtPfChunk, 1, 32);
 			for(int t = 0; t < EvalDepth; t++)
 			{
 				CNetObj_PlayerInput in = aCands[ci];
@@ -1717,7 +2069,7 @@ void CBotNet::RtPfThreadWorker()
 
 				if(pBot->m_FreezeTime > 0)
 				{
-					if(g_Config.m_KxPfFreezeSupport == 0)
+					if(g_Config.m_KxRtPfFreezeSupport == 0)
 					{
 						died = true; // freeze support off — freeze contact rejects the candidate outright
 						break;

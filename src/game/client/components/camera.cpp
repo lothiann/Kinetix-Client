@@ -24,6 +24,8 @@ CCamera::CCamera()
         m_Zoom = 1.0f;
         m_Zooming = false;
         m_ForceFreeview = false;
+        m_RtFreeCamActive = false;
+        m_RtFreeCamPos = vec2(0.0f, 0.0f);
         m_GotoSwitchOffset = 0;
         m_GotoTeleOffset = 0;
         m_GotoSwitchLastPos = ivec2(-1, -1);
@@ -298,6 +300,21 @@ void CCamera::UpdateCamera()
         m_UsingAutoSpecCamera = UsingAutoSpecCamera;
 }
 
+void CCamera::MoveRtFreeCam(vec2 Delta)
+{
+	if(!m_RtFreeCamActive)
+	{
+		m_RtFreeCamPos = m_Center;
+		m_RtFreeCamActive = true;
+	}
+	m_RtFreeCamPos += Delta * m_Zoom;
+	if(CCollision *pCollision = Collision())
+	{
+		m_RtFreeCamPos.x = std::clamp(m_RtFreeCamPos.x, -201.0f * 32.0f, (pCollision->GetWidth() + 201.0f) * 32.0f);
+		m_RtFreeCamPos.y = std::clamp(m_RtFreeCamPos.y, -201.0f * 32.0f, (pCollision->GetHeight() + 201.0f) * 32.0f);
+	}
+}
+
 void CCamera::OnRender()
 {
         if(m_CameraSmoothing)
@@ -327,8 +344,31 @@ void CCamera::OnRender()
                 }
         }
 
+        // RT Free Cam reuses the same absolute world-space camera motion as
+        // Spectate -> Free View without changing server spectator state.
+        const bool RtFreeCam = GameClient()->m_BotNet.m_RtPfState == 1 && g_Config.m_KxRtPfMode == 3;
+        if(RtFreeCam)
+        {
+                if(!m_RtFreeCamActive)
+                {
+                        m_RtFreeCamPos = m_Center;
+                        m_RtFreeCamActive = true;
+                }
+                m_Center = m_RtFreeCamPos;
+                m_CamType = CAMTYPE_SPEC;
+        }
+        else if(m_RtFreeCamActive)
+        {
+                m_RtFreeCamActive = false;
+                m_CamType = CAMTYPE_PLAYER;
+        }
+
         // update camera center
-        if(GameClient()->m_Snap.m_SpecInfo.m_Active && !GameClient()->m_Snap.m_SpecInfo.m_UsePosition)
+        if(RtFreeCam)
+        {
+                // The RT Free Cam branch above owns the center.
+        }
+        else if(GameClient()->m_Snap.m_SpecInfo.m_Active && !GameClient()->m_Snap.m_SpecInfo.m_UsePosition)
         {
                 if(m_CamType != CAMTYPE_SPEC)
                 {
@@ -441,6 +481,7 @@ void CCamera::OnConsoleInit()
 void CCamera::OnReset()
 {
         m_CameraSmoothing = false;
+        m_RtFreeCamActive = false;
 
         m_Zoom = CCamera::ZoomStepsToValue(g_Config.m_ClDefaultZoom - 10);
         m_Zooming = false;

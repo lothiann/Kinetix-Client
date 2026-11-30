@@ -152,6 +152,7 @@ private:
         float m_DragSliderAnchorX = 0.0f;
         float m_DragSliderAnchorVal = 0.0f;
         bool m_DragSliderShiftHeld = false;
+        bool m_DragRangeUpper = false;
 
         // v1.56.284: panel edge resize (Dynamic scale). Dragging the right /
         // bottom edge of a panel live-updates KxPanelsWidth / KxPanelsHeight.
@@ -578,6 +579,10 @@ private:
 
         // Render one panel at the given screen position with the given alpha.
         void RenderPanel(int panelIdx, vec2 pos, float alpha);
+        IGraphics::CTextureHandle m_aPanelIcons[NUM_PANELS];
+        IGraphics::CTextureHandle m_aPanelIconOutlines[NUM_PANELS];
+        IGraphics::CTextureHandle m_ToggleCrossIcon;
+        IGraphics::CTextureHandle m_ToggleCheckIcon;
 
         // Hit-test helpers (screen-space px).
         bool PointInRect(vec2 p, float x, float y, float w, float h) const;
@@ -641,6 +646,8 @@ private:
         // suppressing the top/bottom edges for touching blocks.
         void DrawRoundedOutline(float x, float y, float w, float h, float radius, ColorRGBA color, bool DrawTop, bool DrawBottom);
         void DrawText(float x, float y, float size, const char *pText, ColorRGBA color, int align = 0);
+        std::vector<std::string> WrapDropdownOption(const char *pText);
+        float DropdownOptionHeight(const char *pText);
 
         // v1.56.284: ClickGUI-styled ToolTip near the cursor (word-wrapped,
         // rounded panel + accent border). Drawn on top of all panels.

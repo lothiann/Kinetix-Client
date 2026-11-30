@@ -69,6 +69,7 @@ public:
 		AGENT_IDLE = 0,
 		AGENT_REQUEST,  // HTTP request in flight (streaming)
 		AGENT_TOOL_RUN, // a tool Lua script is executing
+		AGENT_WAIT,     // v6.19: request queued (retry backoff / provider rate limit)
 	};
 
 	bool IsBusy() const { return m_State != AGENT_IDLE; }
@@ -78,8 +79,20 @@ public:
 	void Send(const char *pText);
 	void StopGeneration();
 	void ClearChat() { m_vMessages.clear(); }
-	// Model list parsed from kx_arrayagent_models (comma separated).
-	const std::vector<std::string> &Models() { return m_vModels; }
+	// One entry of the model dropdown. Custom entries come from
+	// kx_arrayagent_models (comma separated) and use the configured endpoint
+	// and key; built-in entries are the public Pollinations models, which work
+	// without a key and always route to text.pollinations.ai.
+	struct SAgentModel
+	{
+		std::string m_Name;     // model id sent in the request body
+		std::string m_Label;    // dropdown label
+		std::string m_Endpoint; // endpoint base; empty = kx_arrayagent_endpoint
+		std::string m_ApiKey;   // empty = kx_arrayagent_api_key
+		bool m_Builtin = false; // auto-added provider model (Pollinations)
+	};
+	// Model list: kx_arrayagent_models first, then the built-in models.
+	const std::vector<SAgentModel> &Models() const { return m_vModels; }
 	void RefreshModels();
 	// v6.14: read-only path helpers for the HUD renderer. The tool widgets
 	// show resolved paths and read files to build the edit diff view.
@@ -115,11 +128,20 @@ public:
 
 private:
 	void StartRequest();
+	// v6.19: request pipeline. StartRequest() begins a new logical turn;
+	// SendPendingRequest() builds the HTTP request and queues it when a retry
+	// backoff or the built-in provider's rate limit is still in effect;
+	// DispatchPendingRequest() actually starts it.
+	void SendPendingRequest();
+	void DispatchPendingRequest();
 	void ConsumeStream();
 	void ProcessChunk(const char *pJson);
 	void FinishRequest(EHttpState State);
 	void RunTool();
 	void AppendToolResult(const std::string &CallId, const std::string &Name, const std::string &Result);
+	// v6.19: built-in Pollinations model list (public, works without a key).
+	void UpdatePollinationsModels();
+	void StartPollinationsModelsFetch();
 	static std::string DocsLookup(const std::string &Query);
 
 	int m_State; // EAgentState
@@ -211,10 +233,22 @@ private:
 
 		// Raw API transcript (one JSON object string per completed turn).
 	std::vector<std::string> m_vApiMessages;
-	std::vector<std::string> m_vModels;
+	std::vector<SAgentModel> m_vModels;
+	// v6.19: built-in Pollinations models. Seeded with the current
+	// anonymous-tier model and refreshed from the public /models endpoint (no
+	// key needed); RefreshModels merges the list into m_vModels every frame.
+	std::vector<SAgentModel> m_vPollinationsModels;
+	std::shared_ptr<IHttpRequest> m_pModelsRequest;
+	std::chrono::steady_clock::time_point m_NextModelsFetch;
 	char m_aError[512];
 	bool m_BusyMeta; // tokens/worksec valid for the streaming message
 	std::chrono::steady_clock::time_point m_RequestStart;
+	// v6.19: retries with geometric backoff (all providers) and request
+	// spacing for the built-in provider (Pollinations: one per 45 s).
+	int m_RetryAttempt = 0;
+	std::chrono::steady_clock::time_point m_NextAttempt;
+	std::chrono::steady_clock::time_point m_ScheduledAt;
+	std::chrono::steady_clock::time_point m_LastBuiltinRequest;
 };
 
 // The Agent chat state is rendered/interacted with by CClickGui

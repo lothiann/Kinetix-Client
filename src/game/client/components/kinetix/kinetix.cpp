@@ -47,9 +47,13 @@ CBotNet::CBotNet()
 
         // State-Lattice A* state
         PfNodeStoreReset();
-        m_PfAOpen.clear();
-        m_PfABeamReserve.clear();
-        m_PfABestG.Clear();
+        m_PfSearch.m_Open.clear();
+        m_PfSearch.m_BeamReserve.clear();
+        m_PfSearch.m_OpenBackup.clear();
+        m_PfSearch.m_BestG.Clear();
+        m_PfSearch.m_GreedyG.Clear();
+        m_PfSearch.m_Greedy = false;
+        m_PfSearch.m_GreedyTried = false;
         m_PfAGoalIdx = -1;
         m_PfAStarted = false;
         m_PfAPathReady = false;
@@ -382,6 +386,9 @@ void CBotNet::OnConsoleInit()
 // botnet modes and resets every dummy's state machine + input buffer.
 void CBotNet::OnReset()
 {
+        if(m_RtPfState != 0)
+                RtPfStop();
+
         // v1.56.260: feature toggles (Helpers/CopyMoves) are no longer zeroed
         // here — they persist across server changes until the user disables
         // them (Random Aim removed entirely).

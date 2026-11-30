@@ -218,7 +218,7 @@ static SArrayListFeature g_ArrayListFeatures[] = {
         // Pathfinder / Real-Time Pathfinder masters.
         {"Freedom Path", &g_Config.m_KxPfFreedom},
         {"Reconstruct", &g_Config.m_KxRtPfReconstruct},
-        {"Future Limit", &g_Config.m_KxRtPfFutureLimit},
+        {"Future Buffer Limit", &g_Config.m_KxRtPfFutureLimit},
         // TAS masters. (Record/Play/Playground are runtime states, appended below.)
         {"Auto Rewind/Forward", &g_Config.m_KxTasAutoRf},
 };
@@ -485,8 +485,10 @@ void CClickGui::RenderArrayList(float alpha, bool GuiPass)
         sscanf(g_Config.m_KxArrayListTextColor, "%8x", &TextArgb);
         unsigned MainArgb = 0xff9d4edd;
         sscanf(g_Config.m_KxArrayListMainColor, "%8x", &MainArgb);
+        MainArgb = KxArrayThemeColor(MainArgb, 0xff9d4edd, m_AccentColorRGBA);
         unsigned PanelArgb = 0xff161622;
         sscanf(g_Config.m_KxArrayListPanelColor, "%8x", &PanelArgb);
+        PanelArgb = KxArrayThemeColor(PanelArgb, 0xff161622, m_PanelBgRGBA);
         const float TextOp = UiOn ? ((TextArgb >> 24) & 0xff) / 255.0f : 0.0f;
         const float MainOp = UiOn ? ((MainArgb >> 24) & 0xff) / 255.0f : 0.0f;
         const float PanelOp = UiOn ? ((PanelArgb >> 24) & 0xff) / 255.0f : 0.0f;
@@ -934,8 +936,10 @@ void CClickGui::RenderArrayInfo(float alpha, bool GuiPass)
         sscanf(g_Config.m_KxArrayInfoTextColor, "%8x", &TextArgb);
         unsigned MainArgb = 0xff9d4edd;
         sscanf(g_Config.m_KxArrayInfoMainColor, "%8x", &MainArgb);
+        MainArgb = KxArrayThemeColor(MainArgb, 0xff9d4edd, m_AccentColorRGBA);
         unsigned PanelArgb = 0xff161622;
         sscanf(g_Config.m_KxArrayInfoPanelColor, "%8x", &PanelArgb);
+        PanelArgb = KxArrayThemeColor(PanelArgb, 0xff161622, m_PanelBgRGBA);
         const float TextOp = UiOn ? ((TextArgb >> 24) & 0xff) / 255.0f : 0.0f;
         const float MainOp = UiOn ? ((MainArgb >> 24) & 0xff) / 255.0f : 0.0f;
         const float PanelOp = UiOn ? ((PanelArgb >> 24) & 0xff) / 255.0f : 0.0f;
@@ -1445,8 +1449,10 @@ void CClickGui::RenderArrayPlayer(float alpha, bool GuiPass)
         sscanf(g_Config.m_KxArrayPlayerTextColor, "%8x", &TextArgb);
         unsigned MainArgb = 0xff9d4edd;
         sscanf(g_Config.m_KxArrayPlayerMainColor, "%8x", &MainArgb);
+        MainArgb = KxArrayThemeColor(MainArgb, 0xff9d4edd, m_AccentColorRGBA);
         unsigned PanelArgb = 0xff161622;
         sscanf(g_Config.m_KxArrayPlayerPanelColor, "%8x", &PanelArgb);
+        PanelArgb = KxArrayThemeColor(PanelArgb, 0xff161622, m_PanelBgRGBA);
         const float TextOp = UiOn ? ((TextArgb >> 24) & 0xff) / 255.0f : 0.0f;
         const float MainOp = UiOn ? ((MainArgb >> 24) & 0xff) / 255.0f : 0.0f;
         const float PanelOp = UiOn ? ((PanelArgb >> 24) & 0xff) / 255.0f : 0.0f;
@@ -2008,8 +2014,27 @@ static std::string AgentJsonOpen(const char *pName, const std::string &Value)
 	return std::string("{") + AgentJsonField(pName, Value);
 }
 
+// v6.19: Pollinations (https://text.pollinations.ai) serves an OpenAI-
+// compatible endpoint and its anonymous tier works without an API key. Its
+// model list is fetched from the public /models endpoint and appended to the
+// model dropdown below the user's own kx_arrayagent_models entries.
+static const char *const s_pPollinationsEndpoint = "https://text.pollinations.ai/v1";
+
 void CAgent::OnInit()
 {
+	// Seed with the model the anonymous tier serves today, so the dropdown has
+	// a working entry even before (or without) the live /models fetch;
+	// UpdatePollinationsModels replaces the list with the authoritative one.
+	// The empty check keeps the seed from duplicating if OnInit runs again.
+	if(m_vPollinationsModels.empty())
+	{
+		SAgentModel Entry;
+		Entry.m_Name = "openai-fast";
+		Entry.m_Label = "openai-fast (Pollinations)";
+		Entry.m_Endpoint = s_pPollinationsEndpoint;
+		Entry.m_Builtin = true;
+		m_vPollinationsModels.push_back(std::move(Entry));
+	}
 	RefreshModels();
 	// v6.14: sessions — start on the main page (when enabled) or in a fresh
 	// temp session.
@@ -2029,6 +2054,7 @@ void CAgent::OnReset()
 void CAgent::RefreshModels()
 {
 	m_vModels.clear();
+	int CustomCount = 0;
 	const char *pCursor = g_Config.m_KxArrayAgentModels;
 	while(*pCursor)
 	{
@@ -2043,12 +2069,108 @@ void CAgent::RefreshModels()
 		while(!Model.empty() && Model.back() == ' ')
 			Model.pop_back();
 		if(!Model.empty())
-			m_vModels.push_back(Model);
+		{
+			SAgentModel Entry;
+			Entry.m_Name = Model;
+			Entry.m_Label = Model;
+			m_vModels.push_back(std::move(Entry));
+			++CustomCount;
+		}
 	}
+	// Preserve the old default for a configured custom endpoint: only fall
+	// back to the built-in provider when no custom model AND no custom
+	// endpoint is set (a fresh install).
+	if(CustomCount == 0 && g_Config.m_KxArrayAgentEndpoint[0] != '\0')
+	{
+		SAgentModel Fallback;
+		Fallback.m_Name = "gpt-3.5-turbo";
+		Fallback.m_Label = Fallback.m_Name;
+		m_vModels.push_back(std::move(Fallback));
+	}
+	// v6.19: built-in provider models (Pollinations) are appended after the
+	// user's own list, so existing indices and selections stay stable.
+	for(const SAgentModel &Entry : m_vPollinationsModels)
+		m_vModels.push_back(Entry);
 	if(m_vModels.empty())
-		m_vModels.push_back("gpt-3.5-turbo");
+	{
+		SAgentModel Fallback;
+		Fallback.m_Name = "gpt-3.5-turbo";
+		Fallback.m_Label = Fallback.m_Name;
+		m_vModels.push_back(std::move(Fallback));
+	}
 	if(m_ModelIdx < 0 || m_ModelIdx >= (int)m_vModels.size())
 		m_ModelIdx = 0;
+}
+
+void CAgent::StartPollinationsModelsFetch()
+{
+	std::shared_ptr<IHttpRequest> pReq = HttpGet("https://text.pollinations.ai/models");
+	pReq->WriteToMemory();
+	pReq->LogProgress(HTTPLOG::FAILURE);
+	pReq->FailOnErrorStatus(false);
+	pReq->MaxResponseSize(1024 * 1024);
+	pReq->Timeout(CTimeout{4000, 15000, 1, 30});
+	m_pModelsRequest = pReq;
+	Http()->Run(m_pModelsRequest);
+}
+
+void CAgent::UpdatePollinationsModels()
+{
+	if(g_Config.m_KxArrayAgentEnabled == 0)
+		return;
+	const auto Now = std::chrono::steady_clock::now();
+	if(m_pModelsRequest)
+	{
+		if(!m_pModelsRequest->Done())
+			return;
+		std::shared_ptr<IHttpRequest> pReq = m_pModelsRequest;
+		m_pModelsRequest = nullptr;
+		const bool Ok = pReq->State() == EHttpState::DONE && pReq->StatusCode() == 200;
+		// Retry sooner when the fetch failed (offline / blocked).
+		m_NextModelsFetch = Now + std::chrono::seconds(Ok ? 3600 : 300);
+		if(!Ok)
+			return;
+		unsigned char *pData = nullptr;
+		size_t DataLen = 0;
+		pReq->Result(&pData, &DataLen);
+		if(!pData || DataLen == 0)
+			return;
+		json_value *pRoot = JsonParse((const char *)pData, DataLen);
+		if(!pRoot)
+			return;
+		std::vector<SAgentModel> vFetched;
+		if(pRoot->type == json_array)
+		{
+			const int Count = json_array_length(pRoot);
+			for(int i = 0; i < Count; ++i)
+			{
+				const json_value *pItem = json_array_get(pRoot, i);
+				if(!pItem || pItem->type != json_object)
+					continue;
+				const json_value *pName = json_object_get(pItem, "name");
+				if(!pName || pName->type != json_string || !json_string_get(pName))
+					continue;
+				// Only the keyless (anonymous) tier is usable without a key.
+				const json_value *pTier = json_object_get(pItem, "tier");
+				if(pTier && pTier->type == json_string && str_comp(json_string_get(pTier), "anonymous") != 0)
+					continue;
+				SAgentModel Entry;
+				Entry.m_Name = json_string_get(pName);
+				Entry.m_Label = Entry.m_Name + " (Pollinations)";
+				Entry.m_Endpoint = s_pPollinationsEndpoint;
+				Entry.m_Builtin = true;
+				vFetched.push_back(std::move(Entry));
+			}
+		}
+		json_value_free(pRoot);
+		if(!vFetched.empty())
+			m_vPollinationsModels = std::move(vFetched);
+		return;
+	}
+	if(Now < m_NextModelsFetch)
+		return;
+	StartPollinationsModelsFetch();
+	m_NextModelsFetch = Now + std::chrono::minutes(5); // retry window while the request runs
 }
 
 void CAgent::Send(const char *pText)
@@ -2085,6 +2207,9 @@ void CAgent::StopGeneration()
 		GameClient()->m_CodeExec.Stop();
 	m_pRequest = nullptr;
 	m_State = AGENT_IDLE;
+	// v6.19: cancel a queued retry / rate-limit wait as well.
+	m_RetryAttempt = 0;
+	m_NextAttempt = std::chrono::steady_clock::time_point();
 	m_vToolCalls.clear();
 	m_vPendingToolCalls.clear();
 	m_ToolRun = TOOLRUN_NONE;
@@ -2135,9 +2260,32 @@ static std::string AgentBuildShellToolJson();
 
 void CAgent::StartRequest()
 {
+	// v6.19: a new logical turn resets the retry counter; retries go through
+	// SendPendingRequest() directly and reuse the existing placeholder.
+	m_RetryAttempt = 0;
+	m_NextAttempt = std::chrono::steady_clock::time_point();
+	m_AbortRequested = false;
+
+	// The streaming assistant message (updated live by the parser). It is
+	// created once per turn and kept across retries.
+	SAgentMessage A;
+	A.m_Role = ROLE_ASSISTANT;
+	A.m_Streaming = true;
+	A.m_Time = std::time(nullptr);
+	m_vMessages.push_back(std::move(A));
+
+	SendPendingRequest();
+}
+
+void CAgent::SendPendingRequest()
+{
+	// The selected dropdown entry decides the model id AND which endpoint
+	// serves it: built-in Pollinations models always route to their own base
+	// URL, custom models use the configured kx_arrayagent_endpoint.
+	const SAgentModel &Model = m_vModels[std::clamp(m_ModelIdx, 0, (int)m_vModels.size() - 1)];
 	// Request body: system prompt + transcript + tools (+ effort).
 	std::string Body = "{";
-	Body += AgentJsonField("model", m_vModels[std::clamp(m_ModelIdx, 0, (int)m_vModels.size() - 1)]) + ",";
+	Body += AgentJsonField("model", Model.m_Name) + ",";
 	Body += "\"stream\":true,";
 	if(m_EffortIdx > 0)
 	{
@@ -2184,7 +2332,8 @@ void CAgent::StartRequest()
 	Body += "}";
 
 	char aUrl[512];
-	str_format(aUrl, sizeof(aUrl), "%s/chat/completions", g_Config.m_KxArrayAgentEndpoint);
+	const char *pEndpoint = Model.m_Endpoint.empty() ? g_Config.m_KxArrayAgentEndpoint : Model.m_Endpoint.c_str();
+	str_format(aUrl, sizeof(aUrl), "%s/chat/completions", pEndpoint);
 
 	std::unique_ptr<IHttpRequest> pRequest = HttpPostJson(aUrl, Body.c_str());
 	pRequest->Timeout(CTimeout{4000, 0, 1, 60}); // no total timeout — SSE may idle
@@ -2192,19 +2341,18 @@ void CAgent::StartRequest()
 	pRequest->FailOnErrorStatus(false);
 	pRequest->LogProgress(HTTPLOG::FAILURE);
 	pRequest->AllowHttp(true); // user endpoint may be plain http (e.g. LM Studio on 127.0.0.1)
-	pRequest->HeaderString("Authorization", g_Config.m_KxArrayAgentApiKey);
+	// Built-in provider models need no key at all; custom entries keep the
+	// configured Bearer token.
+	if(Model.m_Endpoint.empty())
+		pRequest->HeaderString("Authorization", g_Config.m_KxArrayAgentApiKey);
+	else if(!Model.m_ApiKey.empty())
+		pRequest->HeaderString("Authorization", Model.m_ApiKey.c_str());
 	pRequest->HeaderString("Accept", "text/event-stream");
 	pRequest->WriteToMemory();
 
 	m_pRequest = std::shared_ptr<IHttpRequest>(pRequest.release());
-	Http()->Run(m_pRequest);
 
-	// The streaming assistant message (updated live by the parser).
-	SAgentMessage A;
-	A.m_Role = ROLE_ASSISTANT;
-	A.m_Streaming = true;
-	A.m_Time = std::time(nullptr);
-	m_vMessages.push_back(std::move(A));
+	// Per-attempt stream state: a retry must not merge the failed output.
 	m_PendingText.clear();
 	m_PendingReasoning.clear();
 	m_vToolCalls.clear();
@@ -2214,7 +2362,37 @@ void CAgent::StartRequest()
 	m_SseDone = false;
 	m_AbortRequested = false;
 	m_BusyMeta = false;
-	m_RequestStart = std::chrono::steady_clock::now();
+	if(!m_vMessages.empty() && m_vMessages.back().m_Streaming && m_vMessages.back().m_Role == ROLE_ASSISTANT)
+	{
+		m_vMessages.back().m_Text.clear();
+		m_vMessages.back().m_Reasoning.clear();
+	}
+
+	// v6.19: wait for the retry backoff and, for the built-in provider, for
+	// its one-request-per-45-seconds slot. The request is queued meanwhile.
+	const auto Now = std::chrono::steady_clock::now();
+	auto Earliest = Now;
+	if(Model.m_Builtin)
+		Earliest = std::max(Earliest, m_LastBuiltinRequest + std::chrono::seconds(45));
+	if(m_NextAttempt > Now)
+		Earliest = std::max(Earliest, m_NextAttempt);
+	if(Earliest > Now)
+	{
+		m_ScheduledAt = Earliest;
+		m_State = AGENT_WAIT;
+		return;
+	}
+	DispatchPendingRequest();
+}
+
+void CAgent::DispatchPendingRequest()
+{
+	const SAgentModel &Model = m_vModels[std::clamp(m_ModelIdx, 0, (int)m_vModels.size() - 1)];
+	const auto Now = std::chrono::steady_clock::now();
+	Http()->Run(m_pRequest);
+	if(Model.m_Builtin)
+		m_LastBuiltinRequest = Now;
+	m_RequestStart = Now;
 	m_RoundTrips++;
 	m_State = AGENT_REQUEST;
 }
@@ -2364,11 +2542,44 @@ void CAgent::FinishRequest(EHttpState State)
 {
 	const int WorkSec = (int)std::chrono::duration_cast<std::chrono::seconds>(
 		std::chrono::steady_clock::now() - m_RequestStart).count();
+	const int Status = m_pRequest ? m_pRequest->StatusCode() : 0;
 	m_pRequest = nullptr;
 
-	const bool Failed = State != EHttpState::DONE || m_AbortRequested;
+	// FailOnErrorStatus(false) means a 4xx/5xx response still completes the
+	// request — treat it as a failure so error pages don't turn into an
+	// empty assistant answer (and can be retried).
+	const bool Failed = State != EHttpState::DONE || m_AbortRequested || Status >= 400;
 	if(State != EHttpState::DONE && State != EHttpState::ABORTED)
 		str_copy(m_aError, "HTTP request failed", sizeof(m_aError));
+
+	// v6.19: retries with geometric backoff (up to 10 attempts) for every
+	// provider. Network errors and transient HTTP statuses are retried;
+	// auth/validation errors are not (they cannot fix themselves).
+	const bool RetryableStatus = Status == 402 || Status == 408 || Status == 425 ||
+		Status == 429 || Status >= 500;
+	if(Failed && State != EHttpState::ABORTED && m_RetryAttempt < 10 &&
+		(State != EHttpState::DONE || RetryableStatus))
+	{
+		m_RetryAttempt++;
+		// 2 s, 4 s, 8 s, ... capped at 60 s.
+		int DelaySec = 2 << std::min(m_RetryAttempt - 1, 5);
+		DelaySec = std::min(DelaySec, 60);
+		m_NextAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(DelaySec);
+		m_ScheduledAt = m_NextAttempt;
+		m_AbortRequested = false;
+		// The failed attempt's error bubble is replaced by the retry; keep the
+		// streaming placeholder for the retried request.
+		while(!m_vMessages.empty() && m_vMessages.back().m_Role == ROLE_ERROR)
+			m_vMessages.pop_back();
+		if(!m_vMessages.empty() && m_vMessages.back().m_Streaming && m_vMessages.back().m_Role == ROLE_ASSISTANT)
+		{
+			m_vMessages.back().m_Text.clear();
+			m_vMessages.back().m_Reasoning.clear();
+		}
+		m_aError[0] = '\0';
+		m_State = AGENT_WAIT;
+		return;
+	}
 
 	// The live streaming message is finalized IN PLACE (mutating it instead of
 	// removing/re-adding kept the list stable while streaming and across tool
@@ -2380,7 +2591,12 @@ void CAgent::FinishRequest(EHttpState State)
 	if(Failed)
 	{
 		if(!m_aError[0])
-			str_copy(m_aError, "Request failed", sizeof(m_aError));
+		{
+			if(Status >= 400)
+				str_format(m_aError, sizeof(m_aError), "HTTP %d", Status);
+			else
+				str_copy(m_aError, "Request failed", sizeof(m_aError));
+		}
 		SAgentMessage Err;
 		Err.m_Role = ROLE_ERROR;
 		Err.m_Text = m_aError;
@@ -3884,7 +4100,33 @@ void CAgent::AppendToolResult(const std::string &CallId, const std::string &Name
 
 void CAgent::OnRender()
 {
+	UpdatePollinationsModels();
 	RefreshModels();
+
+	// v6.19: a queued request (retry backoff or the built-in provider's rate
+	// limit) is dispatched once its scheduled time has come; until then the
+	// streaming bubble shows the remaining wait.
+	if(m_State == AGENT_WAIT)
+	{
+		const auto Now = std::chrono::steady_clock::now();
+		if(Now >= m_ScheduledAt)
+		{
+			if(m_pRequest)
+				DispatchPendingRequest();
+			else
+				SendPendingRequest();
+		}
+		else if(!m_vMessages.empty() && m_vMessages.back().m_Streaming && m_vMessages.back().m_Role == ROLE_ASSISTANT)
+		{
+			const int Remaining = (int)std::chrono::duration_cast<std::chrono::seconds>(m_ScheduledAt - Now).count() + 1;
+			char aBuf[128];
+			if(m_RetryAttempt > 0)
+				str_format(aBuf, sizeof(aBuf), "Retrying (%d/10) in %ds", m_RetryAttempt, Remaining);
+			else
+				str_format(aBuf, sizeof(aBuf), "Rate limit: waiting %ds", Remaining);
+			m_vMessages.back().m_Text = aBuf;
+		}
+	}
 
 	if(m_State == AGENT_REQUEST && m_pRequest)
 	{
@@ -5336,8 +5578,10 @@ void CClickGui::RenderArrayAgent(float alpha, bool GuiPass)
 	sscanf(g_Config.m_KxArrayAgentTextColor, "%8x", &TextHex);
 	unsigned MainHex = 0xff9d4edd;
 	sscanf(g_Config.m_KxArrayAgentMainColor, "%8x", &MainHex);
+	MainHex = KxArrayThemeColor(MainHex, 0xff9d4edd, m_AccentColorRGBA);
 	unsigned PanelHex = 0xff161622;
 	sscanf(g_Config.m_KxArrayAgentPanelColor, "%8x", &PanelHex);
+	PanelHex = KxArrayThemeColor(PanelHex, 0xff161622, m_PanelBgRGBA);
 	// v6.14: per-color mode (0 = Static, 1 = Rainbow). The rainbow hue is
 	// time-based, so it keeps animating without a per-frame accumulator.
 	const float HueT = (float)::time(nullptr);
@@ -6298,8 +6542,8 @@ void CClickGui::RenderArrayAgent(float alpha, bool GuiPass)
 			ColorRGBA(0xff8a8aa8, true).WithAlpha(alpha * 0.8f));
 	};
 
-	const std::vector<std::string> &vModels = Agent.Models();
-	const char *pModel = vModels.empty() ? "?" : vModels[std::clamp(Agent.m_ModelIdx, 0, (int)vModels.size() - 1)].c_str();
+	const std::vector<CAgent::SAgentModel> &vModels = Agent.Models();
+	const char *pModel = vModels.empty() ? "?" : vModels[std::clamp(Agent.m_ModelIdx, 0, (int)vModels.size() - 1)].m_Label.c_str();
 	char aModelLabel[64];
 	str_copy(aModelLabel, pModel, sizeof(aModelLabel) - 8);
 	float ModelW = TextRender()->TextWidth(13.0f * S, aModelLabel) + 18.0f * S;
@@ -6375,7 +6619,7 @@ void CClickGui::RenderArrayAgent(float alpha, bool GuiPass)
 			if(i == Selected)
 				DrawRoundedRect(PopupX + 3.0f, ItemY + 5.0f * S, 2.5f * S, ItemH - 10.0f * S, 1.0f * S, IGraphics::CORNER_ALL,
 					MainCol.WithAlpha(alpha));
-			const char *pOpt = IsModel ? vModels[std::clamp(i, 0, (int)vModels.size() - 1)].c_str() : g_AgentEffortOpts[i];
+			const char *pOpt = IsModel ? vModels[std::clamp(i, 0, (int)vModels.size() - 1)].m_Label.c_str() : g_AgentEffortOpts[i];
 			DrawText(PopupX + 10.0f * S, ItemY + (ItemH - 13.0f * S) * 0.5f, 13.0f * S, pOpt,
 				ColorRGBA(i == Selected ? MainHex : 0xffd8d8e8, true).WithAlpha(alpha));
 		}
@@ -6655,4 +6899,3 @@ bool CClickGui::HandleAgentTextInput(const IInput::CEvent &Event)
 		return true;
 	}
 }
-

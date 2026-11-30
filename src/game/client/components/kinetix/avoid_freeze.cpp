@@ -4,7 +4,6 @@
 
 #include <game/client/gameclient.h>
 #include <game/client/prediction/entities/character.h>
-#include <game/client/prediction/entities/pickup.h>
 
 #include <game/mapitems.h>
 
@@ -91,26 +90,21 @@ void CAvoidFreeze::CWorld::Tick(const CNetObj_PlayerInput &Input)
 	m_pLocal = m_World.GetCharacterById(m_LocalId);
 }
 
-bool CAvoidFreeze::CWorld::ParallelSearchSafe(int NumInputs)
+bool CAvoidFreeze::CWorld::ParallelSearchSafe(int NumInputs, bool LocalFires)
 {
 	if(!m_pJobEngine || NumInputs <= 1)
 		return false;
-	// Laser bounces temporarily patch the shared collision grid. Neither
-	// existing lasers nor weapons/pickups that can spawn them may run in
-	// parallel.
+	// Laser bounces temporarily patch the shared collision grid, so a laser
+	// entity that is already flying must not be advanced by parallel jobs.
 	if(m_World.FindFirst(CGameWorld::ENTTYPE_LASER))
 		return false;
-	if(m_World.m_WorldConfig.m_PredictWeapons)
-	{
-		for(auto *pCharacter = static_cast<CCharacter *>(m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER)); pCharacter;
-			pCharacter = static_cast<CCharacter *>(pCharacter->TypeNext()))
-			if(pCharacter->GetWeaponGot(WEAPON_LASER) || pCharacter->GetWeaponGot(WEAPON_SHOTGUN))
-				return false;
-		for(auto *pPickup = static_cast<CPickup *>(m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP)); pPickup;
-			pPickup = static_cast<CPickup *>(pPickup->TypeNext()))
-			if(pPickup->Type() == POWERUP_WEAPON && (pPickup->Subtype() == WEAPON_LASER || pPickup->Subtype() == WEAPON_SHOTGUN))
-				return false;
-	}
+	// A new laser can only appear if the local tee fires: remote characters
+	// never get OnDirectInput here, so m_NumInputs stays below 2 and
+	// FireWeapon() bails out before spawning a projectile. The search never
+	// invents a press either — Action() copies the live fire counter — so a
+	// released fire button rules out every new shared-collision writer.
+	if(m_World.m_WorldConfig.m_PredictWeapons && LocalFires)
+		return false;
 	return true;
 }
 
@@ -402,13 +396,36 @@ std::vector<CNetObj_PlayerInput> CAvoidFreeze::Candidates(const CWorld &World, c
 	};
 	std::vector<CNetObj_PlayerInput> vResult;
 	std::vector<CScored> vScored;
+	// Both passes below score the same candidate set on the same world, so every
+	// (Direction, Hook) pair is evaluated once and reused. Recomputing it in the
+	// second pass doubled the whole ConstantLife cost of the search.
+	bool aaScored[3][2] = {};
+	int aaLife[3][2] = {};
 	const auto vGroups = CandidateGroups(Input);
 	for(int Pass = 0; Pass < 2; ++Pass)
 	{
 		for(const auto &Group : vGroups)
 		{
 			for(const auto &Candidate : Group)
-				vScored.push_back({Candidate, ConstantLife(World, Candidate, m_Settings.m_CheckTicks)});
+			{
+				const int Direction = Candidate.m_Direction + 1;
+				const int Hook = Candidate.m_Hook;
+				int Life;
+				if(Direction >= 0 && Direction < 3 && Hook >= 0 && Hook < 2)
+				{
+					if(!aaScored[Direction][Hook])
+					{
+						aaLife[Direction][Hook] = ConstantLife(World, Candidate, m_Settings.m_CheckTicks);
+						aaScored[Direction][Hook] = true;
+					}
+					Life = aaLife[Direction][Hook];
+				}
+				else
+				{
+					Life = ConstantLife(World, Candidate, m_Settings.m_CheckTicks);
+				}
+				vScored.push_back({Candidate, Life});
+			}
 			CScored Best{};
 			Best.m_Life = -1;
 			if(!vScored.empty())
@@ -457,7 +474,10 @@ void CAvoidFreeze::CGreedyJob::RunInline()
 
 std::vector<CAvoidFreeze::SPlan> CAvoidFreeze::SearchCandidates(CWorld &World, const std::vector<CNetObj_PlayerInput> &vInputs, int CheckTicks)
 {
-	if(!World.ParallelSearchSafe((int)vInputs.size()))
+	// Every candidate inherits the live fire counter (Action() only rewrites
+	// direction/hook/jump), so one check covers the whole batch.
+	const bool LocalFires = !vInputs.empty() && (vInputs.front().m_Fire & 1) != 0;
+	if(!World.ParallelSearchSafe((int)vInputs.size(), LocalFires))
 	{
 		std::vector<SPlan> vResults;
 		vResults.reserve(vInputs.size());

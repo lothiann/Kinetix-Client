@@ -21,6 +21,8 @@
 #include <unordered_map>
 #include <vector>
 
+class CCharacter;
+
 // Pathfinder constants
 static const int PF_MAX_MAP_SIZE = 2048;
 
@@ -487,15 +489,12 @@ public:
         {
                 PfHookTargets Targets;
         };
-        std::unordered_map<uint64_t, PfHookCell> m_PfAHookCells;
-        std::vector<uint64_t> m_PfAHookCellOrder;
-        size_t m_PfAHookCellOrderHead = 0;
         // v6.15: segmented compressed node store. Every PF_NODE_SEG_SIZE nodes
         // the active tail is deep-serialized and LZ4-compressed into a segment
         // (nodes are immutable after push, so old segments never change); the
         // active vector only ever holds the newest <=1M nodes. Reads of old
         // nodes go through PfNodeGet() which decompresses into a small LRU
-        // cache (guarded by m_PfSegMutex).
+        // cache (guarded by the per-run search-state mutex).
         static constexpr int PF_NODE_SEG_SIZE = 1000000;
         struct KxPfOpenEnt
         {
@@ -521,23 +520,102 @@ public:
         };
         struct KxPfNodeSegCache
         {
-                int SegIdx = -1; // index into m_PfASegs, -1 = empty slot
+                int SegIdx = -1; // index into the search-state segments, -1 = empty slot
                 std::vector<AStarNode> Nodes;
         };
-        std::vector<AStarNode> m_PfANodes; // active tail: global indices >= m_PfASegTotal
-        std::vector<KxPfOpenEnt> m_PfAOpen; // heap with stored (F, H) — heap ops never touch node data
-        std::vector<KxPfOpenEnt> m_PfABeamReserve;
-        std::vector<KxPfNodeSeg> m_PfASegs;
-        int m_PfASegTotal = 0;
-        KxPfNodeSegCache m_PfASegCache[2];
-        size_t m_PfASegCacheClock = 0;
-        mutable std::mutex m_PfSegMutex;
-        KxPfGMap m_PfABestG;
-        // v6.15: near-finish stall fallback — greedy terminal walk.
-        bool m_PfAGreedy = false;                 // greedy walk active (worker-thread only)
-        bool m_PfAGreedyTried = false;            // one-shot latch per search run
-        std::vector<KxPfOpenEnt> m_PfAOpenBackup; // full open set parked while greedy
-        KxPfGMap m_PfAGreedyG;                    // visited map of the greedy walk
+        // Per-run mutable A*/Beam storage. A second instance can be owned by
+        // another pathfinder without sharing nodes, frontier, caches, or G maps.
+        struct PfAStarSearchState
+        {
+                std::unordered_map<uint64_t, PfHookCell> m_HookCells;
+                std::vector<uint64_t> m_HookCellOrder;
+                size_t m_HookCellOrderHead = 0;
+                std::vector<AStarNode> m_Nodes; // active tail: global indices >= m_SegTotal
+                std::vector<KxPfOpenEnt> m_Open; // heap with stored (F, H)
+                std::vector<KxPfOpenEnt> m_BeamReserve;
+                std::vector<KxPfNodeSeg> m_Segs;
+                int m_SegTotal = 0;
+                KxPfNodeSegCache m_SegCache[2];
+                size_t m_SegCacheClock = 0;
+                mutable std::mutex m_SegMutex;
+                KxPfGMap m_BestG;
+                bool m_Greedy = false;
+                bool m_GreedyTried = false;
+                std::vector<KxPfOpenEnt> m_OpenBackup;
+                KxPfGMap m_GreedyG;
+        };
+        PfAStarSearchState m_PfSearch;
+        struct PfAStarRunContext
+        {
+                PfAStarSearchState *pSearch = nullptr;
+                CGameWorld *pBaseWorld = nullptr;
+                CGameWorld *pSimWorld = nullptr;
+                CGameWorld **ppSimWorld = nullptr;
+                std::unique_ptr<CGameWorld> *ppOwnedSimWorld = nullptr;
+                int LocalID = -1;
+                int SimStartTick = 0;
+                PfAState RootCore;
+                int RootFreeze = 0;
+                int RootJumpedTotal = 0;
+                const std::vector<vec2> *pGoalTiles = nullptr;
+                const float *pFlowField = nullptr;
+                const unsigned char *pForbiddenGrid = nullptr;
+                const unsigned char *pCustomFinishGrid = nullptr;
+                int MapWidth = 0;
+                int MapHeight = 0;
+                vec2 TargetPoint = vec2(0.0f, 0.0f);
+                bool TargetValid = false;
+                float GoalRadius = 0.0f;
+                bool ExactGoal = false;
+                vec2 ExactGoalPos = vec2(0.0f, 0.0f);
+                int GoalIdx = -1;
+                int Algorithm = 0;
+                int Effort = 0;
+                int BeamWidth = 0;
+                int Weight = 100;
+                int NodeBudget = 0;
+                int RheaPopulation = 128;
+                int RheaGenerations = 10;
+                int MctsIters = 300;
+                int HookAngles = 24;
+                bool LegacyPreview = false;
+                // Live during-search preview (RT worker): the path to the best
+                // open node is written here (guarded by pPreviewMutex) instead
+                // of the offline tab's m_PfVPath.
+                std::vector<vec2> *pPreviewPath = nullptr;
+                std::mutex *pPreviewMutex = nullptr;
+                // RT live planning: while the search runs the worker publishes
+                // playable prefixes (best open node) straight into the plan so
+                // the tee moves on the spot instead of waiting for the finish.
+                bool LivePrefix = false;
+                CBotNet *pOwner = nullptr;
+                bool WholeFinishTile = false;
+                int FreezeSupport = 0;
+                int FastSim = 1;
+                int ChunkSize = 8;
+                int PolishPasses = 0;
+                int *pExpandCount = nullptr;
+                std::atomic<float> *pBestH = nullptr;
+                float *pRootH = nullptr;
+                std::mutex *pDataMutex = nullptr;
+                std::atomic<bool> *pCancel = nullptr;
+                std::atomic<bool> *pRebuildPending = nullptr;
+        };
+        struct RtPfAStarContext
+        {
+                PfAStarSearchState Search;
+                PfAStarRunContext Run;
+                std::unique_ptr<CGameWorld> BaseWorld;
+                std::unique_ptr<CGameWorld> SimWorld;
+                std::vector<vec2> GoalTiles;
+                std::vector<float> FlowField;
+                std::vector<unsigned char> ForbiddenGrid;
+                std::vector<unsigned char> CustomFinishGrid;
+                int ExpandCount = 0;
+                std::atomic<float> BestH{1e18f};
+                float RootH = 1e18f;
+                std::mutex DataMutex;
+        } m_RtPfAStar;
         int m_PfAGoalIdx;
         bool m_PfAStarted;
 	bool m_PfAPathReady;
@@ -614,30 +692,43 @@ public:
 	CGameWorld *m_RtPfBaseWorld = nullptr; // snapshot taken on the main thread
 	CGameWorld *m_RtPfSimWorld = nullptr;  // worker-owned planning world
 	int m_RtPfLocalID = -1;
+	int m_RtPfRunMode = 0;
+	int m_RtPfBufferLimit = 0;
 	std::thread m_RtPfThread;
 	std::atomic<bool> m_RtPfThreadRunning{false};
 	std::atomic<bool> m_RtPfThreadCancel{false};
 	std::atomic<bool> m_RtPfRebuildPending{false}; // root request: main posts the live state, worker re-anchors its chain
+	std::atomic<bool> m_RtPfSearchDone{false};     // current root's search completed (success or exhaustion)
+	bool m_RtPfAnchorPosted = false;               // one search attempt per anchor; prevents per-tick RT search starvation
 	std::mutex m_RtPfDataMutex; // guards the plan + the worker-to-main mailbox
 	// The plan — written ONLY by the main thread (UpdateRtPathfinder commits
 	// the chunks the worker generates).
 	std::vector<CNetObj_PlayerInput> m_RtPfInputs; // inputs[m] applied at plan tick m
 	std::vector<vec2> m_RtPfPath;                  // path[0] = plan start pos, path[m+1] = pos after tick m
 	std::vector<RtPfHookSeg> m_RtPfHookSegs;       // planned hook segments (future, absolute tick idx)
-	int m_RtPfPlayIdx = 0;                         // playback cursor (advanced by UpdateRtPathfinder, once per predicted tick)
+	int m_RtPfPlayIdx = 0;                         // next input to send
 	bool m_RtPfReady = false;                      // playback gate: the tail is buffered to Future Ticks before (re)starting
 	int m_RtPfAnchorTick = -1;                     // tick whose state the posted plan root describes — playback resumes at AnchorTick+1 only (freshness check)
 	// Root request payload (main thread fills, worker consumes).
 	PfAState m_RtPfRebuildCore;
 	int m_RtPfRebuildFreeze = 0;
+	vec2 m_RtPfTargetPoint = vec2(0.0f, 0.0f); // target snapshot, protected by m_RtPfDataMutex
+	bool m_RtPfTargetValid = false;
+	int64_t m_RtPfFreeCamLastCheck = 0;
 	// Worker-to-main mailbox: the generated path data (the worker writes
 	// ONLY this; the main thread commits it to the plan).
 	bool m_RtPfOutValid = false;
 	std::vector<CNetObj_PlayerInput> m_RtPfOutInputs;
 	std::vector<vec2> m_RtPfOutPath;
 	std::vector<RtPfHookSeg> m_RtPfOutSegs;
+	// Live during-search preview (guarded by m_RtPfDataMutex): path to the best
+	// open node while the worker is still searching; drawn until the verified
+	// plan has its first segment.
+	std::vector<vec2> m_RtPfPreviewPath;
 	int m_RtPfOutTruncateTo = -1; // backtrack: worker asks the main to shrink the plan to this size
 	int m_RtPfLastProcessedTick = -1; // per-tick gate for OnUpdate processing
+	int m_RtPfLastInputTick = -1;     // tick that actually received a route input
+	int m_RtPfLastInputIdx = -1;
 	// Already reproduced history (rendered by Show Previous Path with alpha/2).
 	std::vector<vec2> m_RtPfPassedPath;
 	std::vector<RtPfHookSeg> m_RtPfPassedHookSegs;
@@ -842,6 +933,7 @@ public:
         void PfEditorBeginChange();
         void PfEditorEndChange();
         void PfGenerateTunnel();            // tunnel generator (Path/Map mode) -> forbidden zones
+        void RtPfGenerateTunnel();
         const std::vector<vec2> &PfActiveFinishTiles() const
         {
                 return m_PfCustomFinishTiles.empty() ? m_PfFinishTiles : m_PfCustomFinishTiles;
@@ -852,43 +944,68 @@ public:
         }
 
         // --- State-Lattice A* (v1.56) ---
+        PfAStarRunContext PfMakeAStarRunContext();
+        bool PfAStarInit(PfAStarRunContext &Context);
         bool PfAStarInit();
+        int PfAStarStep(PfAStarRunContext &Context);
         int PfAStarStep();               // 0=cont, 1=goal, -1=failed
         // Segmented compressed node store (v6.15): every PF_NODE_SEG_SIZE
         // nodes the active tail is serialized + LZ4-compressed; old nodes are
         // read back through a 2-slot decompressed cache. Nodes are immutable
         // after push, so compaction never changes search results.
-        int PfNodeTotal() const { return m_PfASegTotal + (int)m_PfANodes.size(); }
+        int PfNodeTotal(const PfAStarSearchState &Search) const { return Search.m_SegTotal + (int)Search.m_Nodes.size(); }
+        int PfNodeTotal() const { return PfNodeTotal(m_PfSearch); }
+	int PfNodeAppend(PfAStarSearchState &Search, AStarNode &&Node);
 	int PfNodeAppend(AStarNode &&Node);
+	AStarNode PfNodeGet(PfAStarSearchState &Search, int Idx);
 	AStarNode PfNodeGet(int Idx);            // by value — no dangling refs into the cache
+	void PfCompactNodeSegment(PfAStarSearchState &Search);
 	void PfCompactNodeSegment();             // worker-thread only
+	void PfNodeStoreReset(PfAStarSearchState &Search);
 	void PfNodeStoreReset();                 // free all segments/cache (search stopped)
         void PfAStarReconstruct();
         // v6.15: event-chunked rollout refinement. PfRefineWindowSearch re-searches
         // one window (chunk edge pair) with an exact per-tick W=1 A* to the SAME
         // bit-exact end state; PfRefineFoundPath slides windows over the found
         // path and replay-verifies the refined package before committing it.
-        int PfRefineWindowSearch(const PfAState &Start, int StartFreeze, bool StartGrounded, int StartTickOffset,
+        int PfRefineWindowSearch(PfAStarRunContext &Context, const PfAState &Start, int StartFreeze, bool StartGrounded, int StartTickOffset,
                 const PfAState &Target, int TargetFreeze, bool TargetGrounded, bool ToFinish, int NodeBudget, int64_t &TickBudget,
                 std::vector<CNetObj_PlayerInput> &OutInputs, std::vector<PfAState> &OutStates);
-        void PfRefineFoundPath();
+        bool PfRefineFoundPath(PfAStarRunContext &Context, PfChunkResult &Result);
+        bool PfSearchCancelled(const PfAStarRunContext &Context) const;
+        bool PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined);
+        void PfBuildNodePath(PfAStarSearchState &Search, int GoalIdx, std::vector<vec2> &vPath, std::vector<PfHookSeg> &vHookSegs);
+        void PfBuildNodeInputs(PfAStarSearchState &Search, int GoalIdx, std::vector<CNetObj_PlayerInput> &vInputs);
         void PfAStarUpdatePreview();
+        // Live preview for a caller-supplied search (RT worker): same pick as
+        // PfAStarUpdatePreview, path written to Context.pPreviewPath.
+        void PfAStarUpdatePreviewFor(PfAStarRunContext &Context);
+        // RT live planning: publish a playable prefix from the best open node.
+        void RtPfPublishLivePrefix(PfAStarRunContext &Context);
         void PfAStarResimulatePath(int targetIdx);  // re-simulate path root→target, fill m_PfVPath
         float PfAStarHeuristic(const vec2 &pos, const vec2 &endPos);
         // Per-cell dynamic hook target cache (built on the first node in a
         // 64px cell, then re-validated segment by segment on every use).
+        const PfHookTargets *PfAStarHookTargetsFor(PfAStarSearchState &Search, const PfAState &core, CCollision *pColl, float hookLength);
         const PfHookTargets *PfAStarHookTargetsFor(const PfAState &core, CCollision *pColl, float hookLength);
         void PfThreadWorker();
-        void PfRheaWorker();
-        void PfBmctsWorker();
+        void PfRheaWorker(PfAStarRunContext &Context);
+        void PfBmctsWorker(PfAStarRunContext &Context);
         bool PfEvalSequence(const PfAState &cur, int curFreeze, int tickOffset,
                 const std::vector<CNetObj_PlayerInput> &inSeq, PfChunkResult &out, bool FastSim = false);
+        bool PfEvalSequence(PfAStarRunContext &Context, const PfAState &cur, int curFreeze, int tickOffset,
+                const std::vector<CNetObj_PlayerInput> &inSeq, PfChunkResult &out, bool FastSim = false);
         float PfSeqScore(const std::vector<vec2> &vFinishes, const PfChunkResult &res, bool freezeSupport);
+        float PfSeqScore(const PfAStarRunContext &Context, const PfChunkResult &res);
         void PfSeqApplyEnd(PfAState &st, const PfChunkResult &res);
+        static bool PfRefStateEq(const PfAState &a, const PfAState &b);
         void PfSeqAppend(std::vector<vec2> &fullTraj, std::vector<PfHookSeg> &fullSegs,
                 std::vector<CNetObj_PlayerInput> &fullInputs, const PfChunkResult &res, const std::vector<CNetObj_PlayerInput> &inSeq);
         void PfSeqFinalize(PfAState cur, int curFreeze, int tickOffset, std::vector<vec2> &fullTraj,
                 std::vector<PfHookSeg> &fullSegs, std::vector<CNetObj_PlayerInput> &fullInputs);
+        void PfSeqFinalize(PfAStarRunContext &Context, PfAState cur, int curFreeze, int tickOffset,
+                std::vector<vec2> &fullTraj, std::vector<PfHookSeg> &fullSegs,
+                std::vector<CNetObj_PlayerInput> &fullInputs);
 	void PfThreadStart();
 	void PfThreadStop();
 	void PfSpectateStart();
@@ -902,6 +1019,9 @@ public:
 	void UpdateRtPathfinder();              // per-tick playback + reconstruct (OnUpdate)
 	void RenderRtPathfinderPath();          // OnRender visuals (path/hooks/field/prev path)
 	void RtPfThreadWorker();                // planner loop (worker thread)
+	void RtPfCommitSearchOutput();          // main thread, with m_RtPfDataMutex held
+	bool RtPfMatchesAnchor(CCharacter &Character) const;
+	static bool RtPfMatchesState(CCharacter &Character, const PfAState &Anchor, int Freeze);
 	void RtPfComputeFlowField();            // own flow field into m_RtPfFlowField
 	const std::vector<vec2> &RtPfActiveFinishTiles() const;
 	bool RtPfIsAtFinishPos(const vec2 &Pos) const; // goal test: position on an active finish tile
@@ -910,7 +1030,8 @@ public:
 	void RtPfAfterEditorChange();           // invalidate the field, re-anchor if running
 	// Live playback: apply the next planned input to the real player.
 	// Called from CControls::SnapInput (same slot as the TAS real replay).
-	bool ApplyRtPfRealInput(CNetObj_PlayerInput *pInput);
+        bool ApplyRtPfRealInput(CNetObj_PlayerInput *pInput);
+        bool RtPfFakeAimOffset(vec2 *pOffset);
 	void UpdateRtPfTileEditor();            // separate RT tile editor (forbidden + finish)
 	void RenderRtPfTileEditor();
 	bool RtPfTileCanBeCustomFinish(int tx, int ty);

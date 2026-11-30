@@ -21,10 +21,202 @@
 #include <cmath>
 #include <vector>
 
-void CAimBot::OnConsoleInit()
+// Solve the grenade/target interception against CalcPos's parabola. For a
+// horizontal travel distance X and u = tan(angle):
+//   Y = X*u + Curvature/10000 * X^2 * (1 + u^2)
+// This is a quadratic in u. Target motion is led separately using its
+// simulated per-second velocity; projectile flight is not limited to a fixed
+// number of prediction ticks.
+static bool KxPredictGrenadeIntercept(const vec2 *pTargetPositions, int NumTicks, const vec2 &From, float Speed, float Curvature, const vec2 &TargetOffset, vec2 &OutTarget, vec2 &OutAimVector, float &OutFlightTicks)
 {
-	// v1.56.171 BUG9: kx_aimbot and kx_triggerbot are now MACRO_CONFIG_INT cvars
-	// (KxAimBot, KxTriggerBot). `toggle kx_aimbot 1 0` works in binds.
+	if(!pTargetPositions || NumTicks <= 0 || Speed <= 1.0f)
+		return false;
+
+	constexpr float MuzzleOffset = CCharacterCore::PhysicalSize() * 0.75f;
+	const vec2 TargetVelocity = (pTargetPositions[1] - pTargetPositions[0]) * (float)SERVER_TICK_SPEED;
+	const float CurvatureFactor = Curvature / 10000.0f;
+	float FlightTime = distance(From, pTargetPositions[0] + TargetOffset) / Speed;
+	vec2 Direction = normalize(pTargetPositions[0] + TargetOffset - From);
+
+	for(int Iter = 0; Iter < 8; ++Iter)
+	{
+		const vec2 Target = pTargetPositions[0] + TargetVelocity * FlightTime + TargetOffset;
+		vec2 Relative = Target - From - Direction * MuzzleOffset;
+		const float Horizontal = fabsf(Relative.x);
+		if(Horizontal < 0.001f)
+			return false;
+
+		float TanAngle;
+		if(fabsf(CurvatureFactor) < 0.000001f)
+			TanAngle = Relative.y / Horizontal;
+		else
+		{
+			const float A = CurvatureFactor * Horizontal * Horizontal;
+			const float B = Horizontal;
+			const float C = A - Relative.y;
+			const float Discriminant = B * B - 4.0f * A * C;
+			if(Discriminant < 0.0f)
+				return false;
+
+			const float Root = sqrtf(Discriminant);
+			const float TanLow = (-B + Root) / (2.0f * A);
+			const float TanHigh = (-B - Root) / (2.0f * A);
+			TanAngle = fabsf(TanLow) <= fabsf(TanHigh) ? TanLow : TanHigh;
+		}
+
+		const float CosAngle = 1.0f / sqrtf(1.0f + TanAngle * TanAngle);
+		const float SignX = Relative.x < 0.0f ? -1.0f : 1.0f;
+		Direction = vec2(SignX * CosAngle, TanAngle * CosAngle);
+		const float NewFlightTime = Horizontal / (Speed * CosAngle);
+		if(fabsf(NewFlightTime - FlightTime) < 0.0001f)
+		{
+			FlightTime = NewFlightTime;
+			break;
+		}
+		FlightTime = NewFlightTime;
+	}
+
+	OutFlightTicks = FlightTime * (float)SERVER_TICK_SPEED;
+	OutTarget = pTargetPositions[0] + TargetVelocity * FlightTime + TargetOffset;
+	OutAimVector = Direction * (MuzzleOffset + Speed * FlightTime);
+	return true;
+}
+
+static bool KxGrenadePathVisible(const CCollision *pCollision, const vec2 &From, const vec2 &AimVector, float Speed, float Curvature, float FlightTicks)
+{
+	if(!pCollision || length_squared(AimVector) < 0.001f)
+		return false;
+
+	const vec2 Direction = normalize(AimVector);
+	const vec2 Start = From + Direction * (CCharacterCore::PhysicalSize() * 0.75f);
+	const int Steps = std::max(1, (int)ceilf(FlightTicks * 2.0f));
+	vec2 Previous = Start;
+	for(int i = 1; i <= Steps; ++i)
+	{
+		const float Ticks = FlightTicks * i / (float)Steps;
+		const float SpeedTime = Speed * Ticks / (float)SERVER_TICK_SPEED;
+		const vec2 Current = Start + Direction * SpeedTime +
+			vec2(0.0f, Curvature / 10000.0f * SpeedTime * SpeedTime);
+		if(pCollision->IntersectLine(Previous, Current, nullptr, nullptr) != 0)
+			return false;
+		Previous = Current;
+	}
+	return true;
+}
+
+// Detect only the discrete diagonal transition between the two open tiles in
+// the .# / #. stencil. Mirrored corners and rays that step through either
+// orthogonal side tile are deliberately not accepted.
+static bool KxEdgeScannerTrace(const CCollision *pCollision, const vec2 &From, const vec2 &To, const vec2 &Corner)
+{
+	if(!pCollision || pCollision->GetWidth() <= 1 || pCollision->GetHeight() <= 1)
+		return false;
+
+	const float Distance = distance(From, To);
+	const int End = (int)Distance + 1;
+	if(End <= 0)
+		return false;
+
+	const int CornerSample = round_to_int(distance(From, Corner) / Distance * End);
+	const int Begin = std::max(0, CornerSample - 4);
+	const int Finish = std::min(End, CornerSample + 4);
+	int PrevX = -1;
+	int PrevY = -1;
+	for(int i = Begin; i <= Finish; ++i)
+	{
+		const float a = i / (float)End;
+		const vec2 Pos = mix(From, To, a);
+		const int X = round_to_int(Pos.x) / 32;
+		const int Y = round_to_int(Pos.y) / 32;
+		if(PrevX >= 0)
+		{
+			const int StepX = X - PrevX;
+			const int StepY = Y - PrevY;
+			if(StepX == StepY && (StepX == 1 || StepX == -1))
+			{
+				const int NWX = StepX > 0 ? PrevX : X;
+				const int NWY = StepY > 0 ? PrevY : Y;
+				const int SEX = NWX + 1;
+				const int SEY = NWY + 1;
+				if(NWX >= 0 && NWY >= 0 && SEX < pCollision->GetWidth() && SEY < pCollision->GetHeight())
+				{
+					const bool NW = pCollision->IsSolid(NWX * 32 + 16, NWY * 32 + 16);
+					const bool NE = pCollision->IsSolid(SEX * 32 + 16, NWY * 32 + 16);
+					const bool SW = pCollision->IsSolid(NWX * 32 + 16, SEY * 32 + 16);
+					const bool SE = pCollision->IsSolid(SEX * 32 + 16, SEY * 32 + 16);
+					if(!NW && NE && SW && !SE)
+						return true;
+				}
+			}
+		}
+		PrevX = X;
+		PrevY = Y;
+	}
+	return false;
+}
+
+// Find an aim point inside the target tee hitbox whose quantized input ray
+// actually crosses the allowed diagonal gap. No hook simulation or tuning
+// values are involved; this is shared by every weapon's target scan.
+static bool KxFindEdgeScannerPoint(const CCollision *pCollision, const vec2 &From, const vec2 &Target, vec2 &OutPoint)
+{
+	if(!pCollision || pCollision->GetWidth() <= 1 || pCollision->GetHeight() <= 1)
+		return false;
+
+	constexpr float HitRadius = CCharacterCore::PhysicalSize() - 1.0f;
+	const vec2 ToTarget = Target - From;
+	const float TargetDistance = length(ToTarget);
+	if(TargetDistance < 1.0f)
+		return false;
+	const float RadiusSq = HitRadius * HitRadius;
+	const int MinTileX = std::max(1, (int)std::floor((std::min(From.x, Target.x) - HitRadius) / 32.0f));
+	const int MaxTileX = std::min(pCollision->GetWidth() - 1, (int)std::ceil((std::max(From.x, Target.x) + HitRadius) / 32.0f));
+	const int MinTileY = std::max(1, (int)std::floor((std::min(From.y, Target.y) - HitRadius) / 32.0f));
+	const int MaxTileY = std::min(pCollision->GetHeight() - 1, (int)std::ceil((std::max(From.y, Target.y) + HitRadius) / 32.0f));
+
+	for(int TileY = MinTileY; TileY <= MaxTileY; ++TileY)
+	{
+		for(int TileX = MinTileX; TileX <= MaxTileX; ++TileX)
+		{
+			const vec2 Corner((float)TileX * 32.0f, (float)TileY * 32.0f);
+			vec2 Dir = Corner - From;
+			const float CornerDistance = length(Dir);
+			if(CornerDistance < 1.0f)
+				continue;
+			Dir /= CornerDistance;
+			const float Along = dot(Target - From, Dir);
+			if(Along <= CornerDistance || Along > TargetDistance + HitRadius)
+				continue;
+			const vec2 Projected = From + Dir * Along;
+			if(length_squared(Projected - Target) >= RadiusSq)
+				continue;
+
+			// SnapInput sends integer aim offsets. Scan nearby quantized rays
+			// around the geometric corner ray and validate each actual path.
+			const vec2 BaseOffset((float)(int)(Projected.x - From.x), (float)(int)(Projected.y - From.y));
+			for(int Ring = 0; Ring <= 3; ++Ring)
+			{
+				const int Rays = Ring == 0 ? 1 : 16;
+				for(int Ray = 0; Ray < Rays; ++Ray)
+				{
+					const float Angle = 2.0f * pi * Ray / Rays;
+					const vec2 Nudge = Ring == 0 ? vec2(0, 0) :
+						vec2((float)round_to_int(cosf(Angle) * Ring), (float)round_to_int(sinf(Angle) * Ring));
+					const vec2 Candidate = From + BaseOffset + Nudge;
+					if(length_squared(Candidate - Target) >= RadiusSq)
+						continue;
+					if(!KxEdgeScannerTrace(pCollision, From, Candidate, Corner))
+						continue;
+					if(pCollision->IntersectLineTeleHookFast(From, Candidate, nullptr, nullptr) != 0)
+						continue;
+
+					OutPoint = Candidate;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
 }
 
 // v1.56.255: per-weapon cvar tables — one entry per weapon, same order as
@@ -36,9 +228,7 @@ struct KxAbCvars
 	int *pFov;
 	int *pRadius;
 	int *pRaycastShow;
-	int *pRules;
 	int *pUseAngle;
-	int *pPredict;
 	int *pJitter;
 	int *pAimMode;
 	int *pTeam;
@@ -59,61 +249,61 @@ struct KxAbCvars
 
 static const KxAbCvars s_aAbCvars[] = {
 	{&g_Config.m_KxAbHammerEnabled, &g_Config.m_KxAbHammerFov, &g_Config.m_KxAbHammerRadius,
-		&g_Config.m_KxAbHammerRaycastShow, &g_Config.m_KxAbHammerRules, &g_Config.m_KxAbHammerUseAngle,
-		&g_Config.m_KxAbHammerPredict, &g_Config.m_KxAbHammerJitter, &g_Config.m_KxAbHammerAimMode,
+		&g_Config.m_KxAbHammerRaycastShow, &g_Config.m_KxAbHammerUseAngle,
+		&g_Config.m_KxAbHammerJitter, &g_Config.m_KxAbHammerAimMode,
 		&g_Config.m_KxAbHammerTeam, &g_Config.m_KxAbHammerFriend, &g_Config.m_KxAbHammerDummy,
 		&g_Config.m_KxAbHammerClanmate, &g_Config.m_KxAbHammerTargetsFilter, g_Config.m_KxAbHammerTargetsIds,
 		&g_Config.m_KxAbHammerFreeze, &g_Config.m_KxAbHammerFngFreeze, &g_Config.m_KxAbHammerAutoSwitch, &g_Config.m_KxAbHammerPriority,
 		&g_Config.m_KxAbHammerSilent, &g_Config.m_KxAbHammerSmoothSpeed,
 		&g_Config.m_KxAbHammerSmoothCenterSnap, &g_Config.m_KxAbHammerOffWhileFreeze},
 	{&g_Config.m_KxAbPistolEnabled, &g_Config.m_KxAbPistolFov, &g_Config.m_KxAbPistolRadius,
-		&g_Config.m_KxAbPistolRaycastShow, &g_Config.m_KxAbPistolRules, &g_Config.m_KxAbPistolUseAngle,
-		&g_Config.m_KxAbPistolPredict, &g_Config.m_KxAbPistolJitter, &g_Config.m_KxAbPistolAimMode,
+		&g_Config.m_KxAbPistolRaycastShow, &g_Config.m_KxAbPistolUseAngle,
+		&g_Config.m_KxAbPistolJitter, &g_Config.m_KxAbPistolAimMode,
 		&g_Config.m_KxAbPistolTeam, &g_Config.m_KxAbPistolFriend, &g_Config.m_KxAbPistolDummy,
 		&g_Config.m_KxAbPistolClanmate, &g_Config.m_KxAbPistolTargetsFilter, g_Config.m_KxAbPistolTargetsIds,
 		&g_Config.m_KxAbPistolFreeze, &g_Config.m_KxAbPistolFngFreeze, &g_Config.m_KxAbPistolAutoSwitch, &g_Config.m_KxAbPistolPriority,
 		&g_Config.m_KxAbPistolSilent, &g_Config.m_KxAbPistolSmoothSpeed,
 		&g_Config.m_KxAbPistolSmoothCenterSnap, &g_Config.m_KxAbPistolOffWhileFreeze},
 	{&g_Config.m_KxAbShotgunEnabled, &g_Config.m_KxAbShotgunFov, &g_Config.m_KxAbShotgunRadius,
-		&g_Config.m_KxAbShotgunRaycastShow, &g_Config.m_KxAbShotgunRules, &g_Config.m_KxAbShotgunUseAngle,
-		&g_Config.m_KxAbShotgunPredict, &g_Config.m_KxAbShotgunJitter, &g_Config.m_KxAbShotgunAimMode,
+		&g_Config.m_KxAbShotgunRaycastShow, &g_Config.m_KxAbShotgunUseAngle,
+		&g_Config.m_KxAbShotgunJitter, &g_Config.m_KxAbShotgunAimMode,
 		&g_Config.m_KxAbShotgunTeam, &g_Config.m_KxAbShotgunFriend, &g_Config.m_KxAbShotgunDummy,
 		&g_Config.m_KxAbShotgunClanmate, &g_Config.m_KxAbShotgunTargetsFilter, g_Config.m_KxAbShotgunTargetsIds,
 		&g_Config.m_KxAbShotgunFreeze, &g_Config.m_KxAbShotgunFngFreeze, &g_Config.m_KxAbShotgunAutoSwitch, &g_Config.m_KxAbShotgunPriority,
 		&g_Config.m_KxAbShotgunSilent, &g_Config.m_KxAbShotgunSmoothSpeed,
 		&g_Config.m_KxAbShotgunSmoothCenterSnap, &g_Config.m_KxAbShotgunOffWhileFreeze},
 	{&g_Config.m_KxAbGrenadeEnabled, &g_Config.m_KxAbGrenadeFov, &g_Config.m_KxAbGrenadeRadius,
-		&g_Config.m_KxAbGrenadeRaycastShow, &g_Config.m_KxAbGrenadeRules, &g_Config.m_KxAbGrenadeUseAngle,
-		&g_Config.m_KxAbGrenadePredict, &g_Config.m_KxAbGrenadeJitter, &g_Config.m_KxAbGrenadeAimMode,
+		&g_Config.m_KxAbGrenadeRaycastShow, &g_Config.m_KxAbGrenadeUseAngle,
+		&g_Config.m_KxAbGrenadeJitter, &g_Config.m_KxAbGrenadeAimMode,
 		&g_Config.m_KxAbGrenadeTeam, &g_Config.m_KxAbGrenadeFriend, &g_Config.m_KxAbGrenadeDummy,
 		&g_Config.m_KxAbGrenadeClanmate, &g_Config.m_KxAbGrenadeTargetsFilter, g_Config.m_KxAbGrenadeTargetsIds,
 		&g_Config.m_KxAbGrenadeFreeze, &g_Config.m_KxAbGrenadeFngFreeze, &g_Config.m_KxAbGrenadeAutoSwitch, &g_Config.m_KxAbGrenadePriority,
 		&g_Config.m_KxAbGrenadeSilent, &g_Config.m_KxAbGrenadeSmoothSpeed,
 		&g_Config.m_KxAbGrenadeSmoothCenterSnap, &g_Config.m_KxAbGrenadeOffWhileFreeze},
 	{&g_Config.m_KxAbLaserEnabled, &g_Config.m_KxAbLaserFov, &g_Config.m_KxAbLaserRadius,
-		&g_Config.m_KxAbLaserRaycastShow, &g_Config.m_KxAbLaserRules, &g_Config.m_KxAbLaserUseAngle,
-		&g_Config.m_KxAbLaserPredict, &g_Config.m_KxAbLaserJitter, &g_Config.m_KxAbLaserAimMode,
+		&g_Config.m_KxAbLaserRaycastShow, &g_Config.m_KxAbLaserUseAngle,
+		&g_Config.m_KxAbLaserJitter, &g_Config.m_KxAbLaserAimMode,
 		&g_Config.m_KxAbLaserTeam, &g_Config.m_KxAbLaserFriend, &g_Config.m_KxAbLaserDummy,
 		&g_Config.m_KxAbLaserClanmate, &g_Config.m_KxAbLaserTargetsFilter, g_Config.m_KxAbLaserTargetsIds,
 		&g_Config.m_KxAbLaserFreeze, &g_Config.m_KxAbLaserFngFreeze, &g_Config.m_KxAbLaserAutoSwitch, &g_Config.m_KxAbLaserPriority,
 		&g_Config.m_KxAbLaserSilent, &g_Config.m_KxAbLaserSmoothSpeed,
 		&g_Config.m_KxAbLaserSmoothCenterSnap, &g_Config.m_KxAbLaserOffWhileFreeze},
 	{&g_Config.m_KxAbNinjaEnabled, &g_Config.m_KxAbNinjaFov, &g_Config.m_KxAbNinjaRadius,
-		&g_Config.m_KxAbNinjaRaycastShow, &g_Config.m_KxAbNinjaRules, &g_Config.m_KxAbNinjaUseAngle,
-		&g_Config.m_KxAbNinjaPredict, &g_Config.m_KxAbNinjaJitter, &g_Config.m_KxAbNinjaAimMode,
+		&g_Config.m_KxAbNinjaRaycastShow, &g_Config.m_KxAbNinjaUseAngle,
+		&g_Config.m_KxAbNinjaJitter, &g_Config.m_KxAbNinjaAimMode,
 		&g_Config.m_KxAbNinjaTeam, &g_Config.m_KxAbNinjaFriend, &g_Config.m_KxAbNinjaDummy,
 		&g_Config.m_KxAbNinjaClanmate, &g_Config.m_KxAbNinjaTargetsFilter, g_Config.m_KxAbNinjaTargetsIds,
 		&g_Config.m_KxAbNinjaFreeze, &g_Config.m_KxAbNinjaFngFreeze, &g_Config.m_KxAbNinjaAutoSwitch, &g_Config.m_KxAbNinjaPriority,
 		&g_Config.m_KxAbNinjaSilent, &g_Config.m_KxAbNinjaSmoothSpeed,
 		&g_Config.m_KxAbNinjaSmoothCenterSnap, &g_Config.m_KxAbNinjaOffWhileFreeze},
-	{&g_Config.m_KxAbHookEnabled, &g_Config.m_KxAbHookFov, &g_Config.m_KxAbHookRadius,
-		&g_Config.m_KxAbHookRaycastShow, &g_Config.m_KxAbHookRules, &g_Config.m_KxAbHookUseAngle,
-		&g_Config.m_KxAbHookPredict, &g_Config.m_KxAbHookJitter, &g_Config.m_KxAbHookAimMode,
-		&g_Config.m_KxAbHookTeam, &g_Config.m_KxAbHookFriend, &g_Config.m_KxAbHookDummy,
-		&g_Config.m_KxAbHookClanmate, &g_Config.m_KxAbHookTargetsFilter, g_Config.m_KxAbHookTargetsIds,
-		&g_Config.m_KxAbHookFreeze, &g_Config.m_KxAbHookFngFreeze, &g_Config.m_KxAbHookAutoSwitch, &g_Config.m_KxAbHookPriority,
-		&g_Config.m_KxAbHookSilent, &g_Config.m_KxAbHookSmoothSpeed,
-		&g_Config.m_KxAbHookSmoothCenterSnap, &g_Config.m_KxAbHookOffWhileFreeze},
+	{&g_Config.m_KxAbTeeHookEnabled, &g_Config.m_KxAbTeeHookFov, &g_Config.m_KxAbTeeHookRadius,
+		&g_Config.m_KxAbTeeHookRaycastShow, &g_Config.m_KxAbTeeHookUseAngle,
+		&g_Config.m_KxAbTeeHookJitter, &g_Config.m_KxAbTeeHookAimMode,
+		&g_Config.m_KxAbTeeHookTeam, &g_Config.m_KxAbTeeHookFriend, &g_Config.m_KxAbTeeHookDummy,
+		&g_Config.m_KxAbTeeHookClanmate, &g_Config.m_KxAbTeeHookTargetsFilter, g_Config.m_KxAbTeeHookTargetsIds,
+		&g_Config.m_KxAbTeeHookFreeze, &g_Config.m_KxAbTeeHookFngFreeze, &g_Config.m_KxAbTeeHookAutoSwitch, &g_Config.m_KxAbTeeHookPriority,
+		&g_Config.m_KxAbTeeHookSilent, &g_Config.m_KxAbTeeHookSmoothSpeed,
+		&g_Config.m_KxAbTeeHookSmoothCenterSnap, &g_Config.m_KxAbTeeHookOffWhileFreeze},
 };
 
 // v1.56.292: pTrigger removed — the Trigger fire/hook dropdown is gone
@@ -125,7 +315,6 @@ struct KxTbCvars
 	int *pFov;
 	int *pRadius;
 	int *pRaycastShow;
-	int *pRules;
 	int *pTeam;
 	int *pFriend;
 	int *pDummy;
@@ -137,6 +326,7 @@ struct KxTbCvars
 	int *pAutoSwitch;
 	int *pPriority;
 	int *pLatency;
+	int *pLatencyMin;
 	int *pUseSilentAB;
 	int *pOffWhileFreeze;
 };
@@ -144,54 +334,54 @@ struct KxTbCvars
 static const KxTbCvars s_aTbCvars[] = {
 	{&g_Config.m_KxTbHammerEnabled, &g_Config.m_KxTbHammerTriggerMode,
 		&g_Config.m_KxTbHammerFov, &g_Config.m_KxTbHammerRadius,
-		&g_Config.m_KxTbHammerRaycastShow, &g_Config.m_KxTbHammerRules,
+		&g_Config.m_KxTbHammerRaycastShow,
 		&g_Config.m_KxTbHammerTeam, &g_Config.m_KxTbHammerFriend, &g_Config.m_KxTbHammerDummy,
 		&g_Config.m_KxTbHammerClanmate, &g_Config.m_KxTbHammerTargetsFilter, g_Config.m_KxTbHammerTargetsIds,
-		&g_Config.m_KxTbHammerFreeze, &g_Config.m_KxTbHammerFngFreeze, &g_Config.m_KxTbHammerAutoSwitch, &g_Config.m_KxTbHammerPriority, &g_Config.m_KxTbHammerLatency, &g_Config.m_KxTbHammerUseSilentAB, &g_Config.m_KxTbHammerOffWhileFreeze},
+		&g_Config.m_KxTbHammerFreeze, &g_Config.m_KxTbHammerFngFreeze, &g_Config.m_KxTbHammerAutoSwitch, &g_Config.m_KxTbHammerPriority, &g_Config.m_KxTbHammerLatency, &g_Config.m_KxTbHammerLatencyMin, &g_Config.m_KxTbHammerUseSilentAB, &g_Config.m_KxTbHammerOffWhileFreeze},
 	{&g_Config.m_KxTbPistolEnabled, &g_Config.m_KxTbPistolTriggerMode,
 		&g_Config.m_KxTbPistolFov, &g_Config.m_KxTbPistolRadius,
-		&g_Config.m_KxTbPistolRaycastShow, &g_Config.m_KxTbPistolRules,
+		&g_Config.m_KxTbPistolRaycastShow,
 		&g_Config.m_KxTbPistolTeam, &g_Config.m_KxTbPistolFriend, &g_Config.m_KxTbPistolDummy,
 		&g_Config.m_KxTbPistolClanmate, &g_Config.m_KxTbPistolTargetsFilter, g_Config.m_KxTbPistolTargetsIds,
-		&g_Config.m_KxTbPistolFreeze, &g_Config.m_KxTbPistolFngFreeze, &g_Config.m_KxTbPistolAutoSwitch, &g_Config.m_KxTbPistolPriority, &g_Config.m_KxTbPistolLatency, &g_Config.m_KxTbPistolUseSilentAB, &g_Config.m_KxTbPistolOffWhileFreeze},
+		&g_Config.m_KxTbPistolFreeze, &g_Config.m_KxTbPistolFngFreeze, &g_Config.m_KxTbPistolAutoSwitch, &g_Config.m_KxTbPistolPriority, &g_Config.m_KxTbPistolLatency, &g_Config.m_KxTbPistolLatencyMin, &g_Config.m_KxTbPistolUseSilentAB, &g_Config.m_KxTbPistolOffWhileFreeze},
 	{&g_Config.m_KxTbShotgunEnabled, &g_Config.m_KxTbShotgunTriggerMode,
 		&g_Config.m_KxTbShotgunFov, &g_Config.m_KxTbShotgunRadius,
-		&g_Config.m_KxTbShotgunRaycastShow, &g_Config.m_KxTbShotgunRules,
+		&g_Config.m_KxTbShotgunRaycastShow,
 		&g_Config.m_KxTbShotgunTeam, &g_Config.m_KxTbShotgunFriend, &g_Config.m_KxTbShotgunDummy,
 		&g_Config.m_KxTbShotgunClanmate, &g_Config.m_KxTbShotgunTargetsFilter, g_Config.m_KxTbShotgunTargetsIds,
-		&g_Config.m_KxTbShotgunFreeze, &g_Config.m_KxTbShotgunFngFreeze, &g_Config.m_KxTbShotgunAutoSwitch, &g_Config.m_KxTbShotgunPriority, &g_Config.m_KxTbShotgunLatency, &g_Config.m_KxTbShotgunUseSilentAB, &g_Config.m_KxTbShotgunOffWhileFreeze},
+		&g_Config.m_KxTbShotgunFreeze, &g_Config.m_KxTbShotgunFngFreeze, &g_Config.m_KxTbShotgunAutoSwitch, &g_Config.m_KxTbShotgunPriority, &g_Config.m_KxTbShotgunLatency, &g_Config.m_KxTbShotgunLatencyMin, &g_Config.m_KxTbShotgunUseSilentAB, &g_Config.m_KxTbShotgunOffWhileFreeze},
 	{&g_Config.m_KxTbGrenadeEnabled, &g_Config.m_KxTbGrenadeTriggerMode,
 		&g_Config.m_KxTbGrenadeFov, &g_Config.m_KxTbGrenadeRadius,
-		&g_Config.m_KxTbGrenadeRaycastShow, &g_Config.m_KxTbGrenadeRules,
+		&g_Config.m_KxTbGrenadeRaycastShow,
 		&g_Config.m_KxTbGrenadeTeam, &g_Config.m_KxTbGrenadeFriend, &g_Config.m_KxTbGrenadeDummy,
 		&g_Config.m_KxTbGrenadeClanmate, &g_Config.m_KxTbGrenadeTargetsFilter, g_Config.m_KxTbGrenadeTargetsIds,
-		&g_Config.m_KxTbGrenadeFreeze, &g_Config.m_KxTbGrenadeFngFreeze, &g_Config.m_KxTbGrenadeAutoSwitch, &g_Config.m_KxTbGrenadePriority, &g_Config.m_KxTbGrenadeLatency, &g_Config.m_KxTbGrenadeUseSilentAB, &g_Config.m_KxTbGrenadeOffWhileFreeze},
+		&g_Config.m_KxTbGrenadeFreeze, &g_Config.m_KxTbGrenadeFngFreeze, &g_Config.m_KxTbGrenadeAutoSwitch, &g_Config.m_KxTbGrenadePriority, &g_Config.m_KxTbGrenadeLatency, &g_Config.m_KxTbGrenadeLatencyMin, &g_Config.m_KxTbGrenadeUseSilentAB, &g_Config.m_KxTbGrenadeOffWhileFreeze},
 	{&g_Config.m_KxTbLaserEnabled, &g_Config.m_KxTbLaserTriggerMode,
 		&g_Config.m_KxTbLaserFov, &g_Config.m_KxTbLaserRadius,
-		&g_Config.m_KxTbLaserRaycastShow, &g_Config.m_KxTbLaserRules,
+		&g_Config.m_KxTbLaserRaycastShow,
 		&g_Config.m_KxTbLaserTeam, &g_Config.m_KxTbLaserFriend, &g_Config.m_KxTbLaserDummy,
 		&g_Config.m_KxTbLaserClanmate, &g_Config.m_KxTbLaserTargetsFilter, g_Config.m_KxTbLaserTargetsIds,
-		&g_Config.m_KxTbLaserFreeze, &g_Config.m_KxTbLaserFngFreeze, &g_Config.m_KxTbLaserAutoSwitch, &g_Config.m_KxTbLaserPriority, &g_Config.m_KxTbLaserLatency, &g_Config.m_KxTbLaserUseSilentAB, &g_Config.m_KxTbLaserOffWhileFreeze},
+		&g_Config.m_KxTbLaserFreeze, &g_Config.m_KxTbLaserFngFreeze, &g_Config.m_KxTbLaserAutoSwitch, &g_Config.m_KxTbLaserPriority, &g_Config.m_KxTbLaserLatency, &g_Config.m_KxTbLaserLatencyMin, &g_Config.m_KxTbLaserUseSilentAB, &g_Config.m_KxTbLaserOffWhileFreeze},
 	{&g_Config.m_KxTbNinjaEnabled, &g_Config.m_KxTbNinjaTriggerMode,
 		&g_Config.m_KxTbNinjaFov, &g_Config.m_KxTbNinjaRadius,
-		&g_Config.m_KxTbNinjaRaycastShow, &g_Config.m_KxTbNinjaRules,
+		&g_Config.m_KxTbNinjaRaycastShow,
 		&g_Config.m_KxTbNinjaTeam, &g_Config.m_KxTbNinjaFriend, &g_Config.m_KxTbNinjaDummy,
 		&g_Config.m_KxTbNinjaClanmate, &g_Config.m_KxTbNinjaTargetsFilter, g_Config.m_KxTbNinjaTargetsIds,
-		&g_Config.m_KxTbNinjaFreeze, &g_Config.m_KxTbNinjaFngFreeze, &g_Config.m_KxTbNinjaAutoSwitch, &g_Config.m_KxTbNinjaPriority, &g_Config.m_KxTbNinjaLatency, &g_Config.m_KxTbNinjaUseSilentAB, &g_Config.m_KxTbNinjaOffWhileFreeze},
+		&g_Config.m_KxTbNinjaFreeze, &g_Config.m_KxTbNinjaFngFreeze, &g_Config.m_KxTbNinjaAutoSwitch, &g_Config.m_KxTbNinjaPriority, &g_Config.m_KxTbNinjaLatency, &g_Config.m_KxTbNinjaLatencyMin, &g_Config.m_KxTbNinjaUseSilentAB, &g_Config.m_KxTbNinjaOffWhileFreeze},
 	// v1.56.292: Hook (index 6) — the Hook trigger channel.
-	{&g_Config.m_KxTbHookEnabled, &g_Config.m_KxTbHookTriggerMode,
-		&g_Config.m_KxTbHookFov, &g_Config.m_KxTbHookRadius,
-		&g_Config.m_KxTbHookRaycastShow, &g_Config.m_KxTbHookRules,
-		&g_Config.m_KxTbHookTeam, &g_Config.m_KxTbHookFriend, &g_Config.m_KxTbHookDummy,
-		&g_Config.m_KxTbHookClanmate, &g_Config.m_KxTbHookTargetsFilter, g_Config.m_KxTbHookTargetsIds,
-		&g_Config.m_KxTbHookFreeze, &g_Config.m_KxTbHookFngFreeze, &g_Config.m_KxTbHookAutoSwitch, &g_Config.m_KxTbHookPriority, &g_Config.m_KxTbHookLatency, &g_Config.m_KxTbHookUseSilentAB, &g_Config.m_KxTbHookOffWhileFreeze},
+	{&g_Config.m_KxTbTeeHookEnabled, &g_Config.m_KxTbTeeHookTriggerMode,
+		&g_Config.m_KxTbTeeHookFov, &g_Config.m_KxTbTeeHookRadius,
+		&g_Config.m_KxTbTeeHookRaycastShow,
+		&g_Config.m_KxTbTeeHookTeam, &g_Config.m_KxTbTeeHookFriend, &g_Config.m_KxTbTeeHookDummy,
+		&g_Config.m_KxTbTeeHookClanmate, &g_Config.m_KxTbTeeHookTargetsFilter, g_Config.m_KxTbTeeHookTargetsIds,
+		&g_Config.m_KxTbTeeHookFreeze, &g_Config.m_KxTbTeeHookFngFreeze, &g_Config.m_KxTbTeeHookAutoSwitch, &g_Config.m_KxTbTeeHookPriority, &g_Config.m_KxTbTeeHookLatency, &g_Config.m_KxTbTeeHookLatencyMin, &g_Config.m_KxTbTeeHookUseSilentAB, &g_Config.m_KxTbTeeHookOffWhileFreeze},
 };
 
 // v1.56.294: AimBot Hook per-entity cvars — entity modes 1..5: 0 = Hookable,
 // 1 = Unhookable, 2 = Freeze, 3 = Death, 4 = Others. Entity mode 0 (Tee)
-// keeps s_aAbCvars[6] (the kx_ab_hook_* block). A separate struct: map blocks
-// have no player filters, no prediction (blocks don't move), no Rules (the
-// line-of-sight rule is fixed) and no weapon auto-switch — those settings are
+// keeps s_aAbCvars[6] (the kx_ab_tee_hook_* block). A separate struct: map blocks
+// have no player filters, no prediction (blocks don't move), fixed visibility
+// checks and no weapon auto-switch — those settings are
 // meaningless here and are not exposed at all.
 struct KxAbEntCvars
 {
@@ -209,11 +399,11 @@ struct KxAbEntCvars
 };
 
 static const KxAbEntCvars s_aAbEntCvars[] = {
-	{&g_Config.m_KxAbEntHookableEnabled, &g_Config.m_KxAbEntHookableFov, &g_Config.m_KxAbEntHookableRadius,
-		&g_Config.m_KxAbEntHookableRaycastShow, &g_Config.m_KxAbEntHookableJitter, &g_Config.m_KxAbEntHookableAimMode,
-		&g_Config.m_KxAbEntHookableSilent, &g_Config.m_KxAbEntHookableSmoothSpeed,
-		&g_Config.m_KxAbEntHookableSmoothCenterSnap, &g_Config.m_KxAbEntHookablePriority,
-		&g_Config.m_KxAbEntHookableOffWhileFreeze},
+	{&g_Config.m_KxAbTileHookEnabled, &g_Config.m_KxAbTileHookFov, &g_Config.m_KxAbTileHookRadius,
+		&g_Config.m_KxAbTileHookRaycastShow, &g_Config.m_KxAbTileHookJitter, &g_Config.m_KxAbTileHookAimMode,
+		&g_Config.m_KxAbTileHookSilent, &g_Config.m_KxAbTileHookSmoothSpeed,
+		&g_Config.m_KxAbTileHookSmoothCenterSnap, &g_Config.m_KxAbTileHookPriority,
+		&g_Config.m_KxAbTileHookOffWhileFreeze},
 	{&g_Config.m_KxAbEntUnhookableEnabled, &g_Config.m_KxAbEntUnhookableFov, &g_Config.m_KxAbEntUnhookableRadius,
 		&g_Config.m_KxAbEntUnhookableRaycastShow, &g_Config.m_KxAbEntUnhookableJitter, &g_Config.m_KxAbEntUnhookableAimMode,
 		&g_Config.m_KxAbEntUnhookableSilent, &g_Config.m_KxAbEntUnhookableSmoothSpeed,
@@ -246,31 +436,32 @@ struct KxTbEntCvars
 	int *pRaycastShow;
 	int *pPriority;
 	int *pLatency;
+	int *pLatencyMin;
 	int *pUseSilentAB;
 	int *pOffWhileFreeze;
 };
 
 static const KxTbEntCvars s_aTbEntCvars[] = {
-	{&g_Config.m_KxTbEntHookableEnabled, &g_Config.m_KxTbEntHookableTriggerMode,
-		&g_Config.m_KxTbEntHookableFov, &g_Config.m_KxTbEntHookableRadius,
-		&g_Config.m_KxTbEntHookableRaycastShow,
-		&g_Config.m_KxTbEntHookablePriority, &g_Config.m_KxTbEntHookableLatency, &g_Config.m_KxTbEntHookableUseSilentAB, &g_Config.m_KxTbEntHookableOffWhileFreeze},
+	{&g_Config.m_KxTbTileHookEnabled, &g_Config.m_KxTbTileHookTriggerMode,
+		&g_Config.m_KxTbTileHookFov, &g_Config.m_KxTbTileHookRadius,
+		&g_Config.m_KxTbTileHookRaycastShow,
+		&g_Config.m_KxTbTileHookPriority, &g_Config.m_KxTbTileHookLatency, &g_Config.m_KxTbTileHookLatencyMin, &g_Config.m_KxTbTileHookUseSilentAB, &g_Config.m_KxTbTileHookOffWhileFreeze},
 	{&g_Config.m_KxTbEntUnhookableEnabled, &g_Config.m_KxTbEntUnhookableTriggerMode,
 		&g_Config.m_KxTbEntUnhookableFov, &g_Config.m_KxTbEntUnhookableRadius,
 		&g_Config.m_KxTbEntUnhookableRaycastShow,
-		&g_Config.m_KxTbEntUnhookablePriority, &g_Config.m_KxTbEntUnhookableLatency, &g_Config.m_KxTbEntUnhookableUseSilentAB, &g_Config.m_KxTbEntUnhookableOffWhileFreeze},
+		&g_Config.m_KxTbEntUnhookablePriority, &g_Config.m_KxTbEntUnhookableLatency, nullptr, &g_Config.m_KxTbEntUnhookableUseSilentAB, &g_Config.m_KxTbEntUnhookableOffWhileFreeze},
 	{&g_Config.m_KxTbEntFreezeEnabled, &g_Config.m_KxTbEntFreezeTriggerMode,
 		&g_Config.m_KxTbEntFreezeFov, &g_Config.m_KxTbEntFreezeRadius,
 		&g_Config.m_KxTbEntFreezeRaycastShow,
-		&g_Config.m_KxTbEntFreezePriority, &g_Config.m_KxTbEntFreezeLatency, &g_Config.m_KxTbEntFreezeUseSilentAB, &g_Config.m_KxTbEntFreezeOffWhileFreeze},
+		&g_Config.m_KxTbEntFreezePriority, &g_Config.m_KxTbEntFreezeLatency, nullptr, &g_Config.m_KxTbEntFreezeUseSilentAB, &g_Config.m_KxTbEntFreezeOffWhileFreeze},
 	{&g_Config.m_KxTbEntDeathEnabled, &g_Config.m_KxTbEntDeathTriggerMode,
 		&g_Config.m_KxTbEntDeathFov, &g_Config.m_KxTbEntDeathRadius,
 		&g_Config.m_KxTbEntDeathRaycastShow,
-		&g_Config.m_KxTbEntDeathPriority, &g_Config.m_KxTbEntDeathLatency, &g_Config.m_KxTbEntDeathUseSilentAB, &g_Config.m_KxTbEntDeathOffWhileFreeze},
+		&g_Config.m_KxTbEntDeathPriority, &g_Config.m_KxTbEntDeathLatency, nullptr, &g_Config.m_KxTbEntDeathUseSilentAB, &g_Config.m_KxTbEntDeathOffWhileFreeze},
 	{&g_Config.m_KxTbEntOthersEnabled, &g_Config.m_KxTbEntOthersTriggerMode,
 		&g_Config.m_KxTbEntOthersFov, &g_Config.m_KxTbEntOthersRadius,
 		&g_Config.m_KxTbEntOthersRaycastShow,
-		&g_Config.m_KxTbEntOthersPriority, &g_Config.m_KxTbEntOthersLatency, &g_Config.m_KxTbEntOthersUseSilentAB, &g_Config.m_KxTbEntOthersOffWhileFreeze},
+		&g_Config.m_KxTbEntOthersPriority, &g_Config.m_KxTbEntOthersLatency, nullptr, &g_Config.m_KxTbEntOthersUseSilentAB, &g_Config.m_KxTbEntOthersOffWhileFreeze},
 };
 
 // v1.56.294: weapon tables only — every pointer is set, so no nullptr checks.
@@ -280,9 +471,7 @@ static void KxAbPull(CAimBot::SWeaponSettings &s, const KxAbCvars &c)
 	s.m_Fov = (float)*c.pFov;
 	s.m_Radius = (float)*c.pRadius;
 	s.m_UseRaycastShow = *c.pRaycastShow != 0;
-	s.m_Rules = *c.pRules;
-	s.m_UseAngle = *c.pUseAngle != 0;
-	s.m_Predict = *c.pPredict != 0;
+	s.m_UseAngle = true;
 	s.m_Jitter = (float)*c.pJitter;
 	s.m_AimMode = *c.pAimMode;
 	s.m_Silent = *c.pSilent != 0;
@@ -307,9 +496,7 @@ static void KxAbPush(const CAimBot::SWeaponSettings &s, const KxAbCvars &c)
 	*c.pFov = (int)(s.m_Fov + 0.5f);
 	*c.pRadius = (int)(s.m_Radius + 0.5f);
 	*c.pRaycastShow = s.m_UseRaycastShow ? 1 : 0;
-	*c.pRules = s.m_Rules;
-	*c.pUseAngle = s.m_UseAngle ? 1 : 0;
-	*c.pPredict = s.m_Predict ? 1 : 0;
+	*c.pUseAngle = 1;
 	*c.pJitter = (int)(s.m_Jitter + 0.5f);
 	*c.pAimMode = s.m_AimMode;
 	*c.pSilent = s.m_Silent ? 1 : 0;
@@ -335,7 +522,6 @@ static void KxTbPull(CAimBot::SWeaponSettings &s, const KxTbCvars &c)
 	s.m_Fov = (float)*c.pFov;
 	s.m_Radius = (float)*c.pRadius;
 	s.m_UseRaycastShow = *c.pRaycastShow != 0;
-	s.m_Rules = *c.pRules;
 	s.m_TeamFilter = *c.pTeam;
 	s.m_FriendFilter = *c.pFriend;
 	s.m_DummyFilter = *c.pDummy;
@@ -346,7 +532,8 @@ static void KxTbPull(CAimBot::SWeaponSettings &s, const KxTbCvars &c)
 	s.m_FngFreeze = *c.pFngFreeze != 0;
 	s.m_AutoSwitchWeapon = *c.pAutoSwitch != 0;
 	s.m_Priority = *c.pPriority;
-	s.m_RandomLatency = *c.pLatency;
+	s.m_RandomLatencyMax = *c.pLatency;
+	s.m_RandomLatencyMin = *c.pLatencyMin;
 	s.m_UseSilentChannelAB = *c.pUseSilentAB != 0;
 	s.m_OffWhileFreeze = *c.pOffWhileFreeze != 0;
 }
@@ -358,7 +545,6 @@ static void KxTbPush(const CAimBot::SWeaponSettings &s, const KxTbCvars &c)
 	*c.pFov = (int)(s.m_Fov + 0.5f);
 	*c.pRadius = (int)(s.m_Radius + 0.5f);
 	*c.pRaycastShow = s.m_UseRaycastShow ? 1 : 0;
-	*c.pRules = s.m_Rules;
 	*c.pTeam = s.m_TeamFilter;
 	*c.pFriend = s.m_FriendFilter;
 	*c.pDummy = s.m_DummyFilter;
@@ -369,7 +555,8 @@ static void KxTbPush(const CAimBot::SWeaponSettings &s, const KxTbCvars &c)
 	*c.pFngFreeze = s.m_FngFreeze ? 1 : 0;
 	*c.pAutoSwitch = s.m_AutoSwitchWeapon ? 1 : 0;
 	*c.pPriority = s.m_Priority;
-	*c.pLatency = s.m_RandomLatency;
+	*c.pLatency = s.m_RandomLatencyMax;
+	*c.pLatencyMin = s.m_RandomLatencyMin;
 	*c.pUseSilentAB = s.m_UseSilentChannelAB ? 1 : 0;
 	*c.pOffWhileFreeze = s.m_OffWhileFreeze ? 1 : 0;
 }
@@ -415,7 +602,9 @@ static void KxTbEntPull(CAimBot::SWeaponSettings &s, const KxTbEntCvars &c)
 	s.m_Radius = (float)*c.pRadius;
 	s.m_UseRaycastShow = *c.pRaycastShow != 0;
 	s.m_Priority = *c.pPriority;
-	s.m_RandomLatency = *c.pLatency;
+	s.m_RandomLatencyMax = *c.pLatency;
+	if(c.pLatencyMin)
+		s.m_RandomLatencyMin = *c.pLatencyMin;
 	s.m_UseSilentChannelAB = *c.pUseSilentAB != 0;
 	s.m_OffWhileFreeze = *c.pOffWhileFreeze != 0;
 }
@@ -428,7 +617,9 @@ static void KxTbEntPush(const CAimBot::SWeaponSettings &s, const KxTbEntCvars &c
 	*c.pRadius = (int)(s.m_Radius + 0.5f);
 	*c.pRaycastShow = s.m_UseRaycastShow ? 1 : 0;
 	*c.pPriority = s.m_Priority;
-	*c.pLatency = s.m_RandomLatency;
+	*c.pLatency = s.m_RandomLatencyMax;
+	if(c.pLatencyMin)
+		*c.pLatencyMin = s.m_RandomLatencyMin;
 	*c.pUseSilentAB = s.m_UseSilentChannelAB ? 1 : 0;
 	*c.pOffWhileFreeze = s.m_OffWhileFreeze ? 1 : 0;
 }
@@ -518,14 +709,15 @@ void CAimBot::SyncSavedSettings()
 
 void CAimBot::OnReset()
 {
-        g_Config.m_KxAimBot = false;
-        g_Config.m_KxTriggerBot = false;
         // v1.56.292: drop pending TriggerBot trigger state (all channels).
         m_TriggerBotFireState = STriggerChannelState();
         for(auto &HookState : m_TriggerBotHookStates)
                 HookState = STriggerChannelState();
+        std::fill(std::begin(m_aManualHookReleases), std::end(m_aManualHookReleases), 0u);
         m_PrevFire = false;
         m_PrevHook = false;
+        for(auto &State : m_aHookJitter)
+                State = SHookJitterState{};
         // v1.56.262: drop pending Edge snap restore + Smooth silent glide state.
         m_AimEdgeRestore = false;
         m_SilentSmoothInit = false;
@@ -613,7 +805,7 @@ void CAimBot::OnRender()
                 // v1.56.294: EVERY enabled hook block draws its own zone —
                 // channel 0 (Tee, players) plus the per-entity blocks 1..5. The
                 // Entity Mode dropdown only picks the block being edited.
-                for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES; EntityMode++)
+                for(int EntityMode = 0; EntityMode <= 1; EntityMode++)
                 {
                         const SWeaponSettings &HookShow = AimBotHookSettings(EntityMode);
                         if(!HookShow.m_Enabled)
@@ -648,7 +840,7 @@ void CAimBot::OnRender()
                 // v1.56.292: Hook trigger (index 6) — its own channel(s), shown
                 // regardless of the held weapon. v1.56.294: EVERY enabled hook
                 // block draws its own zone (Tee + per-entity blocks).
-                for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES; EntityMode++)
+                for(int EntityMode = 0; EntityMode <= 1; EntityMode++)
                 {
                         const SWeaponSettings &TbHookShow = TriggerBotHookSettings(EntityMode);
                         if(!TbHookShow.m_Enabled)
@@ -995,7 +1187,7 @@ int CAimBot::FindEntityTarget(const SWeaponSettings &Settings, const vec2 &MyPos
         return 0;
 }
 
-int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode)
+int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode, bool AnyOnly, SHookJitterState *pHookJitter)
 {
         CGameClient *pGame = GameClient();
         // v1.56.291: Entity Mode — the Hook bot targets map entities (blocks)
@@ -1018,7 +1210,34 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
         int bestTarget = -1;
         float bestScore = 1e18f;
         vec2 bestAimPoint = vec2(0, 0);
-
+        vec2 BlockerPositions[MAX_CLIENTS];
+        bool BlockerValid[MAX_CLIENTS] = {};
+        const float intra = pGame->Client()->IntraGameTick(g_Config.m_ClDummy);
+        for(int i = 0; i < MAX_CLIENTS; ++i)
+        {
+                if(i == LocalId || !pGame->m_aClients[i].m_Active || !pGame->m_Snap.m_aCharacters[i].m_Active)
+                        continue;
+                const auto &Char = pGame->m_Snap.m_aCharacters[i];
+                BlockerPositions[i] = mix(vec2((float)Char.m_Prev.m_X, (float)Char.m_Prev.m_Y),
+                        vec2((float)Char.m_Cur.m_X, (float)Char.m_Cur.m_Y), intra);
+                BlockerValid[i] = true;
+        }
+        const auto BlockedByCharacter = [&](int TargetId, const vec2 &From, const vec2 &To) {
+                const float BlockRSq = CCharacterCore::PhysicalSize() * CCharacterCore::PhysicalSize();
+                const vec2 Dir = To - From;
+                const float LenSq = length_squared(Dir);
+                for(int i = 0; i < MAX_CLIENTS; ++i)
+                {
+                        if(i == TargetId || !BlockerValid[i])
+                                continue;
+                        float t = 0.0f;
+                        if(LenSq > 0.0001f)
+                                t = std::clamp(dot(BlockerPositions[i] - From, Dir) / LenSq, 0.0f, 1.0f);
+                        if(length_squared((From + Dir * t) - BlockerPositions[i]) < BlockRSq)
+                                return true;
+                }
+                return false;
+        };
         // v1.56.196: Real Predict — full physics simulation (CopyWorld + Tick).
         // One CopyWorld per FindTarget call, pre-roll MAX_PREDICT_TICKS ticks
         // ahead, recording each client's position after each tick into a table.
@@ -1037,12 +1256,14 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
         vec2 predPositions[MAX_CLIENTS][MAX_PREDICT_TICKS + 1];
         bool predValid[MAX_CLIENTS] = {};
         float projSpeed = 0.0f;
+        float projCurvature = 0.0f;
         bool projSpeedPerTick = false; // false = units/sec (gun/grenade), true = units/tick (hook)
+        const float HookLaunchOffset = Weapon == 6 ? CCharacterCore::PhysicalSize() * 1.5f : 0.0f;
         bool predictActive = false;
 
-        if(Settings.m_Predict)
-        {
-                const CTuningParams *pT = pGame->m_PredictedWorld.GlobalTuning();
+        const CCharacter *pLocalChar = pGame->m_PredictedWorld.GetCharacterById(LocalId);
+                const int TuneZone = pLocalChar ? pLocalChar->GetOverriddenTuneZone() : 0;
+                const CTuningParams *pT = pGame->m_PredictedWorld.GetTuning(TuneZone);
                 if(pT)
                 {
                         switch(Weapon)
@@ -1050,7 +1271,11 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                         // Gun/Grenade speeds are in units/SECOND (used by CalcPos where Time is in seconds).
                         // flightTicks = ceil(dist * TICKS_PER_SEC / speed)
                         case WEAPON_GUN:     projSpeed = pT->m_GunSpeed;     projSpeedPerTick = false; break;
-                        case WEAPON_GRENADE: projSpeed = pT->m_GrenadeSpeed; projSpeedPerTick = false; break;
+                        case WEAPON_GRENADE:
+                                projSpeed = pT->m_GrenadeSpeed;
+                                projCurvature = pT->m_GrenadeCurvature;
+                                projSpeedPerTick = false;
+                                break;
                         // Hook speed is in units/TICK (m_HookPos += HookDir * HookFireSpeed per Tick()).
                         // flightTicks = ceil(dist / speed)
                         case 6:              projSpeed = pT->m_HookFireSpeed; projSpeedPerTick = true; break;
@@ -1059,8 +1284,6 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                         if(projSpeed > 1.0f)
                                 predictActive = true;
                 }
-        }
-
         if(predictActive)
         {
                 pPredWorld = new CGameWorld;
@@ -1137,10 +1360,19 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
         // straight shot — and the raycast-angle jitter mode had NO timing pass at
         // all, so both could miss a moving target by 1-3 ticks of travel.
         auto PredJitAim = [&](int TargetIdx, const vec2 &SeedCenter, const vec2 &JOff) -> vec2 {
-                vec2 Cand = SeedCenter + JOff;
-                for(int Iter = 0; Iter < 3; Iter++)
+                if(Weapon == WEAPON_GRENADE)
                 {
-                        float T = length(Cand - MyPos);
+                        vec2 ImpactPoint, AimVector;
+                        float FlightTicks;
+                        if(KxPredictGrenadeIntercept(predPositions[TargetIdx], MAX_PREDICT_TICKS, MyPos,
+                                   projSpeed, projCurvature, JOff, ImpactPoint, AimVector, FlightTicks))
+                                return MyPos + AimVector;
+                        return SeedCenter + JOff;
+                }
+                vec2 Cand = SeedCenter + JOff;
+                for(int Iter = 0; Iter < 8; Iter++)
+                {
+                        float T = std::max(0.0f, length(Cand - MyPos) - HookLaunchOffset);
                         if(projSpeedPerTick)
                                 T = T / projSpeed;
                         else
@@ -1153,7 +1385,7 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                         const int tNext = (t < MAX_PREDICT_TICKS) ? t + 1 : t;
                         const float u = T - (float)t;
                         const vec2 NewCand = mix(predPositions[TargetIdx][t], predPositions[TargetIdx][tNext], u) + JOff;
-                        if(length(NewCand - Cand) < 0.5f)
+                        if(length(NewCand - Cand) < 0.05f)
                         {
                                 Cand = NewCand;
                                 break;
@@ -1176,106 +1408,73 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                 // v1.56.194: Real Predict — replace targetCenter with the predicted
                 // position where the projectile will intersect the target. Walks the
                 // pre-rolled position table forward one tick at a time.
-                if(predictActive && predValid[i])
+                if(predictActive && predValid[i] && Weapon == WEAPON_GRENADE)
                 {
-                        // v1.56.196: Sub-tick interpolation. flightTime is now a FLOAT
-                        // (not ceil'd to int). Walk forward through the pre-rolled position
-                        // table. Find the first tick t where flightTime <= t — that's where
-                        // the projectile catches up with the target. The real intersection
-                        // happened BETWEEN tick (t-1) and tick t (sub-tick moment).
-                        //
-                        // Linear interp of flightTime between (t-1) and t:
-                        //   flightTime(u) = prevFlightTime + (flightTime - prevFlightTime) * u
-                        //   where u in [0,1] is the fraction from tick (t-1) to tick t
-                        // Hook catches up when flightTime(u) == (t-1) + u:
-                        //   prevFlightTime + (flightTime - prevFlightTime) * u = (t-1) + u
-                        //   => u = (prevFlightTime - (t-1)) / (1 - (flightTime - prevFlightTime))
-                        //
-                        // Then aim at mix(pos[t-1], pos[t], u) — the target's position at
-                        // the exact sub-tick moment of intersection.
+                        vec2 predictedPos, aimVector;
+                        float flightTicks;
+                        if(!KxPredictGrenadeIntercept(predPositions[i], MAX_PREDICT_TICKS, MyPos,
+                                   projSpeed, projCurvature, vec2(0, 0), predictedPos, aimVector, flightTicks))
+                                continue;
+                        targetCenter = predictedPos;
+                }
+                else if(predictActive && predValid[i])
+                {
                         vec2 predictedPos = predPositions[i][0]; // fallback
                         bool foundPrediction = false;
                         float prevFlightTime = -1.0f;
-
                         for(int t = 0; t <= MAX_PREDICT_TICKS; t++)
                         {
-                                float dist = length(predPositions[i][t] - MyPos);
+                                const float dist = std::max(0.0f, length(predPositions[i][t] - MyPos) - HookLaunchOffset);
                                 if(dist < 1.0f)
                                 {
-                                        // Target literally on top of us — aim at current position.
                                         predictedPos = predPositions[i][t];
                                         foundPrediction = true;
                                         break;
                                 }
-
-                                // v1.56.195: Hook speed is units/TICK, gun/grenade are units/SECOND.
-                                float flightTime;
-                                if(projSpeedPerTick)
-                                        flightTime = dist / projSpeed;
-                                else
-                                        flightTime = dist * (float)SERVER_TICK_SPEED / projSpeed;
-
+                                const float flightTime = projSpeedPerTick ? dist / projSpeed :
+                                        dist * (float)SERVER_TICK_SPEED / projSpeed;
                                 if(flightTime <= (float)t)
                                 {
-                                        // Projectile caught up between tick (t-1) and tick t (or at t).
                                         if(t == 0 || prevFlightTime < 0.0f)
-                                        {
-                                                // Caught up on the very first tick — no previous to interp.
                                                 predictedPos = predPositions[i][t];
-                                        }
                                         else
                                         {
-                                                float prevTick = (float)(t - 1);
-                                                float numerator = prevFlightTime - prevTick;
-                                                float denominator = 1.0f - (flightTime - prevFlightTime);
-                                                float u;
-                                                if(denominator > 0.001f)
-                                                        u = numerator / denominator;
-                                                else
-                                                        u = 0.5f; // fallback (denominator<=0 shouldn't happen here)
-                                                if(u < 0.0f) u = 0.0f;
-                                                if(u > 1.0f) u = 1.0f;
+                                                const float denominator = 1.0f - (flightTime - prevFlightTime);
+                                                const float u = std::clamp(denominator > 0.001f ?
+                                                        (prevFlightTime - (float)(t - 1)) / denominator : 0.5f, 0.0f, 1.0f);
                                                 predictedPos = mix(predPositions[i][t - 1], predPositions[i][t], u);
                                         }
                                         foundPrediction = true;
                                         break;
                                 }
-
                                 prevFlightTime = flightTime;
                         }
-
                         if(!foundPrediction)
-                        {
-                                // Never caught up within MAX_PREDICT_TICKS — use last available position.
                                 predictedPos = predPositions[i][MAX_PREDICT_TICKS];
-                        }
                         targetCenter = predictedPos;
                 }
 
                 // v1.56.263: InsertCharacter — a player standing on the line
                 // physically stops hooks/hammer/projectiles/lasers (they hook/hit
                 // the first player touched), so a target behind another player is
-                // unreachable and must not be targeted. Applies to Rules 1+2
-                // (wherever the wall insert line applies); Rules = None keeps
-                // ignoring everything, as before.
-                const bool charBlocked = Settings.m_Rules != 0 &&
-                        LineBlockedByCharacter(LocalId, i, MyPos, targetCenter);
-
+                // unreachable and must not be targeted. This visibility check
+                // is always applied.
                 const float hbR = HB_HITBOX - 1.0f;
                 const float hbDistToMe = distance(MyPos, targetCenter);
                 const float hbToMeAngle = atan2f(MyPos.y - targetCenter.y, MyPos.x - targetCenter.x);
                 float hbArc = pi;
                 if(hbDistToMe > hbR)
                         hbArc = acosf(hbR / hbDistToMe);
-                const int hbSamples = std::max(1, (int)(hbR * 4.0f * hbArc));
-                constexpr int HB_MAX_SAMPLES = 384;
+                constexpr int HB_MAX_SAMPLES = 24;
+                const int hbSamples = Weapon == WEAPON_GRENADE ? 1 : HB_MAX_SAMPLES;
                 vec2 hbPoints[HB_MAX_SAMPLES];
-                for(int k = 0; k < hbSamples; k++)
+                if(Weapon == WEAPON_GRENADE)
+                        hbPoints[0] = targetCenter;
+                else for(int k = 0; k < hbSamples; k++)
                 {
                         const float a = hbToMeAngle - hbArc + ((k + 0.5f) * 2.0f * hbArc) / (float)hbSamples;
                         hbPoints[k] = targetCenter + vec2(cosf(a), sinf(a)) * hbR;
                 }
-                const bool hbCenterVisible = (Settings.m_Rules != 1 || IsVisible(MyPos, targetCenter)) && !charBlocked;
                 float bestSampleScore = 1e18f;
                 bool anyPass = false;
                 vec2 sampleAimPoint = targetCenter;
@@ -1290,31 +1489,38 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                         float dist = length(toSample);
                         if(dist > Settings.m_Radius || dist < 1.0f)
                                 continue;
+                        vec2 aimPoint = sp;
+                        vec2 visiblePoint = sp;
+                        if(Weapon == WEAPON_GRENADE && predictActive && predValid[i])
+                        {
+                                vec2 impactPoint, aimVector;
+                                float flightTicks;
+                                if(!KxPredictGrenadeIntercept(predPositions[i], MAX_PREDICT_TICKS, MyPos,
+                                           projSpeed, projCurvature, sp - targetCenter, impactPoint, aimVector, flightTicks))
+                                        continue;
+                                if(!KxGrenadePathVisible(GameClient()->Collision(), MyPos, aimVector,
+                                           projSpeed, projCurvature, flightTicks))
+                                        continue;
+                                aimPoint = MyPos + aimVector;
+                                visiblePoint = impactPoint;
+                                toSample = aimVector;
+                        }
                         vec2 dir = normalize(toSample);
                         float sampleAngle = atan2f(dir.y, dir.x);
                         float angleDiff = fabsf(atan2f(sinf(myAngle - sampleAngle), cosf(myAngle - sampleAngle)));
                         if(angleDiff > halfFovRad)
                                 continue;
                         bool visible = false;
-                        vec2 rayHitPoint = sp;
-                        if(Settings.m_Rules == 0)
-                        {
-                                visible = true;
-                        }
-                        else if(Settings.m_Rules == 1)
-                        {
-                                visible = hbCenterVisible;
-                                rayHitPoint = targetCenter;
-                        }
-                        else if(Settings.m_Rules == 2)
-                        {
-                                visible = IsVisible(MyPos, sp) &&
-                                        !LineBlockedByCharacter(LocalId, i, MyPos, sp);
-                        }
+                        vec2 rayHitPoint = visiblePoint;
+                        if(Weapon == WEAPON_GRENADE && predictActive && predValid[i])
+                                visible = !BlockedByCharacter(i, MyPos, visiblePoint);
+                        else
+                                visible = IsVisible(MyPos, visiblePoint) &&
+                                        !BlockedByCharacter(i, MyPos, visiblePoint);
                         if(visible)
                         {
                                 // v1.56.248: Jitter — remember this hitting ray (raycast-angle mode).
-                                if(Settings.m_Jitter > 0.0f && Settings.m_UseAngle && Settings.m_Rules == 2 && NumJitHits < HB_MAX_SAMPLES)
+                                if(Settings.m_Jitter > 0.0f && Settings.m_UseAngle && NumJitHits < HB_MAX_SAMPLES)
                                         aJitHits[NumJitHits++] = sp;
                                 float score;
                                 if(Settings.m_Priority == 0)
@@ -1327,9 +1533,42 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                                 {
                                         bestSampleScore = score;
                                         anyPass = true;
-                                        sampleAimPoint = Settings.m_UseAngle ? rayHitPoint : targetCenter;
+                                        sampleAimPoint = Weapon == WEAPON_GRENADE ? aimPoint :
+                                                (Settings.m_UseAngle ? rayHitPoint : targetCenter);
                                 }
                         }
+                }
+                vec2 edgeAimPoint;
+                if(!anyPass && KxFindEdgeScannerPoint(GameClient()->Collision(), MyPos, targetCenter, edgeAimPoint))
+                {
+                        const vec2 ToEdge = edgeAimPoint - MyPos;
+                        const float EdgeDist = length(ToEdge);
+                        const float EdgeAngle = atan2f(ToEdge.y, ToEdge.x);
+                        const float EdgeAngleDiff = fabsf(atan2f(sinf(myAngle - EdgeAngle), cosf(myAngle - EdgeAngle)));
+                        if(EdgeDist <= Settings.m_Radius && EdgeAngleDiff <= halfFovRad &&
+                                !BlockedByCharacter(i, MyPos, edgeAimPoint))
+                        {
+                                float EdgeScore;
+                                if(Settings.m_Priority == 0)
+                                        EdgeScore = EdgeAngleDiff;
+                                else if(Settings.m_Priority == 1)
+                                        EdgeScore = length(AimPos - edgeAimPoint);
+                                else
+                                        EdgeScore = EdgeDist;
+                                if(EdgeScore < bestSampleScore)
+                                {
+                                        bestSampleScore = EdgeScore;
+                                        anyPass = true;
+                                        sampleAimPoint = edgeAimPoint;
+                                }
+                        }
+                }
+                if(AnyOnly && anyPass)
+                {
+                        if(pPredWorld)
+                                delete pPredWorld;
+                        outAimPoint = sampleAimPoint;
+                        return i;
                 }
                 if(anyPass && bestSampleScore < bestScore)
                 {
@@ -1341,17 +1580,58 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                         if(Settings.m_Jitter > 0.0f)
                         {
                                 const float JitScale = Settings.m_Jitter / 100.0f;
-                                if(Settings.m_UseAngle && Settings.m_Rules == 2)
+                                if(Weapon == 6 && pHookJitter)
                                 {
-                                        // Raycast-angle mode: random angle among the rays that
-                                        // HIT the player, plus a random distance along that ray
-                                        // from its closest point to the target center — bounded
-                                        // by the hitbox chord so the aim always stays on the tee.
-                                        // v1.56.263: with Predict on the chosen ray point is re-timed
-                                        // through PredJitAim — it sits up to hbR away from the center,
-                                        // which shifts the projectile's arrival by 1-3 ticks; without
-                                        // the re-timing the target has already moved on and the shot
-                                        // misses a fast-moving target.
+                                        vec2 JOff;
+                                        if(pHookJitter->m_Valid && pHookJitter->m_TargetId == i &&
+                                                fabsf(pHookJitter->m_JitterScale - JitScale) < 0.001f &&
+                                                pHookJitter->m_UseAngle == Settings.m_UseAngle)
+                                                JOff = pHookJitter->m_Offset;
+                                        else
+                                        {
+                                                bool HaveOffset = false;
+                                                if(Settings.m_UseAngle && NumJitHits > 0)
+                                                {
+                                                        const vec2 HitSp = aJitHits[rand() % NumJitHits];
+                                                        vec2 RayDir = HitSp - MyPos;
+                                                        const float HitDist = length(RayDir);
+                                                        if(HitDist > 0.5f)
+                                                        {
+                                                                RayDir = RayDir / HitDist;
+                                                                const vec2 ToCenter = targetCenter - MyPos;
+                                                                const float Proj = dot(ToCenter, RayDir);
+                                                                const float HalfChordSq = hbR * hbR -
+                                                                        (length_squared(ToCenter) - Proj * Proj);
+                                                                const float HalfChord = HalfChordSq > 0.0f ?
+                                                                        sqrtf(HalfChordSq) : 0.0f;
+                                                                const float Off = (((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f) *
+                                                                        HalfChord * JitScale;
+                                                                JOff = MyPos + RayDir * (Proj + Off) - targetCenter;
+                                                                HaveOffset = true;
+                                                        }
+                                                }
+                                                if(!HaveOffset)
+                                                {
+                                                        const float JAng = ((float)rand() / (float)RAND_MAX) * pi * 2.0f;
+                                                        const float JMag = ((float)rand() / (float)RAND_MAX) * hbR * JitScale;
+                                                        JOff = vec2(cosf(JAng), sinf(JAng)) * JMag;
+                                                }
+                                                pHookJitter->m_Valid = true;
+                                                pHookJitter->m_TargetId = i;
+                                                pHookJitter->m_Offset = JOff;
+                                                pHookJitter->m_JitterScale = JitScale;
+                                                pHookJitter->m_UseAngle = Settings.m_UseAngle;
+                                        }
+                                        const vec2 BaseAim = bestAimPoint;
+                                        const vec2 Cand = predictActive && predValid[i] ?
+                                                PredJitAim(i, targetCenter, JOff) : targetCenter + JOff;
+                                        bestAimPoint = IsVisible(MyPos, Cand) && !BlockedByCharacter(i, MyPos, Cand) ?
+                                                Cand : BaseAim;
+                                }
+                                else if(Settings.m_UseAngle)
+                                {
+                                        // Pick a ray that already intersects the target, then jitter
+                                        // along its hitbox chord. Predict the same impact-time offset.
                                         if(NumJitHits > 0)
                                         {
                                                 const vec2 HitSp = aJitHits[rand() % NumJitHits];
@@ -1379,7 +1659,7 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                                 else
                                 {
                                         // Normal mode — random offset inside the hitbox with visibility
-                                        // retries (the candidate must be visible for Rules != 0, otherwise
+                                        // retries (the candidate must be visible, otherwise
                                         // the shot would fly into a wall). If no candidate passes, the
                                         // exact (unjittered) aim is kept.
                                         // v1.56.263: with Predict on the offset is re-timed through
@@ -1395,8 +1675,13 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
                                                 vec2 Cand = BaseAim + JOff;
                                                 if(predictActive && predValid[i])
                                                         Cand = PredJitAim(i, targetCenter, JOff);
-                                                if(Settings.m_Rules == 0 || (IsVisible(MyPos, Cand) &&
-                                                        !LineBlockedByCharacter(LocalId, i, MyPos, Cand)))
+                                                 const bool Visible = Weapon == WEAPON_GRENADE && predictActive && predValid[i] ?
+                                                         KxGrenadePathVisible(GameClient()->Collision(), MyPos, Cand - MyPos,
+                                                                 projSpeed, projCurvature,
+                                                                 std::max(0.0f, length(Cand - MyPos) - CCharacterCore::PhysicalSize() * 0.75f) *
+                                                                         (float)SERVER_TICK_SPEED / projSpeed) :
+                                                         IsVisible(MyPos, Cand);
+                                                 if(Visible && !BlockedByCharacter(i, MyPos, Cand))
                                                 {
                                                         bestAimPoint = Cand;
                                                         break;
@@ -1420,7 +1705,7 @@ int CAimBot::FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId
 
 bool CAimBot::IsVisible(const vec2 &From, const vec2 &To)
 {
-        return GameClient()->Collision()->IntersectLineTeleHook(From, To, nullptr, nullptr) == 0;
+        return GameClient()->Collision()->IntersectLineTeleHookFast(From, To, nullptr, nullptr) == 0;
 }
 
 // v1.56.263: InsertCharacter — true when another player's hitbox intersects
@@ -1428,33 +1713,6 @@ bool CAimBot::IsVisible(const vec2 &From, const vec2 &To)
 // first player they touch (grab/hit radius = ProximityRadius = PhysicalSize
 // = 28), so a target standing behind another player is unreachable.
 // Blocker positions use the same interpolated snapshot coords as targets.
-bool CAimBot::LineBlockedByCharacter(int LocalId, int TargetId, const vec2 &From, const vec2 &To) const
-{
-        CGameClient *pGame = GameClient();
-        const float BlockRSq = CCharacterCore::PhysicalSize() * CCharacterCore::PhysicalSize();
-        const vec2 Dir = To - From;
-        const float LenSq = length_squared(Dir);
-        const float intra = pGame->Client()->IntraGameTick(g_Config.m_ClDummy);
-        for(int i = 0; i < MAX_CLIENTS; i++)
-        {
-                if(i == LocalId || i == TargetId)
-                        continue;
-                if(!pGame->m_aClients[i].m_Active || !pGame->m_Snap.m_aCharacters[i].m_Active)
-                        continue;
-                const vec2 prevPos((float)pGame->m_Snap.m_aCharacters[i].m_Prev.m_X, (float)pGame->m_Snap.m_aCharacters[i].m_Prev.m_Y);
-                const vec2 curPos((float)pGame->m_Snap.m_aCharacters[i].m_Cur.m_X, (float)pGame->m_Snap.m_aCharacters[i].m_Cur.m_Y);
-                const vec2 BlockerPos = mix(prevPos, curPos, intra);
-                // Closest point of the From→To segment to the blocker's center.
-                float t = 0.0f;
-                if(LenSq > 0.0001f)
-                        t = std::clamp(dot(BlockerPos - From, Dir) / LenSq, 0.0f, 1.0f);
-                const vec2 Closest = From + Dir * t;
-                if(length_squared(Closest - BlockerPos) < BlockRSq)
-                        return true;
-        }
-        return false;
-}
-
 // v1.56.263: "Use raycast (Show)" endpoint — the drawn ray stops on walls
 // AND on players, mirroring the targeting raycast physics (a hook/hit lands
 // on the first tee in the way, so drawing the ray through it is misleading).
@@ -1584,7 +1842,7 @@ bool CAimBot::HookAimAlreadyOnEntity(const vec2 &MyPos, const vec2 &AimDir) cons
         if(Hit == 0)
                 return false; // nothing the hook can land on within reach
         const int Mode = KxEntityModeFromTile(Hit); // engine hit value = game tile index
-        return Mode >= 1 && Mode <= NUM_HOOK_ENTITIES && AimBotHookSettings(Mode).m_Enabled;
+        return Mode == 1 && AimBotHookSettings(Mode).m_Enabled;
 }
 
 void CAimBot::ApplyAim(int ClientId, const vec2 &MyPos, const SWeaponSettings &Settings, const vec2 &AimPoint)
@@ -1593,6 +1851,10 @@ void CAimBot::ApplyAim(int ClientId, const vec2 &MyPos, const SWeaponSettings &S
         // v1.56.295: the v1.56.294 rounding of the aim offset is reverted — it
         // did not remove the miss.
         vec2 aimOffset = AimPoint - MyPos;
+        const float MaxMouseDistance = pGame->m_Controls.GetMaxMouseDistance();
+        const float AimDistance = length(aimOffset);
+        if(AimDistance > MaxMouseDistance && AimDistance > 0.0f)
+                aimOffset *= MaxMouseDistance / AimDistance;
 
         // v1.56.262: Smooth mode — glide from the CURRENT aim coordinates toward
         // the target (reference: TAS Smooth Fake Aim). Smooth Speed = px per tick.
@@ -1736,6 +1998,9 @@ void CAimBot::UpdateAimBot()
         const CNetObj_PlayerInput &Input = pGame->m_Controls.m_aInputData[g_Config.m_ClDummy];
         bool fire = (Input.m_Fire & 1) != 0;
         bool hook = Input.m_Hook != 0;
+        if(!hook && m_PrevHook)
+                for(auto &State : m_aHookJitter)
+                        State.m_Valid = false;
         vec2 MyPos = pChar->Core()->m_Pos;
         vec2 AimPos = pGame->m_Controls.m_aMousePos[g_Config.m_ClDummy];
         vec2 AimDir = normalize(AimPos);
@@ -1754,7 +2019,7 @@ void CAimBot::UpdateAimBot()
                 if(weapon >= 0 && weapon < NUM_WEAPONS_AIM - 1 && m_AimBotWeapons[weapon].m_Enabled)
                 {
                         vec2 curPt;
-                        curHasTarget = FindTarget(m_AimBotWeapons[weapon], weapon, LocalId, MyPos, AimDir, AimPos, curPt) >= 0;
+                        curHasTarget = FindTarget(m_AimBotWeapons[weapon], weapon, LocalId, MyPos, AimDir, AimPos, curPt, 0, true) >= 0;
                 }
                 if(!curHasTarget)
                 {
@@ -1851,16 +2116,21 @@ void CAimBot::UpdateAimBot()
         // TriggerBot channel itself on the press tick (the edge read here would
         // arrive after the press — see UpdateTriggerBotChannel).
         bool AnyHookChannel = false;
-        for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES && !AnyHookChannel; EntityMode++)
+        for(int EntityMode = 0; EntityMode <= 1 && !AnyHookChannel; EntityMode++)
                 AnyHookChannel = AimBotHookSettings(EntityMode).m_Enabled;
-        if(AnyHookChannel && !HookAimAlreadyOnEntity(MyPos, AimDir))
+        // The current ray can already touch a tee while still missing its
+        // future position. Do not let the current-hit guard suppress hook
+        // prediction in that case; Predict must keep updating the lead while
+        // the aim is already on the moving tee.
+        const bool HookPredictEnabled = AimBotHookSettings(0).m_Enabled;
+        if(AnyHookChannel && (HookPredictEnabled || !HookAimAlreadyOnEntity(MyPos, AimDir)))
         {
                 const float myAngle = atan2f(AimDir.y, AimDir.x);
                 int bestChannel = -1;
                 int bestTarget = -1;
                 float bestAngle = 1e18f;
                 vec2 bestPt = vec2(0, 0);
-                for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES; EntityMode++)
+                for(int EntityMode = 0; EntityMode <= 1; EntityMode++)
                 {
                         const SWeaponSettings &s = AimBotHookSettings(EntityMode);
                         if(!s.m_Enabled)
@@ -1872,7 +2142,8 @@ void CAimBot::UpdateAimBot()
                         if(!trigger)
                                 continue;
                         vec2 aimPt;
-                        const int t = FindTarget(s, 6, LocalId, MyPos, AimDir, AimPos, aimPt, EntityMode);
+                        const int t = FindTarget(s, 6, LocalId, MyPos, AimDir, AimPos, aimPt, EntityMode, false,
+                                &m_aHookJitter[EntityMode]);
                         if(t < 0)
                                 continue;
                         const vec2 toAim = aimPt - MyPos;
@@ -1905,6 +2176,87 @@ void CAimBot::UpdateAimBot()
         m_PrevHook = hook;
 }
 
+void CAimBot::OnManualHookRelease(int Dummy)
+{
+        if(Dummy >= 0 && Dummy < MAX_DUMMIES)
+                ++m_aManualHookReleases[Dummy];
+}
+
+// Returns -1 for the existing no-target behavior, 0 for release, 1 for
+// hold, or 2 for a new press that must receive the launch aim.
+int CAimBot::UpdateTeeHookHold(STriggerChannelState &State, const CCharacterCore &Core, int Target, int Tick, int Mode, unsigned ManualReleases)
+{
+        if(State.m_ManualReleaseSeen != ManualReleases)
+        {
+                State.m_ManualReleaseSeen = ManualReleases;
+                if(Target >= 0 && State.m_WasActive)
+                {
+                        State.m_ManualReleaseBlocked = true;
+                        State.m_LastTargetId = Target;
+                        State.m_ForcedReleaseTick = -1;
+                        State.m_HookWasAttachedToTarget = false;
+                }
+        }
+        if(State.m_ManualReleaseBlocked)
+        {
+                if(Target < 0 || Target != State.m_LastTargetId)
+                {
+                        State.m_ManualReleaseBlocked = false;
+                        State.m_WasActive = false;
+                        State.m_LastTargetId = Target;
+                }
+                else
+                        return 0;
+        }
+
+        if(State.m_ForcedReleaseTick >= 0)
+        {
+                // Keep the hook released until prediction has processed the
+                // release and returned the core to IDLE; a tick boundary alone
+                // does not guarantee the hook can be launched again yet.
+                if(Tick <= State.m_ForcedReleaseTick || Core.m_HookState != HOOK_IDLE)
+                        return 0;
+                State.m_ForcedReleaseTick = -1;
+                State.m_HookWasAttachedToTarget = false;
+                if(Target >= 0)
+                        State.m_HoldAlwaysWaitingForTarget = false;
+                return Target >= 0 ? 2 : 0;
+        }
+
+        const bool Grabbed = Core.m_HookState == HOOK_GRABBED;
+        const bool AttachedToPlayer = Grabbed && Core.HookedPlayer() >= 0;
+        const bool WrongAttachment = Target >= 0 && Grabbed && Core.HookedPlayer() != Target;
+        const bool Expiring = AttachedToPlayer && !Core.m_EndlessHook &&
+                Core.m_HookTick > SERVER_TICK_SPEED + SERVER_TICK_SPEED / 5;
+        const bool Expired = State.m_HookWasAttachedToTarget && Core.m_HookState == HOOK_RETRACTED;
+        if(WrongAttachment || Expiring || Expired)
+        {
+                State.m_HookWasAttachedToTarget = false;
+                if(Target >= 0 || Mode == 2)
+                {
+                        State.m_ForcedReleaseTick = Tick;
+                        State.m_HoldAlwaysWaitingForTarget = Target < 0;
+                        return 0;
+                }
+        }
+        if(Target < 0)
+        {
+                if(Mode == 2 && State.m_HoldAlwaysWaitingForTarget)
+                        return 0;
+                State.m_LastTargetId = -1;
+                return -1;
+        }
+        if(Grabbed && Core.HookedPlayer() == Target)
+                State.m_HookWasAttachedToTarget = true;
+        State.m_LastTargetId = Target;
+        if(State.m_HoldAlwaysWaitingForTarget)
+        {
+                State.m_HoldAlwaysWaitingForTarget = false;
+                return 2;
+        }
+        return State.m_WasActive ? 1 : 2;
+}
+
 void CAimBot::UpdateTriggerBot()
 {
         CGameClient *pGame = GameClient();
@@ -1935,7 +2287,7 @@ void CAimBot::UpdateTriggerBot()
                 if(weapon >= 0 && weapon < NUM_WEAPONS_TRIGGER - 1 && m_TriggerBotWeapons[weapon].m_Enabled)
                 {
                         vec2 curPt;
-                        curHasTarget = FindTarget(m_TriggerBotWeapons[weapon], weapon, LocalId, MyPos, AimDir, AimPos, curPt) >= 0;
+                        curHasTarget = FindTarget(m_TriggerBotWeapons[weapon], weapon, LocalId, MyPos, AimDir, AimPos, curPt, 0, true) >= 0;
                 }
                 if(!curHasTarget)
                 {
@@ -1974,7 +2326,7 @@ void CAimBot::UpdateTriggerBot()
         // run independently of the held weapon. v1.56.294: every ENABLED hook
         // block is its own channel (0 = Tee/players, 1..5 = the per-entity
         // blocks); all of them run in the same tick with independent state.
-        for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES; EntityMode++)
+        for(int EntityMode = 0; EntityMode <= 1; EntityMode++)
         {
                 const SWeaponSettings &s = TriggerBotHookSettings(EntityMode);
                 if(!s.m_Enabled)
@@ -2002,24 +2354,8 @@ void CAimBot::UpdateTriggerBotChannel(const SWeaponSettings &s, int Weapon, bool
                 AimPos = pGame->m_Controls.m_SilentAimOffset;
                 AimDir = normalize(AimPos);
         }
-        vec2 aimPtTb; int target = FindTarget(s, Weapon, LocalId, MyPos, AimDir, AimPos, aimPtTb, EntityMode);
+        vec2 aimPtTb; int target = FindTarget(s, Weapon, LocalId, MyPos, AimDir, AimPos, aimPtTb, EntityMode, !HookChannel);
         bool targetInZone = (target >= 0);
-
-        // Random latency: delay the trigger reaction by a random number of ticks.
-        // Counter counts down while target is in zone; when it hits 0, trigger fires.
-        if(targetInZone && s.m_RandomLatency > 0)
-        {
-                if(State.m_LatencyCounter <= 0)
-                        State.m_LatencyCounter = (rand() % (s.m_RandomLatency + 1));
-                if(State.m_LatencyCounter > 0)
-                {
-                        State.m_LatencyCounter--;
-                        // While waiting, treat as "not yet triggered" — but still mark active
-                        // so one_tick edge doesn't fire prematurely on the next tick.
-                        State.m_WasActive = true;
-                        return;
-                }
-        }
 
         // v1.56.296: fire-tick aim — the AimBot's Edge/Trigger hook channels trigger
         // on the hook edge read BEFORE this channel presses the hook, so an auto-hook
@@ -2053,6 +2389,54 @@ void CAimBot::UpdateTriggerBotChannel(const SWeaponSettings &s, int Weapon, bool
                 State.m_ReleaseTick = -1;
         }
 
+        int TeeHookAction = -1;
+        if(HookChannel && EntityMode == 0 && (s.m_TriggerMode == 1 || s.m_TriggerMode == 2))
+        {
+                CCharacter *pLocal = pGame->m_PredictedWorld.GetCharacterById(LocalId);
+                if(pLocal)
+                        TeeHookAction = UpdateTeeHookHold(State, *pLocal->Core(), target, curTick, s.m_TriggerMode,
+                                m_aManualHookReleases[g_Config.m_ClDummy]);
+                if(TeeHookAction == 0)
+                {
+                        pInput->m_Hook = 0;
+                        if(!targetInZone)
+                        {
+                                State.m_WasActive = false;
+                                State.m_LatencyPending = false;
+                                State.m_LatencyCounter = 0;
+                        }
+                        return;
+                }
+        }
+
+        // Sample latency once on zone entry. A zero countdown means the sampled
+        // delay has elapsed; do not sample a new delay every tick. Keep the
+        // one_tick edge inactive until the delayed press actually happens.
+        if(targetInZone && s.m_RandomLatencyMax > 0)
+        {
+                if(!State.m_WasActive && !State.m_LatencyPending)
+                {
+                        const int MinLatency = std::clamp(s.m_RandomLatencyMin, 0, s.m_RandomLatencyMax);
+                        State.m_LatencyCounter = MinLatency + (rand() % (s.m_RandomLatencyMax - MinLatency + 1));
+                        State.m_LatencyPending = State.m_LatencyCounter > 0;
+                        if(State.m_LatencyPending)
+                                return;
+                }
+                else if(State.m_LatencyPending)
+                {
+                        if(State.m_LatencyCounter > 0)
+                                --State.m_LatencyCounter;
+                        if(State.m_LatencyCounter > 0)
+                                return;
+                        State.m_LatencyPending = false;
+                }
+        }
+        else if(!targetInZone || s.m_RandomLatencyMax <= 0)
+        {
+                State.m_LatencyCounter = 0;
+                State.m_LatencyPending = false;
+        }
+
         if(targetInZone)
         {
                 // TriggerMode:
@@ -2075,20 +2459,24 @@ void CAimBot::UpdateTriggerBotChannel(const SWeaponSettings &s, int Weapon, bool
                                 State.m_ReleaseTick = curTick + 1; // release on next tick
                         }
                 }
-                else if(s.m_TriggerMode == 1) // hold
+                else if(s.m_TriggerMode == 1 || s.m_TriggerMode == 2) // hold / hold_always
                 {
                         if(!HookChannel)
                                 pInput->m_Fire |= 1;
                         else
                         {
-                                // Aim every tick — a held hook re-fires after each
-                                // retract, and every re-fire must carry the aim.
-                                if(AimOnFire)
+                                // Keep checking the zone while held so the trigger
+                                // can be released on exit, but aim only on entry.
+                                // Re-aiming on every held tick makes the hook track
+                                // the tee continuously instead of making one shot.
+                                if(TeeHookAction == 2)
+                                        ApplyAim(target, MyPos, s, aimPtTb);
+                                else if(TeeHookAction < 0 && !State.m_WasActive && AimOnFire)
                                         ApplyAim(target, MyPos, AimBotHookSettings(EntityMode), aimPtTb);
                                 pInput->m_Hook = 1;
                         }
                 }
-                else // every_tick (2) — spam: force a new edge every tick
+                else // every_tick (3) — spam: force a new edge every tick
                 {
                         if(!HookChannel)
                                 pInput->m_Fire = (pInput->m_Fire + 1) | 1; // increment + set bit = new edge
@@ -2107,7 +2495,7 @@ void CAimBot::UpdateTriggerBotChannel(const SWeaponSettings &s, int Weapon, bool
         {
                 // Target left zone — release for hold/every_tick modes.
                 // one_tick already released via m_ReleaseTick (no action needed here).
-                if(s.m_TriggerMode != 0)
+                if(s.m_TriggerMode == 1 || s.m_TriggerMode == 3)
                 {
                         // Only release if we were active (don't clobber player's own input).
                         if(State.m_WasActive)
@@ -2120,6 +2508,7 @@ void CAimBot::UpdateTriggerBotChannel(const SWeaponSettings &s, int Weapon, bool
                 }
                 State.m_WasActive = false;
                 State.m_LatencyCounter = 0;
+                State.m_LatencyPending = false;
         }
 }
 
@@ -2299,6 +2688,8 @@ void CAimBot::ResetPlayground()
 	m_PgSilentSmoothPos = vec2(0, 0);
 	m_PgSilentSmoothInit = false;
 	m_PgPrevHook = false;
+	for(auto &State : m_aPgHookJitter)
+		State = SHookJitterState{};
 	m_PgSilentActive = false;
 	m_PgSilentOffset = vec2(0, 0);
 	m_PgLastTick = -1;
@@ -2374,30 +2765,9 @@ bool CAimBot::PgPassesFilters(CGameWorld &World, int ClientId, int LocalId, cons
 	return true;
 }
 
-bool CAimBot::PgLineBlocked(CGameWorld &World, int LocalId, int TargetId, const vec2 &From, const vec2 &To) const
-{
-	const float BlockRSq = CCharacterCore::PhysicalSize() * CCharacterCore::PhysicalSize();
-	const vec2 Dir = To - From;
-	const float LenSq = length_squared(Dir);
-	if(LenSq < 0.0001f)
-		return false;
-	for(int i = 0; i < MAX_CLIENTS; i++)
-	{
-		if(i == LocalId || i == TargetId)
-			continue;
-		const CCharacter *pChar = World.GetCharacterById(i);
-		if(!pChar)
-			continue;
-		const float t = std::clamp(dot(pChar->Core()->m_Pos - From, Dir) / LenSq, 0.0f, 1.0f);
-		if(length_squared(From + Dir * t - pChar->Core()->m_Pos) < BlockRSq)
-			return true;
-	}
-	return false;
-}
-
 bool CAimBot::PgHookAimOnEntity(CGameWorld &World, int LocalId, const vec2 &MyPos, const vec2 &AimDir) const
 {
-	CCollision *pCol = GameClient()->Collision();
+	CCollision *pCol = World.Collision();
 	if(!pCol)
 		return false;
 	const vec2 PlayerRayEnd = MyPos + AimDir * GetWeaponRadius(6);
@@ -2430,10 +2800,10 @@ bool CAimBot::PgHookAimOnEntity(CGameWorld &World, int LocalId, const vec2 &MyPo
 	if(Hit == 0)
 		return false;
 	const int Mode = KxEntityModeFromTile(Hit);
-	return Mode >= 1 && Mode <= NUM_HOOK_ENTITIES && AimBotHookSettings(Mode).m_Enabled;
+	return Mode == 1 && AimBotHookSettings(Mode).m_Enabled;
 }
 
-int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode)
+int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode, bool AnyOnly, SHookJitterState *pHookJitter)
 {
 	m_FoundEntityTarget = false;
 	if(EntityMode != 0)
@@ -2448,21 +2818,26 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 	vec2 PredPositions[MAX_CLIENTS][MAX_PREDICT_TICKS + 1];
 	bool PredValid[MAX_CLIENTS] = {};
 	float ProjSpeed = 0.0f;
+	float ProjCurvature = 0.0f;
 	bool ProjSpeedPerTick = false;
+	const float HookLaunchOffset = Weapon == 6 ? CCharacterCore::PhysicalSize() * 1.5f : 0.0f;
 	bool PredictActive = false;
-	if(Settings.m_Predict)
-	{
-		const CTuningParams *pT = World.GlobalTuning();
+		const CCharacter *pLocalChar = World.GetCharacterById(LocalId);
+		const int TuneZone = pLocalChar ? pLocalChar->GetOverriddenTuneZone() : 0;
+		const CTuningParams *pT = World.GetTuning(TuneZone);
 		switch(Weapon)
 		{
 		case WEAPON_GUN: ProjSpeed = pT->m_GunSpeed; ProjSpeedPerTick = false; break;
-		case WEAPON_GRENADE: ProjSpeed = pT->m_GrenadeSpeed; ProjSpeedPerTick = false; break;
+		case WEAPON_GRENADE:
+			ProjSpeed = pT->m_GrenadeSpeed;
+			ProjCurvature = pT->m_GrenadeCurvature;
+			ProjSpeedPerTick = false;
+			break;
 		case 6: ProjSpeed = pT->m_HookFireSpeed; ProjSpeedPerTick = true; break;
 		default: break;
 		}
 		if(ProjSpeed > 1.0f)
 			PredictActive = true;
-	}
 	if(PredictActive)
 	{
 		pPredWorld = new CGameWorld;
@@ -2506,16 +2881,25 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 		}
 	}
 	const auto PredJitAim = [&](int TargetIdx, const vec2 &SeedCenter, const vec2 &JOff) -> vec2 {
-		vec2 Cand = SeedCenter + JOff;
-		for(int Iter = 0; Iter < 3; Iter++)
+		if(Weapon == WEAPON_GRENADE)
 		{
-			float T = length(Cand - MyPos);
+			vec2 ImpactPoint, AimVector;
+			float FlightTicks;
+			if(KxPredictGrenadeIntercept(PredPositions[TargetIdx], MAX_PREDICT_TICKS, MyPos,
+				   ProjSpeed, ProjCurvature, JOff, ImpactPoint, AimVector, FlightTicks))
+				return MyPos + AimVector;
+			return SeedCenter + JOff;
+		}
+		vec2 Cand = SeedCenter + JOff;
+		for(int Iter = 0; Iter < 8; Iter++)
+		{
+			float T = std::max(0.0f, length(Cand - MyPos) - HookLaunchOffset);
 			T = ProjSpeedPerTick ? T / ProjSpeed : T * (float)SERVER_TICK_SPEED / ProjSpeed;
 			T = std::clamp(T, 0.0f, (float)MAX_PREDICT_TICKS);
 			const int t = (int)T;
 			const int tNext = (t < MAX_PREDICT_TICKS) ? t + 1 : t;
 			const vec2 NewCand = mix(PredPositions[TargetIdx][t], PredPositions[TargetIdx][tNext], T - (float)t) + JOff;
-			if(length(NewCand - Cand) < 0.5f)
+			if(length(NewCand - Cand) < 0.05f)
 				return NewCand;
 			Cand = NewCand;
 		}
@@ -2525,26 +2909,64 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 	int BestTarget = -1;
 	float BestScore = 1e18f;
 	vec2 BestAimPoint = vec2(0, 0);
+	vec2 BlockerPositions[MAX_CLIENTS];
+	bool BlockerValid[MAX_CLIENTS] = {};
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+	{
+		if(i == LocalId)
+			continue;
+		if(CCharacter *pBlocker = World.GetCharacterById(i))
+		{
+			BlockerPositions[i] = pBlocker->Core()->m_Pos;
+			BlockerValid[i] = true;
+		}
+	}
+	const auto BlockedByCharacter = [&](int TargetId, const vec2 &From, const vec2 &To) {
+		const float BlockRSq = CCharacterCore::PhysicalSize() * CCharacterCore::PhysicalSize();
+		const vec2 Dir = To - From;
+		const float LenSq = length_squared(Dir);
+		if(LenSq < 0.0001f)
+			return false;
+		for(int i = 0; i < MAX_CLIENTS; ++i)
+		{
+			if(i == TargetId || !BlockerValid[i])
+				continue;
+			const float t = std::clamp(dot(BlockerPositions[i] - From, Dir) / LenSq, 0.0f, 1.0f);
+			if(length_squared(From + Dir * t - BlockerPositions[i]) < BlockRSq)
+				return true;
+		}
+		return false;
+	};
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
 		if(i == LocalId || !PgPassesFilters(World, i, LocalId, Settings))
 			continue;
 		vec2 TargetCenter = World.GetCharacterById(i)->Core()->m_Pos;
-		if(PredictActive && PredValid[i])
+		if(PredictActive && PredValid[i] && Weapon == WEAPON_GRENADE)
+		{
+			vec2 PredictedPos, AimVector;
+			float FlightTicks;
+			if(!KxPredictGrenadeIntercept(PredPositions[i], MAX_PREDICT_TICKS, MyPos,
+				   ProjSpeed, ProjCurvature, vec2(0, 0), PredictedPos, AimVector, FlightTicks))
+				continue;
+			TargetCenter = PredictedPos;
+		}
+		else if(PredictActive && PredValid[i])
 		{
 			vec2 PredictedPos = PredPositions[i][0];
 			bool Found = false;
 			float PrevFlightTime = -1.0f;
 			for(int t = 0; t <= MAX_PREDICT_TICKS; t++)
 			{
-				const float Dist = length(PredPositions[i][t] - MyPos);
+				const float Dist = std::max(0.0f, length(PredPositions[i][t] - MyPos) - HookLaunchOffset);
 				if(Dist < 1.0f)
 				{
 					PredictedPos = PredPositions[i][t];
 					Found = true;
 					break;
 				}
-				const float FlightTime = ProjSpeedPerTick ? Dist / ProjSpeed : Dist * (float)SERVER_TICK_SPEED / ProjSpeed;
+				const float FlightTime = ProjSpeedPerTick ? Dist / ProjSpeed :
+					Dist * (float)SERVER_TICK_SPEED / ProjSpeed;
 				if(FlightTime <= (float)t)
 				{
 					if(t == 0 || PrevFlightTime < 0.0f)
@@ -2552,7 +2974,8 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 					else
 					{
 						const float Denominator = 1.0f - (FlightTime - PrevFlightTime);
-						const float u = std::clamp(Denominator > 0.001f ? (PrevFlightTime - (float)(t - 1)) / Denominator : 0.5f, 0.0f, 1.0f);
+						const float u = std::clamp(Denominator > 0.001f ?
+							(PrevFlightTime - (float)(t - 1)) / Denominator : 0.5f, 0.0f, 1.0f);
 						PredictedPos = mix(PredPositions[i][t - 1], PredPositions[i][t], u);
 					}
 					Found = true;
@@ -2564,43 +2987,56 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 				PredictedPos = PredPositions[i][MAX_PREDICT_TICKS];
 			TargetCenter = PredictedPos;
 		}
-		const bool CharBlocked = Settings.m_Rules != 0 && PgLineBlocked(World, LocalId, i, MyPos, TargetCenter);
 		const float hbR = HB_HITBOX - 1.0f;
 		const float hbDistToMe = distance(MyPos, TargetCenter);
 		const float hbToMeAngle = atan2f(MyPos.y - TargetCenter.y, MyPos.x - TargetCenter.x);
 		float hbArc = pi;
 		if(hbDistToMe > hbR)
 			hbArc = acosf(hbR / hbDistToMe);
-		const int hbSamples = std::clamp((int)(hbR * 4.0f * hbArc), 1, 384);
-		vec2 hbPoints[384];
-		for(int k = 0; k < hbSamples; k++)
+		constexpr int HB_MAX_SAMPLES = 24;
+		const int hbSamples = Weapon == WEAPON_GRENADE ? 1 : HB_MAX_SAMPLES;
+		vec2 hbPoints[HB_MAX_SAMPLES];
+		if(Weapon == WEAPON_GRENADE)
+			hbPoints[0] = TargetCenter;
+		else for(int k = 0; k < hbSamples; k++)
 		{
 			const float a = hbToMeAngle - hbArc + ((k + 0.5f) * 2.0f * hbArc) / (float)hbSamples;
 			hbPoints[k] = TargetCenter + vec2(cosf(a), sinf(a)) * hbR;
 		}
-		const bool hbCenterVisible = (Settings.m_Rules != 1 || IsVisible(MyPos, TargetCenter)) && !CharBlocked;
 		float BestSampleScore = 1e18f;
 		bool AnyPass = false;
 		vec2 SampleAimPoint = TargetCenter;
 		for(int s = 0; s < hbSamples; s++)
 		{
 			const vec2 sp = hbPoints[s];
-			const vec2 ToSample = sp - MyPos;
+			vec2 ToSample = sp - MyPos;
 			const float Dist = length(ToSample);
 			if(Dist > Settings.m_Radius || Dist < 1.0f)
 				continue;
+			vec2 AimPoint = sp;
+			vec2 VisiblePoint = sp;
+			if(Weapon == WEAPON_GRENADE && PredictActive && PredValid[i])
+			{
+				vec2 ImpactPoint, AimVector;
+				float FlightTicks;
+				if(!KxPredictGrenadeIntercept(PredPositions[i], MAX_PREDICT_TICKS, MyPos,
+					   ProjSpeed, ProjCurvature, sp - TargetCenter, ImpactPoint, AimVector, FlightTicks))
+					continue;
+				if(!KxGrenadePathVisible(World.Collision(), MyPos, AimVector,
+					   ProjSpeed, ProjCurvature, FlightTicks))
+					continue;
+				AimPoint = MyPos + AimVector;
+				VisiblePoint = ImpactPoint;
+				ToSample = AimVector;
+			}
 			const vec2 Dir = normalize(ToSample);
 			const float SampleAngle = atan2f(Dir.y, Dir.x);
 			const float AngleDiff = fabsf(atan2f(sinf(MyAngle - SampleAngle), cosf(MyAngle - SampleAngle)));
 			if(AngleDiff > HalfFovRad)
 				continue;
-			bool Visible = false;
-			if(Settings.m_Rules == 0)
-				Visible = true;
-			else if(Settings.m_Rules == 1)
-				Visible = hbCenterVisible;
-			else
-				Visible = IsVisible(MyPos, sp) && !PgLineBlocked(World, LocalId, i, MyPos, sp);
+			const bool Visible = (Weapon == WEAPON_GRENADE && PredictActive && PredValid[i] ? true :
+				World.Collision()->IntersectLineTeleHookFast(MyPos, VisiblePoint, nullptr, nullptr) == 0) &&
+				!BlockedByCharacter(i, MyPos, VisiblePoint);
 			if(!Visible)
 				continue;
 			float Score;
@@ -2614,15 +3050,73 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 			{
 				BestSampleScore = Score;
 				AnyPass = true;
-				SampleAimPoint = TargetCenter;
+				SampleAimPoint = Weapon == WEAPON_GRENADE ? AimPoint : TargetCenter;
 			}
+		}
+		vec2 EdgeAimPoint;
+		if(!AnyPass && KxFindEdgeScannerPoint(World.Collision(), MyPos, TargetCenter, EdgeAimPoint))
+		{
+			const vec2 ToEdge = EdgeAimPoint - MyPos;
+			const float EdgeDist = length(ToEdge);
+			const float EdgeAngle = atan2f(ToEdge.y, ToEdge.x);
+			const float EdgeAngleDiff = fabsf(atan2f(sinf(MyAngle - EdgeAngle), cosf(MyAngle - EdgeAngle)));
+			if(EdgeDist <= Settings.m_Radius && EdgeAngleDiff <= HalfFovRad &&
+				!BlockedByCharacter(i, MyPos, EdgeAimPoint))
+			{
+				float EdgeScore;
+				if(Settings.m_Priority == 0)
+					EdgeScore = EdgeAngleDiff;
+				else if(Settings.m_Priority == 1)
+					EdgeScore = length(AimPos - EdgeAimPoint);
+				else
+					EdgeScore = EdgeDist;
+				if(EdgeScore < BestSampleScore)
+				{
+					BestSampleScore = EdgeScore;
+					AnyPass = true;
+					SampleAimPoint = EdgeAimPoint;
+				}
+			}
+		}
+		if(AnyOnly && AnyPass)
+		{
+			if(pPredWorld)
+				delete pPredWorld;
+			outAimPoint = TargetCenter;
+			return i;
 		}
 		if(!AnyPass || BestSampleScore >= BestScore)
 			continue;
 		BestScore = BestSampleScore;
 		BestTarget = i;
 		BestAimPoint = SampleAimPoint;
-		if(Settings.m_Jitter > 0.0f)
+		if(Settings.m_Jitter > 0.0f && Weapon == 6 && pHookJitter)
+		{
+			const float JitScale = Settings.m_Jitter / 100.0f;
+			vec2 JOff;
+			if(pHookJitter->m_Valid && pHookJitter->m_TargetId == i &&
+				fabsf(pHookJitter->m_JitterScale - JitScale) < 0.001f &&
+				!pHookJitter->m_UseAngle)
+				JOff = pHookJitter->m_Offset;
+			else
+			{
+				const float JAng = ((float)rand() / (float)RAND_MAX) * pi * 2.0f;
+				const float JMag = ((float)rand() / (float)RAND_MAX) * hbR * JitScale;
+				JOff = vec2(cosf(JAng), sinf(JAng)) * JMag;
+				pHookJitter->m_Valid = true;
+				pHookJitter->m_TargetId = i;
+				pHookJitter->m_Offset = JOff;
+				pHookJitter->m_JitterScale = JitScale;
+				pHookJitter->m_UseAngle = false;
+			}
+			const vec2 BaseAim = BestAimPoint;
+			const vec2 Cand = PredictActive && PredValid[i] ?
+				PredJitAim(i, TargetCenter, JOff) : TargetCenter + JOff;
+			const bool Visible = World.Collision()->IntersectLineTeleHookFast(MyPos, Cand, nullptr, nullptr) == 0 &&
+				!BlockedByCharacter(i, MyPos, Cand);
+			BestAimPoint = Visible ? Cand : BaseAim;
+		}
+		else if(Settings.m_Jitter > 0.0f)
 		{
 			const float JitScale = Settings.m_Jitter / 100.0f;
 			const vec2 BaseAim = BestAimPoint;
@@ -2634,7 +3128,13 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 				vec2 Cand = BaseAim + JOff;
 				if(PredictActive && PredValid[i])
 					Cand = PredJitAim(i, TargetCenter, JOff);
-				if(Settings.m_Rules == 0 || (IsVisible(MyPos, Cand) && !PgLineBlocked(World, LocalId, i, MyPos, Cand)))
+				const bool Visible = Weapon == WEAPON_GRENADE && PredictActive && PredValid[i] ?
+					KxGrenadePathVisible(World.Collision(), MyPos, Cand - MyPos, ProjSpeed, ProjCurvature,
+						std::max(0.0f, length(Cand - MyPos) - CCharacterCore::PhysicalSize() * 0.75f) *
+							(float)SERVER_TICK_SPEED / ProjSpeed) :
+					World.Collision()->IntersectLineTeleHookFast(MyPos, Cand, nullptr, nullptr) == 0;
+				if(Visible &&
+					!BlockedByCharacter(i, MyPos, Cand))
 				{
 					BestAimPoint = Cand;
 					break;
@@ -2652,7 +3152,11 @@ int CAimBot::PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, in
 
 void CAimBot::PgApplyAim(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimPoint, CNetObj_PlayerInput &Input, vec2 &Mouse, int Tick)
 {
-	const vec2 AimOffset = AimPoint - MyPos;
+	vec2 AimOffset = AimPoint - MyPos;
+	const float MaxMouseDistance = GameClient()->m_Controls.GetMaxMouseDistance();
+	const float AimDistance = length(AimOffset);
+	if(AimDistance > MaxMouseDistance && AimDistance > 0.0f)
+		AimOffset *= MaxMouseDistance / AimDistance;
 	if(Settings.m_AimMode == 3)
 	{
 		float Speed = std::max(Settings.m_SmoothSpeed, 0.1f);
@@ -2742,19 +3246,8 @@ void CAimBot::PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int 
 		AimDir = normalize(AimPos);
 	}
 	vec2 AimPt;
-	const int Target = PgFindTarget(World, s, Weapon, LocalId, MyPos, AimDir, AimPos, AimPt, EntityMode);
+	const int Target = PgFindTarget(World, s, Weapon, LocalId, MyPos, AimDir, AimPos, AimPt, EntityMode, !HookChannel);
 	const bool TargetInZone = Target >= 0;
-	if(TargetInZone && s.m_RandomLatency > 0)
-	{
-		if(State.m_LatencyCounter <= 0)
-			State.m_LatencyCounter = rand() % (s.m_RandomLatency + 1);
-		if(State.m_LatencyCounter > 0)
-		{
-			State.m_LatencyCounter--;
-			State.m_WasActive = true;
-			return;
-		}
-	}
 	bool AimOnFire = false;
 	if(HookChannel && TargetInZone)
 	{
@@ -2771,6 +3264,49 @@ void CAimBot::PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int 
 		else
 			Input.m_Hook = 0;
 		State.m_ReleaseTick = -1;
+	}
+	int TeeHookAction = -1;
+	if(HookChannel && EntityMode == 0 && (s.m_TriggerMode == 1 || s.m_TriggerMode == 2))
+	{
+		CCharacter *pLocal = World.GetCharacterById(LocalId);
+		if(pLocal)
+			TeeHookAction = UpdateTeeHookHold(State, *pLocal->Core(), Target, CurTick, s.m_TriggerMode,
+				m_aManualHookReleases[g_Config.m_ClDummy]);
+		if(TeeHookAction == 0)
+		{
+			Input.m_Hook = 0;
+			if(!TargetInZone)
+			{
+				State.m_WasActive = false;
+				State.m_LatencyPending = false;
+				State.m_LatencyCounter = 0;
+			}
+			return;
+		}
+	}
+	if(TargetInZone && s.m_RandomLatencyMax > 0)
+	{
+		if(!State.m_WasActive && !State.m_LatencyPending)
+		{
+			const int MinLatency = std::clamp(s.m_RandomLatencyMin, 0, s.m_RandomLatencyMax);
+			State.m_LatencyCounter = MinLatency + rand() % (s.m_RandomLatencyMax - MinLatency + 1);
+			State.m_LatencyPending = State.m_LatencyCounter > 0;
+			if(State.m_LatencyPending)
+				return;
+		}
+		else if(State.m_LatencyPending)
+		{
+			if(State.m_LatencyCounter > 0)
+				--State.m_LatencyCounter;
+			if(State.m_LatencyCounter > 0)
+				return;
+			State.m_LatencyPending = false;
+		}
+	}
+	else
+	{
+		State.m_LatencyCounter = 0;
+		State.m_LatencyPending = false;
 	}
 	if(TargetInZone)
 	{
@@ -2789,16 +3325,18 @@ void CAimBot::PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int 
 				State.m_ReleaseTick = CurTick + 1;
 			}
 		}
-		else if(s.m_TriggerMode == 1)
+		else if(s.m_TriggerMode == 1 || s.m_TriggerMode == 2)
 		{
-			if(!HookChannel)
-				Input.m_Fire |= 1;
-			else
-			{
-				if(AimOnFire)
+                        if(!HookChannel)
+                                Input.m_Fire |= 1;
+                        else
+                        {
+				if(TeeHookAction == 2)
+					PgApplyAim(s, MyPos, AimPt, Input, Mouse, CurTick);
+				else if(TeeHookAction < 0 && !State.m_WasActive && AimOnFire)
 					PgApplyAim(AimBotHookSettings(EntityMode), MyPos, AimPt, Input, Mouse, CurTick);
-				Input.m_Hook = 1;
-			}
+                                Input.m_Hook = 1;
+                        }
 		}
 		else
 		{
@@ -2817,7 +3355,7 @@ void CAimBot::PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int 
 	}
 	else
 	{
-		if(s.m_TriggerMode != 0 && State.m_WasActive)
+		if((s.m_TriggerMode == 1 || s.m_TriggerMode == 3) && State.m_WasActive)
 		{
 			if(!HookChannel)
 				Input.m_Fire = (Input.m_Fire + 1) & (INPUT_STATE_MASK & ~1);
@@ -2826,6 +3364,7 @@ void CAimBot::PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int 
 		}
 		State.m_WasActive = false;
 		State.m_LatencyCounter = 0;
+		State.m_LatencyPending = false;
 	}
 }
 
@@ -2852,7 +3391,7 @@ void CAimBot::ApplyPlayground(CGameWorld &World, int LocalId, CNetObj_PlayerInpu
 		if(Weapon >= 0 && Weapon < NUM_WEAPONS_AIM - 1 && m_AimBotWeapons[Weapon].m_Enabled)
 		{
 			vec2 CurPt;
-			CurHasTarget = PgFindTarget(World, m_AimBotWeapons[Weapon], Weapon, LocalId, MyPos, AimDir, AimPos, CurPt, 0) >= 0;
+			CurHasTarget = PgFindTarget(World, m_AimBotWeapons[Weapon], Weapon, LocalId, MyPos, AimDir, AimPos, CurPt, 0, true) >= 0;
 		}
 		if(!CurHasTarget)
 		{
@@ -2917,17 +3456,21 @@ void CAimBot::ApplyPlayground(CGameWorld &World, int LocalId, CNetObj_PlayerInpu
 			}
 		}
 		bool AnyHookChannel = false;
-		for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES && !AnyHookChannel; EntityMode++)
+		for(int EntityMode = 0; EntityMode <= 1 && !AnyHookChannel; EntityMode++)
 			AnyHookChannel = AimBotHookSettings(EntityMode).m_Enabled;
 		const bool Hook = Input.m_Hook != 0;
-		if(AnyHookChannel && !PgHookAimOnEntity(World, LocalId, MyPos, AimDir))
+		if(!Hook && m_PgPrevHook)
+			for(auto &State : m_aPgHookJitter)
+				State.m_Valid = false;
+		const bool HookPredictEnabled = AimBotHookSettings(0).m_Enabled;
+		if(AnyHookChannel && (HookPredictEnabled || !PgHookAimOnEntity(World, LocalId, MyPos, AimDir)))
 		{
 			const float MyAngle = atan2f(AimDir.y, AimDir.x);
 			int BestChannel = -1;
 			int BestTarget = -1;
 			float BestAngle = 1e18f;
 			vec2 BestPt = vec2(0, 0);
-			for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES; EntityMode++)
+			for(int EntityMode = 0; EntityMode <= 1; EntityMode++)
 			{
 				const SWeaponSettings &s = AimBotHookSettings(EntityMode);
 				if(!s.m_Enabled)
@@ -2938,7 +3481,8 @@ void CAimBot::ApplyPlayground(CGameWorld &World, int LocalId, CNetObj_PlayerInpu
 				if(!Trigger)
 					continue;
 				vec2 AimPt;
-				const int t = PgFindTarget(World, s, 6, LocalId, MyPos, AimDir, AimPos, AimPt, EntityMode);
+				const int t = PgFindTarget(World, s, 6, LocalId, MyPos, AimDir, AimPos, AimPt, EntityMode, false,
+					&m_aPgHookJitter[EntityMode]);
 				if(t < 0)
 					continue;
 				const vec2 ToAim = AimPt - MyPos;
@@ -2971,7 +3515,7 @@ void CAimBot::ApplyPlayground(CGameWorld &World, int LocalId, CNetObj_PlayerInpu
 		if(Weapon >= 0 && Weapon < NUM_WEAPONS_TRIGGER - 1 && m_TriggerBotWeapons[Weapon].m_Enabled)
 		{
 			vec2 CurPt;
-			CurHasTarget = PgFindTarget(World, m_TriggerBotWeapons[Weapon], Weapon, LocalId, MyPos, AimDir, AimPos, CurPt, 0) >= 0;
+			CurHasTarget = PgFindTarget(World, m_TriggerBotWeapons[Weapon], Weapon, LocalId, MyPos, AimDir, AimPos, CurPt, 0, true) >= 0;
 		}
 		if(!CurHasTarget)
 		{
@@ -3004,7 +3548,7 @@ void CAimBot::ApplyPlayground(CGameWorld &World, int LocalId, CNetObj_PlayerInpu
 			AimDir = vec2(1, 0);
 		if(Weapon >= 0 && Weapon < NUM_WEAPONS_TRIGGER - 1 && m_TriggerBotWeapons[Weapon].m_Enabled)
 			PgTriggerChannel(World, m_TriggerBotWeapons[Weapon], Weapon, false, LocalId, MyPos, AimDir, AimPos, Weapon, WeFrozen, 0, m_PgTriggerFireState, Input, Mouse);
-		for(int EntityMode = 0; EntityMode <= NUM_HOOK_ENTITIES; EntityMode++)
+		for(int EntityMode = 0; EntityMode <= 1; EntityMode++)
 		{
 			const SWeaponSettings &s = TriggerBotHookSettings(EntityMode);
 			if(!s.m_Enabled)

@@ -245,3 +245,211 @@ void CBotNet::PfGenerateTunnel()
 	dbg_msg("pathfinder", "tunnel: +%d forbidden tiles (size %d)", added, tunnelSize);
 	PfEditorEndChange();
 }
+
+void CBotNet::RtPfGenerateTunnel()
+{
+	CGameClient *pGame = GameClient();
+	if(!pGame)
+		return;
+	if(!m_MapGridLoaded)
+		LoadMapGrid();
+	RtPfEnsureEditorGrids();
+	if(!m_MapGridLoaded || !m_pMapGrid || !m_pFrontGrid || !m_pRtForbiddenGrid ||
+		m_MapWidth <= 0 || m_MapHeight <= 0)
+		return;
+
+	const int Size = m_MapWidth * m_MapHeight;
+	const int TunnelSize = pf_clamp(g_Config.m_KxRtPfTunnelSize, 0, 10);
+	auto fnBlocked = [&](int X, int Y) {
+		if(X < 0 || Y < 0 || X >= m_MapWidth || Y >= m_MapHeight)
+			return true;
+		const int Idx = Y * m_MapWidth + X;
+		return (m_pRtForbiddenGrid && m_pRtForbiddenGrid[Idx]) ||
+			m_pMapGrid[Idx] == TILE_SOLID || m_pMapGrid[Idx] == TILE_DEATH ||
+			m_pMapGrid[Idx] == TILE_NOHOOK || m_pFrontGrid[Idx] == TILE_SOLID ||
+			m_pFrontGrid[Idx] == TILE_DEATH;
+	};
+
+	CCharacter *pChar = pGame->m_PredictedWorld.GetCharacterById(pGame->m_Snap.m_LocalClientId);
+	if(!pChar)
+		return;
+	const vec2 StartPos = pChar->GetCore().m_Pos;
+	const int StartX = (int)(StartPos.x / 32.0f);
+	const int StartY = (int)(StartPos.y / 32.0f);
+	if(fnBlocked(StartX, StartY))
+		return;
+
+	std::vector<vec2> vGoals;
+	const int Mode = g_Config.m_KxRtPfMode;
+	if(Mode == 0)
+		vGoals = RtPfActiveFinishTiles();
+	else if(Mode == 1)
+		vGoals.push_back(pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy]);
+	else if(Mode == 2)
+	{
+		const int TargetId = g_Config.m_KxRtPfTargetId;
+		if(TargetId >= 0 && TargetId < MAX_CLIENTS && pGame->m_Snap.m_aCharacters[TargetId].m_Active)
+			vGoals.push_back(pGame->m_aClients[TargetId].m_Predicted.m_Pos);
+	}
+	else if(Mode == 3)
+		vGoals.push_back(pGame->m_Camera.m_Center);
+	if(vGoals.empty())
+		return;
+
+	// Build a tile-distance field to the active goal. This is intentionally
+	// local to the RT editor: it must not read or overwrite Pathfinder's field.
+	std::vector<int> vDistance(Size, -1);
+	std::vector<int> vQueue;
+	vQueue.reserve(Size);
+	for(const vec2 &Goal : vGoals)
+	{
+		const int X = pf_clamp((int)(Goal.x / 32.0f), 0, m_MapWidth - 1);
+		const int Y = pf_clamp((int)(Goal.y / 32.0f), 0, m_MapHeight - 1);
+		const int Idx = Y * m_MapWidth + X;
+		if(!fnBlocked(X, Y) && vDistance[Idx] < 0)
+		{
+			vDistance[Idx] = 0;
+			vQueue.push_back(Idx);
+		}
+	}
+	for(size_t Head = 0; Head < vQueue.size(); ++Head)
+	{
+		const int Idx = vQueue[Head];
+		const int X = Idx % m_MapWidth;
+		const int Y = Idx / m_MapWidth;
+		for(int D = 0; D < 4; ++D)
+		{
+			const int NX = X + PfTunDc[D];
+			const int NY = Y + PfTunDr[D];
+			if(fnBlocked(NX, NY))
+				continue;
+			const int Next = NY * m_MapWidth + NX;
+			if(vDistance[Next] < 0)
+			{
+				vDistance[Next] = vDistance[Idx] + 1;
+				vQueue.push_back(Next);
+			}
+		}
+	}
+	const int StartIdx = StartY * m_MapWidth + StartX;
+	if(vDistance[StartIdx] < 0)
+		return;
+
+	std::vector<unsigned char> vCorridor(Size, 0);
+	int X = StartX;
+	int Y = StartY;
+	vCorridor[StartIdx] = 1;
+	for(int Step = 0; Step < Size && vDistance[Y * m_MapWidth + X] > 0; ++Step)
+	{
+		int BestX = -1;
+		int BestY = -1;
+		int BestDistance = vDistance[Y * m_MapWidth + X];
+		for(int D = 0; D < 4; ++D)
+		{
+			const int NX = X + PfTunDc[D];
+			const int NY = Y + PfTunDr[D];
+			if(NX < 0 || NY < 0 || NX >= m_MapWidth || NY >= m_MapHeight)
+				continue;
+			const int NextDistance = vDistance[NY * m_MapWidth + NX];
+			if(NextDistance >= 0 && NextDistance < BestDistance)
+			{
+				BestDistance = NextDistance;
+				BestX = NX;
+				BestY = NY;
+			}
+		}
+		if(BestX < 0)
+			break;
+		X = BestX;
+		Y = BestY;
+		vCorridor[Y * m_MapWidth + X] = 1;
+	}
+
+	// Dilate the route by Tunnel Size, then forbid the reachable complement.
+	std::vector<int> vDepth(Size, -1);
+	vQueue.clear();
+	for(int Idx = 0; Idx < Size; ++Idx)
+		if(vCorridor[Idx])
+		{
+			vDepth[Idx] = 0;
+			vQueue.push_back(Idx);
+		}
+	for(size_t Head = 0; Head < vQueue.size(); ++Head)
+	{
+		const int Idx = vQueue[Head];
+		if(vDepth[Idx] >= TunnelSize)
+			continue;
+		const int CX = Idx % m_MapWidth;
+		const int CY = Idx / m_MapWidth;
+		for(int D = 0; D < 4; ++D)
+		{
+			const int NX = CX + PfTunDc[D];
+			const int NY = CY + PfTunDr[D];
+			if(fnBlocked(NX, NY))
+				continue;
+			const int Next = NY * m_MapWidth + NX;
+			if(vDepth[Next] < 0)
+			{
+				vDepth[Next] = vDepth[Idx] + 1;
+				vCorridor[Next] = 1;
+				vQueue.push_back(Next);
+			}
+		}
+	}
+
+	std::vector<unsigned char> vForbidden(Size, 0);
+	std::vector<unsigned char> vVisited(Size, 0);
+	vQueue.clear();
+	for(int YY = 0; YY < m_MapHeight; ++YY)
+		for(int XX = 0; XX < m_MapWidth; ++XX)
+		{
+			const int Idx = YY * m_MapWidth + XX;
+			if(vCorridor[Idx] || fnBlocked(XX, YY))
+				continue;
+			bool Border = false;
+			for(int D = 0; D < 4 && !Border; ++D)
+			{
+				const int NX = XX + PfTunDc[D];
+				const int NY = YY + PfTunDr[D];
+				if(NX >= 0 && NY >= 0 && NX < m_MapWidth && NY < m_MapHeight &&
+					vCorridor[NY * m_MapWidth + NX])
+					Border = true;
+			}
+			if(Border)
+			{
+				vVisited[Idx] = vForbidden[Idx] = 1;
+				vQueue.push_back(Idx);
+			}
+		}
+	for(size_t Head = 0; Head < vQueue.size(); ++Head)
+	{
+		const int Idx = vQueue[Head];
+		const int CX = Idx % m_MapWidth;
+		const int CY = Idx / m_MapWidth;
+		for(int D = 0; D < 4; ++D)
+		{
+			const int NX = CX + PfTunDc[D];
+			const int NY = CY + PfTunDr[D];
+			if(fnBlocked(NX, NY))
+				continue;
+			const int Next = NY * m_MapWidth + NX;
+			if(!vVisited[Next] && !vCorridor[Next])
+			{
+				vVisited[Next] = vForbidden[Next] = 1;
+				vQueue.push_back(Next);
+			}
+		}
+	}
+
+	int Added = 0;
+	for(int Idx = 0; Idx < Size; ++Idx)
+		if(vForbidden[Idx] && !m_pRtForbiddenGrid[Idx])
+		{
+			m_pRtForbiddenGrid[Idx] = 1;
+			m_RtPfForbiddenTiles.push_back(vec2((Idx % m_MapWidth) * 32.0f + 16.0f,
+				(Idx / m_MapWidth) * 32.0f + 16.0f));
+			++Added;
+		}
+	dbg_msg("rtpathfinder", "tunnel: +%d forbidden tiles (size %d)", Added, TunnelSize);
+	RtPfAfterEditorChange();
+}

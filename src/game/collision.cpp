@@ -456,6 +456,93 @@ int CCollision::IntersectLineTeleHook(vec2 Pos0, vec2 Pos1, vec2 *pOutCollision,
 	return 0;
 }
 
+int CCollision::IntersectLineTeleHookFast(vec2 Pos0, vec2 Pos1, vec2 *pOutCollision, vec2 *pOutBeforeCollision, int *pTeleNr) const
+{
+	// The tile-jump search below needs a non-empty map for its clamped tile
+	// coordinates. Keep the engine tracer's behavior for an uninitialized map.
+	if(m_Width <= 0 || m_Height <= 0)
+		return IntersectLineTeleHook(Pos0, Pos1, pOutCollision, pOutBeforeCollision, pTeleNr);
+
+	const float Distance = distance(Pos0, Pos1);
+	const int End = Distance + 1;
+	int dx = 0, dy = 0;
+	ThroughOffset(Pos0, Pos1, &dx, &dy);
+	const auto Sample = [&](int i) {
+		return mix(Pos0, Pos1, i / (float)End);
+	};
+	const auto TileXAt = [&](int i) {
+		return std::clamp(round_to_int(Sample(i).x) / 32, 0, m_Width - 1);
+	};
+	const auto TileYAt = [&](int i) {
+		return std::clamp(round_to_int(Sample(i).y) / 32, 0, m_Height - 1);
+	};
+	int i = 0;
+	while(i <= End)
+	{
+		const vec2 Pos = Sample(i);
+		const vec2 Before = i > 0 ? Sample(i - 1) : Pos0;
+		const int ix = round_to_int(Pos.x);
+		const int iy = round_to_int(Pos.y);
+		const int Index = GetPureMapIndex(Pos);
+		if(pTeleNr)
+		{
+			if(g_Config.m_SvOldTeleportHook)
+				*pTeleNr = IsTeleport(Index);
+			else
+				*pTeleNr = IsTeleportHook(Index);
+		}
+		if(pTeleNr && *pTeleNr)
+		{
+			if(pOutCollision)
+				*pOutCollision = Pos;
+			if(pOutBeforeCollision)
+				*pOutBeforeCollision = Before;
+			return TILE_TELEINHOOK;
+		}
+
+		int Hit = 0;
+		if(CheckPoint(ix, iy))
+		{
+			if(!IsThrough(ix, iy, dx, dy, Pos0, Pos1))
+				Hit = GetCollisionAt(ix, iy);
+		}
+		else if(IsHookBlocker(ix, iy, Pos0, Pos1))
+			Hit = TILE_NOHOOK;
+		if(Hit)
+		{
+			if(pOutCollision)
+				*pOutCollision = Pos;
+			if(pOutBeforeCollision)
+				*pOutBeforeCollision = Before;
+			return Hit;
+		}
+
+		const auto FirstDifferentTile = [&](const auto &TileAt, int CurrentTile) {
+			int Low = i + 1;
+			int High = End + 1;
+			if(Low > End || TileAt(End) == CurrentTile)
+				return End + 1;
+			while(Low < High)
+			{
+				const int Mid = Low + (High - Low) / 2;
+				if(Mid <= End && TileAt(Mid) != CurrentTile)
+					High = Mid;
+				else
+					Low = Mid + 1;
+			}
+			return Low;
+		};
+		const int NextX = FirstDifferentTile(TileXAt, TileXAt(i));
+		const int NextY = FirstDifferentTile(TileYAt, TileYAt(i));
+		i = std::min(NextX, NextY);
+	}
+	if(pOutCollision)
+		*pOutCollision = Pos1;
+	if(pOutBeforeCollision)
+		*pOutBeforeCollision = Pos1;
+	return 0;
+}
+
 int CCollision::IntersectLineTeleWeapon(vec2 Pos0, vec2 Pos1, vec2 *pOutCollision, vec2 *pOutBeforeCollision, int *pTeleNr) const
 {
 	float Distance = distance(Pos0, Pos1);

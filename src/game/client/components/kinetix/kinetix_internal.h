@@ -412,7 +412,8 @@ static inline bool PfLineTouchesForbidden(const unsigned char *pForbiddenGrid, i
 static inline void PfSimulateChunk(CGameWorld *pWorld, int PredictedCharId, CCharacter *pBot,
                             const std::vector<CNetObj_PlayerInput> &inputs, int StartTick,
                             PfChunkResult &out, const unsigned char *pForbiddenGrid, const unsigned char *pCustomFinishGrid,
-                            bool FastSim = false, bool UseExactGoal = false, vec2 ExactGoal = vec2(0.0f, 0.0f))
+                            bool FastSim = false, bool UseExactGoal = false, vec2 ExactGoal = vec2(0.0f, 0.0f),
+                            bool UseTargetGoal = false, vec2 TargetGoal = vec2(0.0f, 0.0f), float TargetRadius = 0.0f, bool WholeFinishTile = false)
 {
         // FastSim: the 1-tick A* expansion discards inputs/traj/hookSegs, so
         // skip recording them entirely (saves a vector copy + per-tick
@@ -490,10 +491,15 @@ static inline void PfSimulateChunk(CGameWorld *pWorld, int PredictedCharId, CCha
                         if(distance(core.m_Pos, ExactGoal) <= 1.0f)
                                 out.reachedFinish = true;
                 }
+                else if(!out.died && UseTargetGoal)
+                {
+                        if(distance(core.m_Pos, TargetGoal) <= TargetRadius)
+                                out.reachedFinish = true;
+                }
                 else if(!out.died)
                 {
-                        int tc = round_to_int(core.m_Pos.x / 32.0f);
-                        int tr = round_to_int(core.m_Pos.y / 32.0f);
+                        int tc = WholeFinishTile ? (int)floorf(core.m_Pos.x / 32.0f) : round_to_int(core.m_Pos.x / 32.0f);
+                        int tr = WholeFinishTile ? (int)floorf(core.m_Pos.y / 32.0f) : round_to_int(core.m_Pos.y / 32.0f);
                         if(tc >= 0 && tr >= 0 && tc < collW && tr < collH)
                         {
                                 int MapIndex = tr * collW + tc;
@@ -516,6 +522,8 @@ static inline void PfSimulateChunk(CGameWorld *pWorld, int PredictedCharId, CCha
         }
 
         out.ticksSimulated = TicksRun;
+        if(!(pBot = pWorld->GetCharacterById(PredictedCharId)))
+                return;
         // Capture final state for direct application (avoids re-simulation).
         out.endFreezeTime = pBot->m_FreezeTime;
         out.endPos = pBot->m_Pos;
@@ -545,7 +553,8 @@ static inline void PfSimulateChunk(CGameWorld *pWorld, int PredictedCharId, CCha
 static inline void PfSimulateHold(CGameWorld *pWorld, int PredictedCharId, CCharacter *pBot,
                           const CNetObj_PlayerInput &Input, int StartTick, int MaxTicks,
                           PfChunkResult &out, const unsigned char *pForbiddenGrid, const unsigned char *pCustomFinishGrid,
-                          bool FastSim, bool UseExactGoal = false, vec2 ExactGoal = vec2(0.0f, 0.0f))
+                           bool FastSim, bool UseExactGoal = false, vec2 ExactGoal = vec2(0.0f, 0.0f),
+                            bool UseTargetGoal = false, vec2 TargetGoal = vec2(0.0f, 0.0f), float TargetRadius = 0.0f, bool WholeFinishTile = false)
 {
         if(!FastSim)
         {
@@ -612,10 +621,15 @@ static inline void PfSimulateHold(CGameWorld *pWorld, int PredictedCharId, CChar
                         if(distance(core.m_Pos, ExactGoal) <= 1.0f)
                                 out.reachedFinish = true;
                 }
+                else if(!out.died && UseTargetGoal)
+                {
+                        if(distance(core.m_Pos, TargetGoal) <= TargetRadius)
+                                out.reachedFinish = true;
+                }
                 else if(!out.died)
                 {
-                        int tc = round_to_int(core.m_Pos.x / 32.0f);
-                        int tr = round_to_int(core.m_Pos.y / 32.0f);
+                        int tc = WholeFinishTile ? (int)floorf(core.m_Pos.x / 32.0f) : round_to_int(core.m_Pos.x / 32.0f);
+                        int tr = WholeFinishTile ? (int)floorf(core.m_Pos.y / 32.0f) : round_to_int(core.m_Pos.y / 32.0f);
                         if(tc >= 0 && tr >= 0 && tc < collW && tr < collH)
                         {
                                 int MapIndex = tr * collW + tc;
@@ -658,6 +672,8 @@ static inline void PfSimulateHold(CGameWorld *pWorld, int PredictedCharId, CChar
         }
 
         out.ticksSimulated = TicksRun;
+        if(!(pBot = pWorld->GetCharacterById(PredictedCharId)))
+                return;
         out.endFreezeTime = pBot->m_FreezeTime;
         out.endPos = pBot->m_Pos;
         out.endVel = pBot->GetCore().m_Vel;
@@ -691,6 +707,24 @@ enum EKxLineComponent
 // v1.56.201: Per-component line rendering rainbow hue state.
 // Updated each frame from CKinetixLines::OnRender. Read by KxLineColor().
 extern float g_aLineRainbowHue[KX_LINE_COUNT];
+extern unsigned g_KxUiMainColor;
+
+inline bool KxLineForceColor(EKxLineComponent c)
+{
+	switch(c)
+	{
+	case KX_LINE_AIMBOT: return g_Config.m_KxLineAimBotForceColor != 0;
+	case KX_LINE_TRIGGERBOT: return g_Config.m_KxLineTriggerBotForceColor != 0;
+	case KX_LINE_TRAJECTORY: return g_Config.m_KxLineTrajectoryForceColor != 0;
+	case KX_LINE_LASER_UNFREEZE: return g_Config.m_KxLineLaserUnfreezeForceColor != 0;
+	case KX_LINE_PATHFINDER: return g_Config.m_KxLinePathfinderForceColor != 0;
+	case KX_LINE_ESP: return g_Config.m_KxLineEspForceColor != 0;
+	case KX_LINE_TAS: return g_Config.m_KxLineTasForceColor != 0;
+	case KX_LINE_HITBOXES: return g_Config.m_KxLineHitboxesForceColor != 0;
+	case KX_LINE_RT_PATHFINDER: return g_Config.m_KxLineRtPathfinderForceColor != 0;
+	default: return false;
+	}
+}
 
 // Update rainbow hues for all components. Call once per frame with delta time.
 inline void KxLineUpdateRainbow(float dt)
@@ -750,7 +784,9 @@ inline int KxLineSize(EKxLineComponent c)
 
 inline unsigned KxLineColor(EKxLineComponent c)
 {
-        // v1.56.201: per-component rainbow mode — if enabled, return HSV-rotated color.
+	if(KxLineForceColor(c))
+		return g_KxUiMainColor;
+	// v1.56.201: per-component rainbow mode — if enabled, return HSV-rotated color.
         bool rainbow = false;
         int speed = 60;
         switch(c)
@@ -843,7 +879,9 @@ inline float KxLineAlpha(EKxLineComponent c)
 // the component is drawing. Callers that draw a single segment can pass 0.
 inline unsigned KxLineColorAt(EKxLineComponent c, int segment_index)
 {
-        bool rainbow = false;
+	if(KxLineForceColor(c))
+		return g_KxUiMainColor;
+	bool rainbow = false;
         bool gradient = false;
         int step = 15;
         switch(c)
@@ -975,9 +1013,9 @@ inline ColorRGBA KxVisualFixedColor(int ColorCvar, int AlphaCvar, float AlphaMul
 // Two phases come free: freezePassable=false keeps freeze at 1e18;
 // a second call with freezePassable=true lets routes cross freeze.
 // =========================================================
-template<typename TWalk, typename TFreeze>
+template<typename TWalk, typename TFreeze, typename TCancel = bool (*)()>
 void PfBfsFill(float *pField, int FW, int FH, const std::vector<std::pair<int, int>> &vSources,
-	TWalk fnWalk, TFreeze fnFreeze, bool freezePassable, const float *pHop = nullptr)
+	TWalk fnWalk, TFreeze fnFreeze, bool freezePassable, const float *pHop = nullptr, TCancel fnCancel = [] { return false; })
 {
 	int Size = FW * FH;
 	for(int i = 0; i < Size; i++)
@@ -1050,8 +1088,11 @@ void PfBfsFill(float *pField, int FW, int FH, const std::vector<std::pair<int, i
 		}
 	}
 
+	int Iterations = 0;
 	while(!open.empty())
 	{
+		if((Iterations++ & 1023) == 0 && fnCancel())
+			return;
 		FNode cur = open.top();
 		open.pop();
 		int idx = cur.second;

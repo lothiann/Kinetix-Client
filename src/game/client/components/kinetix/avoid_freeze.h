@@ -71,9 +71,12 @@ private:
 		float HookLength() const;
 		std::optional<vec2> HookPoint(vec2 Aim) const;
 		// Parallel greedy search is only safe without shared-collision writers:
-		// laser bounces temporarily patch the collision grid, so neither existing
-		// lasers nor weapons/pickups that can spawn them may run concurrently.
-		bool ParallelSearchSafe(int NumInputs);
+		// laser bounces temporarily patch the collision grid, so an existing
+		// laser and a local shot that could spawn a new one both forbid
+		// concurrency. Remote characters never receive OnDirectInput in the
+		// speculative world, so their m_NumInputs stays 0 and FireWeapon()
+		// returns before spawning anything — only the local tee can fire.
+		bool ParallelSearchSafe(int NumInputs, bool LocalFires);
 		IEngine *JobEngine() const { return m_pJobEngine; }
 
 		bool m_AvoidFreeze = true;

@@ -2,6 +2,7 @@
 #define GAME_CLIENT_COMPONENTS_KINETIX_AIMBOT_AIMBOT_H
 
 #include <base/vmath.h>
+#include <engine/client/enums.h>
 #include <engine/console.h>
 #include <game/client/component.h>
 #include <game/gamecore.h>
@@ -16,10 +17,10 @@ public:
         ~CAimBot() override = default;
 
         int Sizeof() const override { return sizeof(*this); }
-        void OnConsoleInit() override;
         void OnReset() override;
         void OnUpdate() override;
         void OnRender() override;
+        void OnManualHookRelease(int Dummy);
 
         // 7 weapons for AimBot: hammer, pistol, shotgun, grenade, laser, ninja, hook
         static constexpr int NUM_WEAPONS_AIM = 7;
@@ -40,9 +41,7 @@ public:
                 float m_Fov = 90.0f;
                 float m_Radius = 300.0f;
                 bool m_UseRaycastShow = false; // show: render FOV cone with wall collision
-                int m_Rules = 1; // 0=none 1=insert_line 2=insert_line+raycast
                 bool m_UseAngle = false; // AB: aim at raycast hit point instead of target center
-                bool m_Predict = true; // AB: predict target position based on projectile time-of-flight (iterative)
                 // v1.56.248: AB Jitter — randomize the aim point within the player
                 // hitbox (radius 28). 0 = off; 1-100 = % of the hitbox radius used for
                 // the random offset (normal mode) / random distance along a random
@@ -66,7 +65,8 @@ public:
                 bool m_UseSilentChannelAB = false; // v1.56.279: TriggerBot — while the AimBot's silent aim is active, this weapon's zone follows the silent direction
                 bool m_OffWhileFreeze = false; // this weapon's bot is paused while we are frozen (ninja counts as frozen when this weapon's FNG Freeze is on)
                 int m_Priority = 0; // 0=nearest_fov 1=nearest_aim 2=nearest_to_me
-                int m_RandomLatency = 0; // TriggerBot only (ticks)
+                int m_RandomLatencyMin = 0; // TriggerBot random latency range (ticks)
+                int m_RandomLatencyMax = 0;
         };
 
         // v1.56.171 BUG9: m_AimBotEnabled/m_TriggerBotEnabled removed — now cvars
@@ -136,8 +136,18 @@ public:
         static constexpr float HOOK_TILE_REACH = 362.0f;
 
 private:
+        struct SHookJitterState
+        {
+                bool m_Valid = false;
+                int m_TargetId = -1;
+                vec2 m_Offset = vec2(0, 0);
+                float m_JitterScale = -1.0f;
+                bool m_UseAngle = false;
+        };
+
         bool m_PrevFire = false;
         bool m_PrevHook = false;
+        SHookJitterState m_aHookJitter[NUM_HOOK_ENTITIES + 1];
         // v1.56.291: set by FindTarget — true when the last call resolved to a
         // map entity (block) target instead of a player. Callers must not index
         // m_aClients[...] with the target id in that case.
@@ -151,7 +161,15 @@ private:
                 bool m_WasActive = false; // edge detection for one_tick mode
                 int m_ReleaseTick = -1; // one_tick: tick on which to release trigger (-1 = none)
                 int m_LatencyCounter = 0; // random latency countdown
+                bool m_LatencyPending = false; // sampled delay belongs to this zone-entry only
+                int m_ForcedReleaseTick = -1; // Hook rehook: keep input released for this game tick
+                int m_LastTargetId = -1;
+                bool m_ManualReleaseBlocked = false;
+                bool m_HookWasAttachedToTarget = false;
+                bool m_HoldAlwaysWaitingForTarget = false;
+                unsigned m_ManualReleaseSeen = 0;
         };
+        unsigned m_aManualHookReleases[MAX_DUMMIES] = {};
         STriggerChannelState m_TriggerBotFireState;
         STriggerChannelState m_TriggerBotHookStates[NUM_HOOK_ENTITIES + 1];
 
@@ -164,12 +182,12 @@ private:
         vec2 m_PgSilentSmoothPos = vec2(0, 0);
         bool m_PgSilentSmoothInit = false;
         bool m_PgPrevHook = false;
+        SHookJitterState m_aPgHookJitter[NUM_HOOK_ENTITIES + 1];
         bool m_PgSilentActive = false;
         vec2 m_PgSilentOffset = vec2(0, 0);
         int m_PgLastTick = -1;
-        int PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode);
+        int PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode, bool AnyOnly = false, SHookJitterState *pHookJitter = nullptr);
         bool PgPassesFilters(CGameWorld &World, int ClientId, int LocalId, const SWeaponSettings &Settings) const;
-        bool PgLineBlocked(CGameWorld &World, int LocalId, int TargetId, const vec2 &From, const vec2 &To) const;
         bool PgHookAimOnEntity(CGameWorld &World, int LocalId, const vec2 &MyPos, const vec2 &AimDir) const;
         void PgApplyAim(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimPoint, CNetObj_PlayerInput &Input, vec2 &Mouse, int Tick);
         void PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int Weapon, bool HookChannel, int LocalId, const vec2 &MyPos, vec2 AimDir, vec2 AimPos, int HeldWeapon, bool WeFrozen, int EntityMode, STriggerChannelState &State, CNetObj_PlayerInput &Input, vec2 &Mouse);
@@ -177,17 +195,17 @@ private:
         void Update();
         void UpdateAimBot();
         void UpdateTriggerBot();
+        int UpdateTeeHookHold(STriggerChannelState &State, const CCharacterCore &Core, int Target, int Tick, int Mode, unsigned ManualReleases);
         // v1.56.292: one TriggerBot channel (fire or hook) — all per-weapon
         // state lives in State so the two channels don't interfere.
         void UpdateTriggerBotChannel(const SWeaponSettings &Settings, int Weapon, bool HookChannel, int LocalId, const vec2 &MyPos, vec2 AimDir, vec2 AimPos, int HeldWeapon, bool WeFrozen, int EntityMode, STriggerChannelState &State);
         // EntityMode: 0 = players (normal player targeting), 1..5 = the Hook
         // block category (same categories as Custom colors -> Entities).
-        int FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode = 0);
+        int FindTarget(const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode = 0, bool AnyOnly = false, SHookJitterState *pHookJitter = nullptr);
         bool IsVisible(const vec2 &From, const vec2 &To);
         // v1.56.263: InsertCharacter — true when another player's hitbox
         // intersects the segment (hooks/projectiles/lasers stop on the first
         // player touched, so a target behind a player is unreachable).
-        bool LineBlockedByCharacter(int LocalId, int TargetId, const vec2 &From, const vec2 &To) const;
         // v1.56.263: show-raycast endpoint — clips the ray on walls AND players
         // (used by FOV/radius "Use raycast (Show)" rendering). v1.56.292:
         // EntityMode != 0 additionally stops the ray at the first tile of the

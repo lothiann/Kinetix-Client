@@ -49,6 +49,8 @@ public:
 
         // Fake Aim render data — set in SnapInput, read in players.cpp.
         bool m_FakeAimRenderActive = false;
+        bool m_RtPfFakeAimRenderActive = false;
+        vec2 m_RtPfFakeAimRenderOffset;
         vec2 m_FakeAimRenderOffset = vec2(0, 0);
 
         // v1.56.263: Fake Aim Predict — per-frame prediction of the rendered aim

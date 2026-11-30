@@ -850,6 +850,12 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
                 if(m_Tas.ApplyTasRealDummyInput(Conn, &m_aDummyInput[Conn]))
                 {
                         mem_copy(pData, &m_aDummyInput[Conn], sizeof(m_aDummyInput[Conn]));
+                        // TAS skips CControls::SnapInput here; keep the HUD-facing
+                        // input (Player Actions) in sync with the replayed input.
+                        // TODO: when kinetix/ is reworked, replace these ad-hoc mirrors
+                        // with a proper input manager: one authoritative stream feeding
+                        // Fake Aim, Player Actions HUD, TAS/dummies and bots.
+                        m_Controls.m_aInputData[Conn] = m_aDummyInput[Conn];
                         return sizeof(m_aDummyInput[Conn]);
                 }
                 return m_Controls.SnapInput(pData);
@@ -866,6 +872,7 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
         if(m_Tas.ApplyTasRealDummyInput(Conn, &m_aDummyInput[Conn]))
         {
                 mem_copy(pData, &m_aDummyInput[Conn], sizeof(m_aDummyInput[Conn]));
+                m_Controls.m_aInputData[Conn] = m_aDummyInput[Conn];
                 return sizeof(m_aDummyInput[Conn]);
         }
 

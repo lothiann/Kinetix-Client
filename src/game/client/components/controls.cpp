@@ -133,6 +133,8 @@ void CControls::ConKeyInputPfEditHook(IConsole::IResult *pResult, void *pUserDat
                 return;
         }
         BN.m_PfEditHookHeld = false;
+	if(pResult->GetInteger(0) == 0)
+		pState->m_pControls->GameClient()->m_AimBot.OnManualHookRelease(g_Config.m_ClDummy);
         ConKeyInputState(pResult, pUserData);
 }
 
@@ -976,6 +978,7 @@ int CControls::SnapInput(int *pData)
 
         // ── Fake Aim ──────────────────────────────────────────────
         m_FakeAimRenderActive = false;
+        m_RtPfFakeAimRenderActive = false;
         bool fakeActive = false;
         vec2 fakeOffset(0, 0);
         bool fakeShowForMe = false;
@@ -1003,7 +1006,14 @@ int CControls::SnapInput(int *pData)
         // Fire/hook detection + robot update — ALWAYS runs (even when laser unfreeze active)
         bool willFire = false;
         bool hookPress = false;
-        vec2 realAim = m_aMousePos[g_Config.m_ClDummy];
+        // Fake Aim has one authoritative "real aim" channel: the input that is
+        // actually sent to the server. By this point it already contains the
+        // mouse/subtick aim, the consumed silent channel, and direct writes
+        // from features like Avoid Freeze. Reading m_aMousePos instead made
+        // Fake Aim ignore those features and release its mask to a stale aim.
+        vec2 realAim = vec2(
+                (float)m_aInputData[g_Config.m_ClDummy].m_TargetX,
+                (float)m_aInputData[g_Config.m_ClDummy].m_TargetY);
 
         // Robot frozen aim — declared OUTSIDE if block so generation can access it
         static vec2 s_RobotAim = vec2(0, 0);
@@ -1064,33 +1074,16 @@ int CControls::SnapInput(int *pData)
                 hookPress = (m_aInputData[g_Config.m_ClDummy].m_Hook != 0 && s_LastHook == 0);
                 s_LastHook = m_aInputData[g_Config.m_ClDummy].m_Hook;
 
-                // Robot/Lag: remember last real aim.
-                //
-                // SILENT Laser Unfreeze case: when silentAimActive is true,
-                // Laser Unfreeze is firing at the BOUNCE position
-                // (m_SilentAimOffset), but in silent mode it did NOT
-                // move the visible crosshair (m_aMousePos). So realAim is
-                // still the player's visible aim, NOT where the laser fired.
-                // Storing realAim here would make Robot/Lag remember the
-                // wrong position. Use the laser's bounce offset instead —
-                // it's the actual aim that was sent to the server this tick.
-                //
-                // Non-silent laser: SetMousePos already moved m_aMousePos to
-                // the bounce before SnapInput, so realAim == bounce and
-                // using realAim is correct (silentAimActive path is skipped
-                // via the guard below anyway).
+                // Robot/Lag: remember the aim that was really sent. realAim
+                // comes from the input after the silent channel was consumed,
+                // so the silent case needs no separate handling.
                 if(!s_RobotInit)
                 {
                         s_RobotAim = realAim;
                         s_RobotInit = true;
                 }
                 if(willFire || hookPress)
-                {
-                        if(silentAimActive)
-                                s_RobotAim = m_SilentAimOffset;
-                        else
-                                s_RobotAim = realAim;
-                }
+                        s_RobotAim = realAim;
         }
 
         // Fake aim generation — skipped when laser unfreeze active (laser has priority)
@@ -1112,7 +1105,7 @@ int CControls::SnapInput(int *pData)
                 if(willFire || hookPress)
                 {
                         fakeActive = true;
-                        fakeOffset = silentAimActive ? m_SilentAimOffset : realAim;
+                        fakeOffset = realAim;
                         fakeShowForMe = true;
                 }
                 else if(!(g_Config.m_KxFakeAimMode == 5 && silentAimActive))
@@ -1240,6 +1233,17 @@ int CControls::SnapInput(int *pData)
         // both are active — ApplyRtPfRealInput bails while TAS replays).
         GameClient()->m_BotNet.ApplyRtPfRealInput(&m_aInputData[g_Config.m_ClDummy]);
 
+        // RT Fake Aim is render-only: follow the aim produced by the RT plan,
+        // without rewriting the planned input that is sent to the server.
+        // TAS real playback and spectator view keep their existing priority.
+        vec2 RtFakeAimOffset;
+        if(g_Config.m_KxRtPfFakeAim && !GameClient()->m_Tas.IsRealPlaying() && !SpecActive &&
+                GameClient()->m_BotNet.RtPfFakeAimOffset(&RtFakeAimOffset))
+        {
+                m_RtPfFakeAimRenderActive = true;
+                m_RtPfFakeAimRenderOffset = RtFakeAimOffset;
+        }
+
         // v1.56.247: Distance from center — applies to EVERY aim sent to the
         // server: the real player aim, the laser unfreeze silent-aim channel and
         // Show-for-me fake aims (the pData-only fake path is rescaled where
@@ -1266,7 +1270,8 @@ int CControls::SnapInput(int *pData)
 
         // Fake Aim show for me = OFF: modify pData AFTER mem_copy.
         // Server gets fake, local prediction keeps real aim.
-        if(fakeActive && !fakeShowForMe && !GameClient()->m_Tas.IsRealPlaying())
+        if(fakeActive && !fakeShowForMe && !GameClient()->m_Tas.IsRealPlaying() &&
+                GameClient()->m_BotNet.m_RtPfState != 1)
         {
                 CNetObj_PlayerInput *pSend = (CNetObj_PlayerInput *)pData;
                 pSend->m_TargetX = (int)fakeOffset.x;
@@ -1307,7 +1312,8 @@ int CControls::SnapInput(int *pData)
         //     live m_aMousePos.
         // The aim actually sent to the server (m_aInputData / pData) is not
         // touched here — this only affects the rendered character angle.
-        if(g_Config.m_KxFakeAim && s_HaveLastFake && !SpecActive && !GameClient()->m_Tas.IsRealPlaying())
+        if(g_Config.m_KxFakeAim && s_HaveLastFake && !SpecActive && !GameClient()->m_Tas.IsRealPlaying() &&
+                GameClient()->m_BotNet.m_RtPfState != 1)
         {
                 // Figure out whether this tick is a release tick.
                 // Real (5) never masks — with the silent channel in action there
@@ -1581,6 +1587,18 @@ bool CControls::OnCursorMove(float x, float y, IInput::ECursorType CursorType)
 {
         if(GameClient()->IsWorldPaused())
                 return false;
+
+	if(GameClient()->m_BotNet.m_RtPfState == 1 && g_Config.m_KxRtPfMode == 3)
+	{
+		float FreeCamFactor = 1.0f;
+		if(g_Config.m_ClDyncam && g_Config.m_ClDyncamMousesens)
+			FreeCamFactor = g_Config.m_ClDyncamMousesens / 100.0f;
+		else
+			FreeCamFactor = CursorType == IInput::CURSOR_JOYSTICK ?
+				g_Config.m_InpControllerSens / 100.0f : g_Config.m_InpMousesens / 100.0f;
+		GameClient()->m_Camera.MoveRtFreeCam(vec2(x, y) * FreeCamFactor);
+		return true;
+	}
 
         if(CursorType == IInput::CURSOR_JOYSTICK && g_Config.m_InpControllerAbsolute && GameClient()->m_Snap.m_pGameInfoObj && !GameClient()->m_Snap.m_SpecInfo.m_Active)
         {

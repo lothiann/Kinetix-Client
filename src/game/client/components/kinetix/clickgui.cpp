@@ -10,6 +10,7 @@
 #include <game/client/components/kinetix/clickgui.h>
 #include <game/client/components/kinetix/array_shared.h>
 #include <game/client/components/kinetix/kinetix_internal.h>
+
 #include <game/client/components/kinetix/kinetix.h>
 #include <game/client/components/chat.h>
 #include <game/client/components/kinetix/code_exec/code_exec.h>
@@ -21,7 +22,10 @@
 
 #include <algorithm>
 #include <cmath>
+
+unsigned g_KxUiMainColor = 0xff9d4eddu;
 #include <cstdlib>
+#include <initializer_list>
 #include <optional>
 #include <regex>
 #include <string>
@@ -40,6 +44,7 @@
 #include <engine/client.h>
 #include <engine/console.h>
 #include <engine/graphics.h>
+#include <engine/image.h>
 #include <engine/input.h>
 #include <engine/keys.h>
 #include <engine/shared/config.h>
@@ -131,6 +136,7 @@ enum class ERowType
         Toggle,
         ToggleDropdown,
         Slider,
+        RangeSlider,
         Input,
         ToggleInput, // v1.56.282: toggle (left) + text input (right) — Dummy Manager proxy rows
         Dropdown,
@@ -199,6 +205,7 @@ struct SRow
         // (e.g. the TPS slider + fixed-width Pause toggle). Kept before the
         // mutable-state members so row tables can set it positionally.
         float ZoneWidth = 0.0f;
+        float value2 = 0.0f; // RangeSlider upper handle
         // v1.56.43: mutable input buffer (so edited text persists).
         // Lazy-initialized from pInputValue on first render.
         char m_aInputBuf[256] = {};
@@ -225,23 +232,24 @@ struct SRow
         // v6.17: Container rows only — how many immediately-following
         // top-level rows the white outline wraps. Kept after the Color fields
         // because the Color row tables set everything up to ColorAlpha
-        // positionally (a new field before them would shift their initializers).
+// positionally (a new field before them would shift their initializers).
         int ContainerRows = 0;
         // v1.56.286: search state (recomputed by SearchUpdateMatches() when the
         // query or a filter toggle changes). m_SearchChildMatch is only set on
         // top-level expandables (any direct child matched).
         bool m_SearchMatch = false;
         bool m_SearchChildMatch = false;
+        float m_AnimToggle = 0.0f;
 };
 
 // v6.17: Container header row initializer — the long positional tail reaches
 // ContainerRows (everything between pToolTip and ContainerRows is positional:
-// pToolTip, pToolTip2, pValueLabel, ZoneWidth, m_aInputBuf, m_InputInitialized,
+// pToolTip, pToolTip2, pValueLabel, ZoneWidth, value2, m_aInputBuf, m_InputInitialized,
 // m_AnimExpand, m_LabelLines, pGraph, GraphPoints, pColorValue, pColorStr,
 // ColorAlpha, ColorMode, ContainerRows).
 #define KX_CONTAINER_ROW(Name, Rows, Tip) \
         {ERowType::Container, Name, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, \
-                Tip, nullptr, nullptr, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, nullptr, true, 0, Rows}
+                Tip, nullptr, nullptr, 0.0f, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, nullptr, true, 0, Rows}
 
 // v1.56.284: snaps a slider value to its step (drag + display share this).
 // step <= 0 = free value. Result clamped to [min, max].
@@ -337,18 +345,20 @@ static const char *const g_ClickGuiThemeOpts[] = {
         "Custom", "Light Purple", "Dark Purple (Default)", "Transparent Purple", "GitHub",
         "Dracula", "Nord", "Tokyo Night", "Catppuccin", "One Dark", "Gruvbox",
         "Monokai", "Solarized", "Discord", "Everforest", "Kanagawa",
+        "Black", "White", "Gray",
 };
+static const char *const g_ClickGuiToggleStyleOpts[] = {"Cross", "Check", "Fill", "Switch"};
 static const unsigned g_aKxUiThemeAccent[] = {
         0, 0xffc9a7ff, 0xff9d4edd, 0xccc9a7ff, 0xff58a6ff,
         0xffbd93f9, 0xff88c0d0, 0xff7aa2f7, 0xffcba6f7, 0xff61afef,
         0xffebdbb2, 0xffa6e22e, 0xff268bd2, 0xff5865f2, 0xffa7c080,
-        0xff7e9c8f,
+        0xff7e9c8f, 0xffd0d0d0, 0xff202020, 0xffe0e0e0,
 };
 static const unsigned g_aKxUiThemePanel[] = {
         0, 0xff241a33, 0xff161622, 0x661a1026, 0xff0d1117,
         0xff282a36, 0xff2e3440, 0xff1a1b26, 0xff1e1e2e, 0xff282c34,
         0xff282828, 0xff272822, 0xff002b36, 0xff313338, 0xff2d353c,
-        0xff1f1f28,
+        0xff1f1f28, 0xff080808, 0xfff4f4f4, 0xff606060,
 };
 static bool KxUiThemeActive()
 {
@@ -437,19 +447,13 @@ static SRow g_CopyMovesFilterChildren[] = {
 // Aim mode dropdown options.
 static const char *const g_AimModeOpts[] = {"Smart", "Mirror"};
 // v1.56.83: AimBot/TriggerBot dropdown options (unique prefix AB/TB to avoid collisions).
-static const char *const g_ABWeaponOpts[] = {"Hammer", "Pistol", "Shotgun", "Grenade", "Laser", "Ninja", "Hook"};
-static const char *const g_ABTriggerModeOpts[] = {"One tick", "Hold", "Every tick"};
-// v1.56.291: Hook "Entity Mode" — which map entity the hook bot targets.
-// 0=Tee (players, normal behaviour), then the Custom colors -> Entities
-// categories. Used by AimBot and TriggerBot (both only for Weapon = Hook; the
-// selection doubles as the edited per-entity settings block, v1.56.292).
-static const char *const g_EntityModeOpts[] = {"Tee", "Hookable", "Unhookable", "Freeze", "Death", "Others"};
+static const char *const g_ABWeaponOpts[] = {"Hammer", "Pistol", "Shotgun", "Grenade", "Laser", "Ninja", "Tee Hook", "Tile Hook"};
+static const char *const g_ABTriggerModeOpts[] = {"One Tick", "Hold", "Hold Always", "Every Tick"};
 // v1.56.262: AimBot modes reworked — Silent became a separate toggle, Mode is
 // Edge/Trigger/Always/Smooth. While Silent is on the dropdown swaps to
 // g_ABModeOptsNoTrigger ("Trigger" hidden) and the index is remapped.
 static const char *const g_ABModeOpts[] = {"Edge", "Trigger", "Always", "Smooth"};
 static const char *const g_ABModeOptsNoTrigger[] = {"Edge", "Always", "Smooth"};
-static const char *const g_ABRulesOpts[] = {"None", "Insert line", "Raycast"};
 // v1.56.275: "Team" filter (Both/My/War/Blue/Red) and "DDrace Team" filter
 // (Both/My/Other/Target + Target ID field).
 static const char *const g_TeamFilterOpts[] = {"Both", "My", "War", "Blue", "Red"};
@@ -501,35 +505,31 @@ static SRow g_BalanceBotChildren[] = {
                 "Target id list (used when Targets = Only/Ignore)."},
 };
 // v1.56.83: AimBot expandable — 15 children.
-static SRow g_AimBotChildren[] = {
-        {ERowType::Dropdown, "Weapon", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABWeaponOpts, 7, 0, nullptr, 0,
-                "Which weapon's AimBot settings are being edited."},
-        // v1.56.291: Entity Mode — visible only for Weapon = Hook. Tee = players;
-        // the rest target the matching map entities (blocks).
-        {ERowType::Dropdown, "Entity Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_EntityModeOpts, 6, 0, nullptr, 0,
-                "What the Hook aims at: Tee = players; Hookable/Unhookable/Freeze/Death/Others = the matching map entities (blocks)."},
-        {ERowType::Toggle, "Enable", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Enable the AimBot for the selected weapon."},
+static SRow g_AimBotFovRadiusChildren[] = {
         {ERowType::Slider, "FOV", nullptr, false, false, true, 1.0f, 360.0f, 1.0f, 90.0f, "\xc2\xb0", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Aiming field of view (degrees)."},
         {ERowType::Slider, "Radius", nullptr, false, false, true, 1.0f, 2000.0f, 1.0f, 300.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Maximum aiming distance (units)."},
+};
+static SRow g_AimBotShowChildren[] = {
         {ERowType::Toggle, "Show FOV", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Draw the FOV cone."},
         {ERowType::Toggle, "Show Radius", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Draw the aim radius circle."},
-        // v1.56.276: Auto Switch Weapon — switch to this weapon when it has a target in its zone.
+};
+static SRow g_AimBotChildren[] = {
+        {ERowType::Dropdown, "Weapon", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABWeaponOpts, 8, 0, nullptr, 0,
+                "Which weapon's AimBot settings are being edited."},
+        {ERowType::Toggle, "Enable", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Enable the AimBot for the selected weapon."},
+        {ERowType::Custom, "AimBot FOV Radius", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AimBotFovRadiusChildren, 2},
         {ERowType::Toggle, "Auto Switch Weapon", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Switch to this weapon when a target enters its zone."},
-        {ERowType::Toggle, "Use raycast (Show)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+        {ERowType::Label, "Show", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "AimBot Show Toggles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AimBotShowChildren, 2},
+        {ERowType::Toggle, "Raycast For Show", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Use a raycast for the displayed aim."},
-        {ERowType::Dropdown, "Rules", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABRulesOpts, 3, 0, nullptr, 0,
-                "Line-of-sight rules (None / Insert line / Raycast)."},
-        {ERowType::Toggle, "Use raycast angle (AB)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Use the raycast angle for the actual aim."},
-        // v1.56.192: AimBot Predict — iterative time-of-flight prediction (NOT in TriggerBot).
-        {ERowType::Toggle, "Predict", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Predict the target's position by time-of-flight."},
+        {ERowType::Label, "Visibility", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         // v1.56.248: AB Jitter — randomize the aim point within the player hitbox
         // (raycast-angle mode: random RAY THAT HIT the player + random distance).
         {ERowType::Slider, "Jitter", nullptr, false, false, true, 0.0f, 100.0f, 1.0f, 0.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -569,33 +569,37 @@ static SRow g_AimBotChildren[] = {
 };
 // v1.56.292: TriggerBot expandable — Weapon has 7 entries now (hook included);
 // the Trigger fire/hook dropdown is gone (weapons 0..5 fire, Hook hooks).
-static SRow g_TriggerBotChildren[] = {
-        {ERowType::Dropdown, "Weapon", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABWeaponOpts, 7, 0, nullptr, 0,
-                "Which weapon's TriggerBot settings are being edited."},
-        {ERowType::Toggle, "Enable", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Enable the TriggerBot for the selected weapon."},
-        {ERowType::Dropdown, "Trigger mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABTriggerModeOpts, 3, 0, nullptr, 0,
-                "When the trigger fires: One tick = a single shot per target entry; Hold = keeps firing while the target stays in the zone (required for FNG); Every tick = re-trigger every tick (best for hammer)."},
-        // v1.56.291: Entity Mode — visible only for Weapon = Hook.
-        {ERowType::Dropdown, "Entity Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_EntityModeOpts, 6, 0, nullptr, 0,
-                "What the Hook targets: Tee = players; Hookable/Unhookable/Freeze/Death/Others = the matching map entities (blocks)."},
+static SRow g_TriggerBotFovRadiusChildren[] = {
         {ERowType::Slider, "FOV", nullptr, false, false, true, 1.0f, 360.0f, 1.0f, 90.0f, "\xc2\xb0", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Trigger field of view (degrees)."},
         {ERowType::Slider, "Radius", nullptr, false, false, true, 1.0f, 2000.0f, 1.0f, 300.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Maximum trigger distance (units)."},
+};
+static SRow g_TriggerBotShowChildren[] = {
         {ERowType::Toggle, "Show FOV", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Draw the FOV cone."},
         {ERowType::Toggle, "Show Radius", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Draw the trigger radius circle."},
+};
+static SRow g_TriggerBotChildren[] = {
+        {ERowType::Dropdown, "Weapon", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABWeaponOpts, 8, 0, nullptr, 0,
+                "Which weapon's TriggerBot settings are being edited."},
+        {ERowType::Toggle, "Enable", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Enable the TriggerBot for the selected weapon."},
+        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABTriggerModeOpts, 4, 0, nullptr, 0,
+                "One Tick fires on entry; Hold releases when the target leaves; Hold Always stays held until you release after it leaves; Every Tick retriggers each tick."},
+        {ERowType::Custom, "TriggerBot FOV Radius", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_TriggerBotFovRadiusChildren, 2},
+        {ERowType::Label, "Show", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "TriggerBot Show Toggles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_TriggerBotShowChildren, 2},
         // v1.56.276: Auto Switch Weapon — switch to this weapon when it has a target in its zone.
         {ERowType::Toggle, "Auto Switch Weapon", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Switch to this weapon when a target enters its zone."},
-        {ERowType::Toggle, "Use raycast (Show)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+        {ERowType::Toggle, "Raycast For Show", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Use a raycast for the displayed aim."},
-        {ERowType::Dropdown, "Rules", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ABRulesOpts, 3, 0, nullptr, 0,
-                "Line-of-sight rules (None / Insert line / Raycast)."},
-        {ERowType::Slider, "Latency", nullptr, false, false, true, 0.0f, 10.0f, 1.0f, 0.0f, " ticks", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Delay the trigger by N ticks."},
+        {ERowType::RangeSlider, "Latency", nullptr, false, false, true, 0.0f, 10.0f, 1.0f, 0.0f, " ticks", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Random latency range in ticks."},
+        {ERowType::Toggle, "Use silent channel AB", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Follow the AimBot's silent direction for this weapon's zone."},
         // v1.56.275: "Team" — Both/My/War/Blue/Red.
         {ERowType::Dropdown, "Team", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_TeamFilterOpts, 5, 0, nullptr, 0,
                 "Team filter for the target."},
@@ -619,11 +623,6 @@ static SRow g_TriggerBotChildren[] = {
                 "Include only / ignore specific target ids."},
         {ERowType::Input, "Targets IDs", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "1,2,3...", nullptr, 0, 0, nullptr, 0,
                 "Target id list (used when Targets = Only/Ignore)."},
-        // v1.56.279: Use silent channel AB — while the AimBot's silent aim is
-        // in action, this weapon's zone (and Show FOV/Radius) follows the
-        // silent direction instead of the crosshair.
-        {ERowType::Toggle, "Use silent channel AB", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Follow the AimBot's silent direction for this weapon's zone."},
 };
 // ============================================================================
 // v1.56.282: Dummy Manager panel (replaces the old 8-dummy g_DummiesChildren).
@@ -1320,9 +1319,9 @@ static SRow g_FunctionsRows[] = {
         // ---- Bot ----
         KX_CONTAINER_ROW("Bot", 6, "Combat and rescue bots."),
         // v1.56.83: AimBot + TriggerBot expandables (AimBot: 23 children since v1.56.262)
-        {ERowType::Expandable, "AimBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AimBotChildren, 27,
+        {ERowType::Expandable, "AimBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AimBotChildren, 23,
                 "Aim assist, configured per weapon."},
-        {ERowType::Expandable, "TriggerBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_TriggerBotChildren, 23,
+        {ERowType::Expandable, "TriggerBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_TriggerBotChildren, 20,
                 "Auto-fire when a target enters the weapon's zone."},
         {ERowType::Expandable, "BalanceBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_BalanceBotChildren, 14,
                 "Balance against a target by standing above/below it."},
@@ -1499,7 +1498,9 @@ static SRow g_LineRenderingChildren[] = {
         {ERowType::Dropdown, "Component", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_LineComponentOpts, 9, 0, nullptr, 0,
                 "Which component's Size/Color is being edited."},
         {ERowType::Color, "Line color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Line color of the selected component. Click the swatch to open the color picker.", nullptr, nullptr, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, nullptr, false},
+                "Line color of the selected component. Click the swatch to open the color picker.", nullptr, nullptr, 0.0f, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, nullptr, false},
+        {ERowType::Toggle, "Force Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Use ClickGUI Main Color for this component, ignoring its custom line color and rainbow."},
         {ERowType::Slider, "Line size", nullptr, false, false, true, 0.0f, 20.0f, 1.0f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Line width of the selected component."},
         {ERowType::Toggle, "Rainbow", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -1570,18 +1571,22 @@ static SRow g_ClickGuiSettingsChildren[] = {
         // v6.18: preset theme. Custom = the manual colors below stay visible;
         // every other option hides + ignores them and renders a fixed palette.
         {ERowType::Dropdown, "ClickGUI Theme", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiThemeOpts,
-                (int)(sizeof(g_ClickGuiThemeOpts) / sizeof(g_ClickGuiThemeOpts[0])), 0, nullptr, 0,
-                "Preset ClickGUI palette. Custom uses Main/Panel Color below; other themes hide and ignore them without changing the saved colors."},
+                 (int)(sizeof(g_ClickGuiThemeOpts) / sizeof(g_ClickGuiThemeOpts[0])), 0, nullptr, 0,
+                 "Preset ClickGUI palette. Custom uses Main/Panel Color below; other themes hide and ignore them without changing the saved colors."},
+        {ERowType::Dropdown, "Toggle Style", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiToggleStyleOpts, 4, 0, nullptr, 0,
+                "Toggle appearance: Cross, Check, Fill, or Switch."},
         // v6.16: Main/Panel Color are Color rows now (picker swatch); the alpha
         // channel of the color IS the opacity (the separate Opacity rows are gone).
         {ERowType::Color, "Main Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Accent color of the GUI. Click the swatch to open the color picker. Setting a manual color turns the rainbow off.",
-                nullptr, nullptr, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, g_Config.m_KxUiAccentColor},
+                nullptr, nullptr, 0.0f, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, g_Config.m_KxUiAccentColor},
+        {ERowType::Toggle, "Force Main Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Force ClickGUI components to use Main Color instead of their custom colors."},
         {ERowType::Toggle, "Rainbow Main Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Continuously cycle the accent color hue."},
         {ERowType::Slider, "Speed", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Rainbow hue rotation speed."},
         {ERowType::Color, "Panel Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Background color of the panels. Click the swatch to open the color picker.",
-                nullptr, nullptr, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, g_Config.m_KxUiPanelColor},
+                nullptr, nullptr, 0.0f, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, g_Config.m_KxUiPanelColor},
         {ERowType::Slider, "BG Blackout", nullptr, false, false, true, 0.0f, 100.0f, 1.0f, 30.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Darkens the game behind the panels (0-100%)."},
         // v1.56.287: BG Blur — blurs the game behind the panels (FBO-based).
         {ERowType::Toggle, "BG Blur", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Blurs the game behind the ClickGUI panels."},
@@ -1613,7 +1618,7 @@ static SRow g_SettingsRows[] = {
         // ---- Visual Settings ----
         KX_CONTAINER_ROW("Visual Settings", 2, "GUI and line visuals."),
         {ERowType::Expandable, "ClickGUI Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_ClickGuiSettingsChildren, (int)(sizeof(g_ClickGuiSettingsChildren) / sizeof(g_ClickGuiSettingsChildren[0])), "Master switch: off = built-in default look."},
-        {ERowType::Expandable, "Line Rendering", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_LineRenderingChildren, 8,
+        {ERowType::Expandable, "Line Rendering", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_LineRenderingChildren, 9,
                 "Global line-render settings shared by all features."},
         // ---- Spoof ----
         KX_CONTAINER_ROW("Spoof", 3, "Client-identity spoof features."),
@@ -2560,60 +2565,79 @@ static SRow g_TasRows[] = {
 // deviation from the planned path exceeds the trigger (Anti-TAS chaos).
 // The tile editors are SEPARATE from the Pathfinder tab (own mode/tiles/grids).
 static SRow g_RtVisualsChildren[] = {
-        {ERowType::Toggle, "Previous Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+        {ERowType::Toggle, "Show Field", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Toggle, "Show Previous Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Draw the previous planned path as well."},
-        {ERowType::Toggle, "Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        // Visible only when Path is on.
-        {ERowType::Toggle, "Speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Hooks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Field", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Start/End Pos", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Toggle, "Show Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Toggle, "Show Speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Toggle, "Show Hooks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Toggle, "Show Branches", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 // v1.56.281: "Reconstruct" expandable — the header checkbox is the master
 // toggle (kx_rt_pf_reconstruct); the trigger slider lives inside it.
 static SRow g_RtReconstructChildren[] = {
-        {ERowType::Slider, "Reconstruct Trigger", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 8.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+        {ERowType::Slider, "Trigger", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 8.0f, "u", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Deviation from the plan (tiles) that triggers a re-anchor."},
 };
-// v1.56.281: "Future Limit" expandable — the header checkbox is the master
+// "Future Buffer Limit" expandable — the header checkbox is the master
 // toggle (kx_rt_pf_future_limit); the Future Ticks slider lives inside it.
 static SRow g_RtFutureLimitChildren[] = {
-        {ERowType::Slider, "Ticks", nullptr, false, false, true, 1.0f, 150.0f, 1.0f, 50.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+        {ERowType::Slider, "Ticks", nullptr, false, false, true, 1.0f, 300.0f, 1.0f, 50.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "How far ahead the plan is allowed to extend (ticks)."},
 };
 // Sequence search knobs: population of movement sequences per planning step,
 // ticks simulated per sequence and how many of the winner's ticks are replayed.
-static const char *const g_RtModeOpts[] = {"Finish", "Cursor", "Target"};
+static const char *const g_RtModeOpts[] = {"Finish", "Aim", "Free Cam", "Target"};
+static const char *const g_RtAlgorithmOpts[] = {"BFS", "Beam", "RHEA", "BMCTS"};
+static const char *const g_RtFakeAimModeOpts[] = {"Real", "Smooth", "Random", "Robot", "Spin", "Lag"};
+static SRow g_RtTunnelChildren[] = {
+        {ERowType::Slider, "Tunnel size", nullptr, false, false, true, 0.0f, 10.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Button, "Generate tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+};
+static SRow g_RtFakeAimChildren[] = {
+        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtFakeAimModeOpts, 6, 0, nullptr, 0},
+};
+static SRow g_RtActionChildren[] = {
+        {ERowType::Button, "Pathfinding", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Button, "Stop", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+};
 static SRow g_RtSettingsChildren[] = {
         {ERowType::Toggle, "Simulate Players", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Simulate nearby players instead of the local tee alone."},
-        {ERowType::Slider, "Population", nullptr, false, false, true, 128.0f, 8192.0f, 1.0f, 128.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Movement sequences generated per planning step."},
-        {ERowType::Slider, "Exploration Depth", nullptr, false, false, true, 5.0f, 50.0f, 1.0f, 12.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Ticks simulated per generated sequence."},
-        {ERowType::Slider, "Top Candidates", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 4.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Top candidates validated before replay."},
-        {ERowType::Slider, "Sequence Length", nullptr, false, false, true, 1.0f, 20.0f, 1.0f, 8.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Ticks of the best sequence replayed before re-planning."},
-        {ERowType::Slider, "Search Budget", nullptr, false, false, true, 0.0f, 50.0f, 1.0f, 8.0f, " ms", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Search time budget in milliseconds (0 = unlimited)."},
+        {ERowType::Slider, "A* Weight", nullptr, false, false, true, 1.0f, 20.0f, 0.01f, 3.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Slider, "Evolutions", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 10.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Slider, "Beam width", nullptr, false, false, true, 8.0f, 4096.0f, 1.0f, 128.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Toggle, "Freeze Support (Beta)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Slider, "Chunk", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 8.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Slider, "Polish", nullptr, false, false, true, 0.0f, 8.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 static SRow g_RtPathfinderRows[] = {
-        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtModeOpts, 3, 0, nullptr, 0,
-                "What the planner drives toward: the finish, the cursor or a target client."},
+        KX_CONTAINER_ROW("Main Settings", 5, "Search core settings."),
+        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 7, 0, nullptr, 0},
+        {ERowType::Dropdown, "Algorithm", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtAlgorithmOpts, 4, 0, nullptr, 0},
+        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtModeOpts, 4, 0, nullptr, 0,
+                "What the planner drives toward: finish, aim, free camera or target client."},
+        {ERowType::Slider, "Stand Radius", nullptr, false, false, true, 1.0f, 320.0f, 1.0f, 32.0f, "u", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Input, "Target ID", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "0", "id...", nullptr, 0, 0, nullptr, 0,
                 "Client id used when Mode = Target."},
+        KX_CONTAINER_ROW("Map Settings", 2, "RT Pathfinder map settings."),
+        {ERowType::Expandable, "Freedom Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfFreedomPathChildren, 1},
+        {ERowType::Expandable, "Tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtTunnelChildren, 2},
+        KX_CONTAINER_ROW("Settings", 5, "Planning, reconstruction and display settings."),
         {ERowType::Expandable, "Reconstruct", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtReconstructChildren, 1,
                 "Re-anchor the plan from the live position on deviation."},
-        {ERowType::Expandable, "Future Limit", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFutureLimitChildren, 1,
+        {ERowType::Expandable, "Future Buffer Limit", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFutureLimitChildren, 1,
                 "Limit how far ahead the plan may extend."},
-        {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtSettingsChildren, 6,
-                "Sequence search settings."},
+        {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtSettingsChildren, 8,
+                "Effort-based search settings."},
+        {ERowType::Expandable, "Fake Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFakeAimChildren, 1},
         {ERowType::Expandable, "Visuals", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtVisualsChildren, 6,
                 "RT pathfinder visualization toggles."},
+        KX_CONTAINER_ROW("Actions", 3, "Pathfinder actions and map editors."),
         // Label toggles Pathfinding (green) / Stop (red) via m_RtPfState (no Finish state).
-        {ERowType::Button, "Pathfinding", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Start / stop the real-time pathfinder."},
+        {ERowType::Custom, "Pathfinding", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_RtActionChildren, (int)(sizeof(g_RtActionChildren) / sizeof(g_RtActionChildren[0]))},
         {ERowType::Custom, "Editor Forbidden Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_RtForbiddenChildren, (int)(sizeof(g_RtForbiddenChildren) / sizeof(g_RtForbiddenChildren[0]))},
         {ERowType::Custom, "Editor Finish Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
@@ -2738,7 +2762,7 @@ static const char *const g_ColorModeOpts[] = {"Static", "Rainbow"};
         {ERowType::Dropdown, Prefix " Color Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ColorModeOpts, 2, 0, nullptr, 0, \
                 Prefix " color: Static = fixed color, Rainbow = animated hue."}, \
         {ERowType::Color, Prefix " Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, \
-                Prefix " color (AARRGGBB). Click the swatch to open the color picker.", nullptr, nullptr, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, g_Config.m_##Cvar}, \
+                Prefix " color (AARRGGBB). Click the swatch to open the color picker.", nullptr, nullptr, 0.0f, 0.0f, {}, false, 0.0f, 1, nullptr, 60, nullptr, g_Config.m_##Cvar}, \
         {ERowType::Dropdown, Prefix " Rainbow Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ArrayListRainbowModeOpts, 3, 0, nullptr, 0, \
                 Prefix " rainbow mode (shown when the color mode is Rainbow)."}, \
         {ERowType::Slider, Prefix " Rainbow Speed", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, \
@@ -3167,6 +3191,29 @@ static bool PfRowVisible(const SRow *pRows, int rowCount, int idx)
         return true;
 }
 
+static bool RtPfRowVisible(const SRow *pRows, int rowCount, int idx)
+{
+        if(idx < 0 || idx >= rowCount)
+                return false;
+        const SRow &row = pRows[idx];
+        if(str_comp(row.pName, "Target ID") == 0)
+                return g_Config.m_KxRtPfMode == 2;
+        if(str_comp(row.pName, "Stand Radius") == 0)
+                return g_Config.m_KxRtPfMode == 2 || g_Config.m_KxRtPfMode == 3;
+        if(str_comp(row.pName, "A* Weight") == 0)
+                return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 0;
+        if(str_comp(row.pName, "Freeze Support (Beta)") == 0)
+                return g_Config.m_KxRtPfEffort == 6;
+        if(str_comp(row.pName, "Beam width") == 0)
+                return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 1;
+        if(str_comp(row.pName, "Evolutions") == 0)
+                return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 2;
+        if(str_comp(row.pName, "Chunk") == 0 || str_comp(row.pName, "Polish") == 0 ||
+                str_comp(row.pName, "Performance") == 0)
+                return g_Config.m_KxRtPfEffort == 6;
+        return true;
+}
+
 static bool FunctionsRowVisible(const SRow *pRows, int rowCount, int idx)
 {
         if(idx < 0 || idx >= rowCount)
@@ -3544,6 +3591,23 @@ static bool MapExploitChildVisible(const SRow &row, int c)
 // Unified child-visibility dispatcher for the TAS panel's expandables.
 static bool TasRowChildrenVisible(const SRow &row, int c)
 {
+        if(row.pChildren == g_RtVisualsChildren && c >= 0 && c < row.childCount &&
+                str_comp(row.pChildren[c].pName, "Show Speed") == 0)
+                return g_Config.m_KxRtPfShowPrevPath || g_Config.m_KxRtPfShowPath;
+        if(row.pChildren == g_RtSettingsChildren && c >= 0 && c < row.childCount)
+        {
+                const char *pName = row.pChildren[c].pName;
+                if(str_comp(pName, "A* Weight") == 0)
+                        return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 0;
+                if(str_comp(pName, "Freeze Support (Beta)") == 0 ||
+                        str_comp(pName, "Performance") == 0 || str_comp(pName, "Chunk") == 0 ||
+                        str_comp(pName, "Polish") == 0)
+                        return g_Config.m_KxRtPfEffort == 6;
+                if(str_comp(pName, "Beam width") == 0)
+                        return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 1;
+                if(str_comp(pName, "Evolutions") == 0)
+                        return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 2;
+        }
         if(str_comp(row.pName, ".map Exploit") == 0)
                 return MapExploitChildVisible(row, c);
         if(str_comp(row.pName, "ArrayList") == 0)
@@ -3829,27 +3893,30 @@ static bool BalanceBotChildVisible(const SRow *pChildren, int childCount, int id
         return true;
 }
 
-// v1.56.92: AimBot — raycast AB fields visible only when Rules=2 (Insert line + Raycast)
 // v1.56.292: settings block being edited in the AimBot / TriggerBot panel.
 // The Hook weapon (last entry) edits the per-entity block selected by the
 // Entity Mode dropdown; everything else edits the weapon's own block.
 static CAimBot::SWeaponSettings &AbEditSettings(CAimBot &AimBot)
 {
         int w = AimBot.m_AimBotSelectedWeapon;
-        if(w < 0 || w >= CAimBot::NUM_WEAPONS_AIM)
+        if(w < 0 || w > CAimBot::NUM_WEAPONS_AIM)
                 w = 0;
-        if(w == CAimBot::NUM_WEAPONS_AIM - 1) // Hook
-                return AimBot.AimBotHookSettings(AimBot.m_AimBotSelectedEntity);
+        if(w == CAimBot::NUM_WEAPONS_AIM - 1)
+                return AimBot.AimBotHookSettings(0);
+        if(w >= CAimBot::NUM_WEAPONS_AIM)
+                return AimBot.AimBotHookSettings(1);
         return AimBot.m_AimBotWeapons[w];
 }
 
 static CAimBot::SWeaponSettings &TbEditSettings(CAimBot &AimBot)
 {
         int w = AimBot.m_TriggerBotSelectedWeapon;
-        if(w < 0 || w >= CAimBot::NUM_WEAPONS_TRIGGER)
+        if(w < 0 || w > CAimBot::NUM_WEAPONS_TRIGGER)
                 w = 0;
-        if(w == CAimBot::NUM_WEAPONS_TRIGGER - 1) // Hook
-                return AimBot.TriggerBotHookSettings(AimBot.m_TriggerBotSelectedEntity);
+        if(w == CAimBot::NUM_WEAPONS_TRIGGER - 1)
+                return AimBot.TriggerBotHookSettings(0);
+        if(w >= CAimBot::NUM_WEAPONS_TRIGGER)
+                return AimBot.TriggerBotHookSettings(1);
         return AimBot.m_TriggerBotWeapons[w];
 }
 
@@ -3858,6 +3925,30 @@ static bool AimBotChildVisible(const SRow *pChildren, int childCount, int idx)
         if(idx < 0 || idx >= childCount)
                 return false;
         const SRow &row = pChildren[idx];
+        bool enabled = false;
+        bool showFov = false;
+        bool showRadius = false;
+        for(int i = 0; i < childCount; ++i)
+        {
+                if(str_comp(pChildren[i].pName, "Enable") == 0)
+                        enabled = pChildren[i].on;
+                else if(str_comp(pChildren[i].pName, "Show FOV") == 0)
+                        showFov = pChildren[i].on;
+                else if(str_comp(pChildren[i].pName, "Show Radius") == 0)
+                        showRadius = pChildren[i].on;
+                for(int j = 0; pChildren[i].pChildren && j < pChildren[i].childCount; ++j)
+                {
+                        const SRow &ShowChild = pChildren[i].pChildren[j];
+                        if(str_comp(ShowChild.pName, "Show FOV") == 0)
+                                showFov = ShowChild.on;
+                        else if(str_comp(ShowChild.pName, "Show Radius") == 0)
+                                showRadius = ShowChild.on;
+                }
+        }
+        if(str_comp(row.pName, "Weapon") != 0 && str_comp(row.pName, "Enable") != 0 && !enabled)
+                return false;
+        if(str_comp(row.pName, "Raycast For Show") == 0)
+                return showFov || showRadius;
         // v1.56.292: selected Weapon (row "Weapon") — the Hook entry (last)
         // edits a per-entity settings block.
         int weaponIdx = 0;
@@ -3869,11 +3960,13 @@ static bool AimBotChildVisible(const SRow *pChildren, int childCount, int idx)
                         break;
                 }
         }
-        const bool hookSelected = (weaponIdx == CAimBot::NUM_WEAPONS_AIM - 1);
+        const bool hookSelected = weaponIdx >= CAimBot::NUM_WEAPONS_AIM - 1;
         // v1.56.294: a per-entity block is edited when the Hook weapon is
         // selected AND the Entity Mode is not Tee (0). The Tee block targets
         // players, so it keeps every row.
         int entityIdx = 0;
+        if(hookSelected && weaponIdx == CAimBot::NUM_WEAPONS_AIM)
+                entityIdx = 1;
         for(int i = 0; i < childCount; ++i)
         {
                 if(str_comp(pChildren[i].pName, "Entity Mode") == 0)
@@ -3888,7 +3981,7 @@ static bool AimBotChildVisible(const SRow *pChildren, int childCount, int idx)
         if(hookSelected && str_comp(row.pName, "Auto Switch Weapon") == 0)
                 return false;
         // v1.56.293/294: player-target filters, prediction (map blocks don't
-        // move), the player line-of-sight Rules, the raycast-angle toggle
+        // move), the raycast-angle toggle
         // (entities always aim at the raycast point), FNG Freeze and the weapon
         // auto-switch are meaningless for map entities — hidden while a
         // per-entity block is edited.
@@ -3896,21 +3989,10 @@ static bool AimBotChildVisible(const SRow *pChildren, int childCount, int idx)
                 str_comp(row.pName, "Dummy") == 0 || str_comp(row.pName, "Clanmate") == 0 ||
                 str_comp(row.pName, "Freeze") == 0 || str_comp(row.pName, "Targets") == 0 ||
                 str_comp(row.pName, "Targets IDs") == 0 || str_comp(row.pName, "Untargets IDs") == 0 ||
-                str_comp(row.pName, "Rules") == 0 || str_comp(row.pName, "Use raycast angle (AB)") == 0 ||
-                str_comp(row.pName, "Predict") == 0 || str_comp(row.pName, "FNG Freeze") == 0 ||
+                str_comp(row.pName, "Use raycast angle (AB)") == 0 ||
+                str_comp(row.pName, "FNG Freeze") == 0 ||
                 str_comp(row.pName, "Auto Switch Weapon") == 0))
                 return false;
-        // Find Rules dropdown value
-        int rulesIdx = 1; // default Insert line
-        for(int i = 0; i < childCount; ++i)
-        {
-                if(str_comp(pChildren[i].pName, "Rules") == 0)
-                {
-                        rulesIdx = pChildren[i].valueIdx;
-                        break;
-                }
-        }
-        const bool isRaycastMode = (rulesIdx == 2);
         int targetsIdx = 0;
         for(int i = 0; i < childCount; ++i)
         {
@@ -3920,9 +4002,6 @@ static bool AimBotChildVisible(const SRow *pChildren, int childCount, int idx)
                         break;
                 }
         }
-        // Raycast AB fields hidden when Rules != 2
-        if(str_comp(row.pName, "Use raycast angle (AB)") == 0)
-                return isRaycastMode;
         if(str_comp(row.pName, "Targets IDs") == 0 || str_comp(row.pName, "Untargets IDs") == 0)
                 return targetsIdx != 0;
         // v1.56.262: Smooth Speed / Center snap visible only in Smooth mode.
@@ -3954,6 +4033,30 @@ static bool TriggerBotChildVisible(const SRow *pChildren, int childCount, int id
         if(idx < 0 || idx >= childCount)
                 return false;
         const SRow &row = pChildren[idx];
+        bool enabled = false;
+        bool showFov = false;
+        bool showRadius = false;
+        for(int i = 0; i < childCount; ++i)
+        {
+                if(str_comp(pChildren[i].pName, "Enable") == 0)
+                        enabled = pChildren[i].on;
+                else if(str_comp(pChildren[i].pName, "Show FOV") == 0)
+                        showFov = pChildren[i].on;
+                else if(str_comp(pChildren[i].pName, "Show Radius") == 0)
+                        showRadius = pChildren[i].on;
+                for(int j = 0; pChildren[i].pChildren && j < pChildren[i].childCount; ++j)
+                {
+                        const SRow &ShowChild = pChildren[i].pChildren[j];
+                        if(str_comp(ShowChild.pName, "Show FOV") == 0)
+                                showFov = ShowChild.on;
+                        else if(str_comp(ShowChild.pName, "Show Radius") == 0)
+                                showRadius = ShowChild.on;
+                }
+        }
+        if(str_comp(row.pName, "Weapon") != 0 && str_comp(row.pName, "Enable") != 0 && !enabled)
+                return false;
+        if(str_comp(row.pName, "Raycast For Show") == 0)
+                return showFov || showRadius;
         // v1.56.292: selected Weapon (row "Weapon") — the Hook entry (last)
         // edits a per-entity settings block.
         int weaponIdx = 0;
@@ -3965,9 +4068,11 @@ static bool TriggerBotChildVisible(const SRow *pChildren, int childCount, int id
                         break;
                 }
         }
-        const bool hookSelected = (weaponIdx == CAimBot::NUM_WEAPONS_TRIGGER - 1);
+        const bool hookSelected = weaponIdx >= CAimBot::NUM_WEAPONS_TRIGGER - 1;
         // v1.56.294: per-entity block = Hook weapon + Entity Mode != Tee (0).
         int entityIdx = 0;
+        if(hookSelected && weaponIdx == CAimBot::NUM_WEAPONS_TRIGGER)
+                entityIdx = 1;
         for(int i = 0; i < childCount; ++i)
         {
                 if(str_comp(pChildren[i].pName, "Entity Mode") == 0)
@@ -3981,13 +4086,13 @@ static bool TriggerBotChildVisible(const SRow *pChildren, int childCount, int id
         // auto-switch target, so the row is dead for every Hook block.
         if(hookSelected && str_comp(row.pName, "Auto Switch Weapon") == 0)
                 return false;
-        // v1.56.293/294: filters, Rules, FNG Freeze and the weapon auto-switch
+        // v1.56.293/294: filters, FNG Freeze and the weapon auto-switch
         // are meaningless for map entities — hidden for per-entity blocks.
         if(isEntityBlock && (str_comp(row.pName, "Team") == 0 || str_comp(row.pName, "Friend") == 0 ||
                 str_comp(row.pName, "Dummy") == 0 || str_comp(row.pName, "Clanmate") == 0 ||
                 str_comp(row.pName, "Freeze") == 0 || str_comp(row.pName, "Targets") == 0 ||
                 str_comp(row.pName, "Targets IDs") == 0 || str_comp(row.pName, "Untargets IDs") == 0 ||
-                str_comp(row.pName, "Rules") == 0 || str_comp(row.pName, "FNG Freeze") == 0 ||
+                str_comp(row.pName, "FNG Freeze") == 0 ||
                 str_comp(row.pName, "Auto Switch Weapon") == 0))
                 return false;
         int targetsIdx = 0;
@@ -4660,15 +4765,12 @@ static bool TripleFlyChildVisible(const SRow *pChildren, int childCount, int idx
 // instead of purple. Now all colors use correct 0xAARRGGBB format.
 // COL_PANEL_BG is now replaced by m_PanelBgRGBA (configurable per-instance).
 // Kept as fallback constant for any static references.
-static constexpr unsigned COL_PANEL_BG_DEFAULT = 0xff161622;
-static constexpr unsigned COL_PANEL_BORDER = 0xff2a2a3e;
 static constexpr unsigned COL_HEADER_BG = 0xff9d4edd; // vivid purple (A=ff,R=9d,G=4e,B=dd)
 static constexpr unsigned COL_HEADER_TEXT = 0xffffffff;
 static constexpr unsigned COL_ARROW = 0xffdddddd;
 static constexpr unsigned COL_ROW_TEXT = 0xffd8d8e8;
 static constexpr unsigned COL_ROW_TEXT_ON = 0xffffffff;
 static constexpr unsigned COL_CHECK_ON = 0xffd0d0e0; // light white checkmark
-static constexpr unsigned COL_CHECK_SQUARE = 0xff282834; // v1.56.61: rounded square bg under the checkmark (slightly lighter than COL_PANEL_BG=0xff161622)
 static constexpr unsigned COL_EXPAND_ARROW = 0xff8a8aa8;
 static constexpr unsigned COL_SUB_LIST_BG = 0x2e000000; // 18% alpha, black
 static constexpr unsigned COL_SUB_LIST_BORDER = 0x4d9d4edd; // 30% alpha purple
@@ -4680,6 +4782,60 @@ static constexpr unsigned COL_INPUT_BG = 0xff0d0d18;
 static constexpr unsigned COL_INPUT_BORDER = 0xff2a2a3e;
 static constexpr unsigned COL_VALUE_BG = 0x4d000000; // 30% alpha, black
 static constexpr unsigned COL_PLACEHOLDER = 0xff8a8aa8;
+
+struct SKxPanelColors
+{
+        ColorRGBA m_Panel;
+        bool m_Light;
+
+        explicit SKxPanelColors(unsigned Panel) :
+                m_Panel(Panel, true),
+                m_Light(0.2126f * m_Panel.r + 0.7152f * m_Panel.g + 0.0722f * m_Panel.b >= 0.62f)
+        {
+        }
+
+        ColorRGBA Shade(float Scale, float Alpha = 1.0f) const
+        {
+                return ColorRGBA(m_Panel.r * Scale, m_Panel.g * Scale, m_Panel.b * Scale, Alpha);
+        }
+
+        ColorRGBA Header(float Alpha) const { return Shade(m_Light ? 0.87f : 0.73f, Alpha); }
+        ColorRGBA Toggle(float Alpha) const
+        {
+                if(m_Light)
+                        return Shade(0.79f, Alpha);
+                // A muted surface keeps toggles distinct without brightening dark themes.
+                return ColorRGBA(mix(m_Panel.r, 0.16f, 0.45f), mix(m_Panel.g, 0.16f, 0.45f), mix(m_Panel.b, 0.16f, 0.45f), Alpha);
+        }
+        ColorRGBA Children(float Alpha) const { return Shade(m_Light ? 0.80f : 0.24f, Alpha * (m_Light ? 0.32f : 0.60f)); }
+
+        ColorRGBA Outline(float Alpha) const
+        {
+                if(m_Light)
+                        return Shade(0.85f, Alpha);
+                const auto Lift = [](float Channel) { return std::min(1.0f, Channel + 12.0f / 255.0f); };
+                return ColorRGBA(Lift(m_Panel.r), Lift(m_Panel.g), Lift(m_Panel.b), Alpha);
+        }
+
+        ColorRGBA Hover(float Alpha) const
+        {
+                const float Level = m_Light ? 0.0f : 1.0f;
+                return ColorRGBA(Level, Level, Level, Alpha);
+        }
+
+        ColorRGBA Text(unsigned DarkColor, bool Muted = false) const
+        {
+                return ColorRGBA(m_Light ? (Muted ? 0xff454953u : 0xff15171cu) : DarkColor, true);
+        }
+
+        ColorRGBA Control(unsigned DarkColor, float LightShade, float DarkTint = 0.15f) const
+        {
+                if(m_Light)
+                        return Shade(LightShade);
+                const ColorRGBA Base(DarkColor, true);
+                return ColorRGBA(mix(Base.r, m_Panel.r, DarkTint), mix(Base.g, m_Panel.g, DarkTint), mix(Base.b, m_Panel.b, DarkTint), 1);
+        }
+};
 
 // Row heights (px) — scaled up 1.25x in v1.56.37.
 static constexpr float ROW_H_TOGGLE = 30.0f;
@@ -4746,6 +4902,7 @@ static float RowHeight(ERowType t)
         case ERowType::Dropdown:
                 return ROW_H_TOGGLE;
         case ERowType::Slider:
+        case ERowType::RangeSlider:
                 return ROW_H_SLIDER;
         case ERowType::Input:
         case ERowType::ToggleInput: // v1.56.282
@@ -4925,7 +5082,7 @@ static bool CustomChildStyle(IClient *pClient, CClickGui &Gui, CBotNet &BN, CTas
         }
 
         // Pathfinder tab — Pathfinding (IDLE/RUNNING/FINISHED) + Paste + Spectate.
-        if(str_comp(Container.pName, "Pathfinding") == 0)
+        if(str_comp(Container.pName, "Pathfinding") == 0 && str_comp(pPanel, "Pathfinder") == 0)
         {
                 if(str_comp(Child.pName, "Pathfinding") == 0)
                 {
@@ -4958,6 +5115,22 @@ static bool CustomChildStyle(IClient *pClient, CClickGui &Gui, CBotNet &BN, CTas
                         Accent = false;
                         Col = Blue;
                         pLabel = BN.m_PfSpecFollow ? "Unspectate" : "Spectate";
+                        return true;
+                }
+        }
+        if(str_comp(Container.pName, "Pathfinding") == 0 && str_comp(pPanel, "Real-Time Pathfinder") == 0)
+        {
+                Accent = false;
+                if(str_comp(Child.pName, "Pathfinding") == 0)
+                {
+                        Child.visible = BN.m_RtPfState == 0;
+                        Col = Green;
+                        return true;
+                }
+                if(str_comp(Child.pName, "Stop") == 0)
+                {
+                        Child.visible = BN.m_RtPfState != 0;
+                        Col = Red;
                         return true;
                 }
         }
@@ -5247,10 +5420,10 @@ void CClickGui::ClipEnableVirtual(float x, float y, float w, float h)
 void CClickGui::EffectivePanelLayout(float &StartX, float &StartY, float &IndentX, float &IndentY) const
 {
         const bool On = g_Config.m_KxUiSettingsOn != 0;
-        StartX = On ? (float)g_Config.m_KxPanelsStartX : 60.0f;
-        StartY = On ? (float)g_Config.m_KxPanelsStartY : 90.0f;
-        IndentX = On ? (float)g_Config.m_KxPanelsIndentX : 30.0f;
-        IndentY = On ? (float)g_Config.m_KxPanelsIndentY : 12.0f;
+        StartX = On ? (float)g_Config.m_KxPanelsStartX : 25.0f;
+        StartY = On ? (float)g_Config.m_KxPanelsStartY : 25.0f;
+        IndentX = On ? (float)g_Config.m_KxPanelsIndentX : 15.0f;
+        IndentY = On ? (float)g_Config.m_KxPanelsIndentY : 15.0f;
 }
 
 // v1.56.299: drag-to-sort is a UI setting too — master off falls back to the
@@ -5474,6 +5647,177 @@ void CClickGui::DrawRoundedRect(float x, float y, float w, float h, float radius
         Graphics()->DrawRect(x, y, w, h, color, corners, radius);
 }
 
+// Lucide-style 24x24 header icons, converted to stroked C++ geometry so the
+// ClickGUI does not need SVG parsing or another rendering dependency.
+static CImageInfo RasterizeKxPanelIcon(const char *pTitle, bool Outline)
+{
+        std::vector<IGraphics::CLineItem> vLines;
+        auto Point = [](float X, float Y) { return vec2(X, Y); };
+        auto Path = [&](std::initializer_list<vec2> vPoints, bool Close = false) {
+                if(vPoints.size() < 2)
+                        return;
+                auto It = vPoints.begin();
+                vec2 Prev = Point(It->x, It->y);
+                ++It;
+                for(; It != vPoints.end(); ++It)
+                {
+                        const vec2 Next = Point(It->x, It->y);
+                        vLines.emplace_back(Prev, Next);
+                        Prev = Next;
+                }
+                if(Close)
+                        vLines.emplace_back(Prev, Point(vPoints.begin()->x, vPoints.begin()->y));
+        };
+        auto Circle = [&](float Cx, float Cy, float Radius) {
+                constexpr int Segments = 20;
+                for(int i = 0; i < Segments; ++i)
+                {
+                        const float A0 = 2.0f * pi * i / Segments;
+                        const float A1 = 2.0f * pi * (i + 1) / Segments;
+                        vLines.emplace_back(Point(Cx + std::cos(A0) * Radius, Cy + std::sin(A0) * Radius),
+                                Point(Cx + std::cos(A1) * Radius, Cy + std::sin(A1) * Radius));
+                }
+        };
+
+        if(str_comp(pTitle, "Functions") == 0) // sliders-horizontal
+        {
+                Path({{3, 5}, {10, 5}}); Path({{14, 5}, {21, 5}});
+                Path({{3, 12}, {8, 12}}); Path({{12, 12}, {21, 12}});
+                Path({{3, 19}, {16, 19}}); Path({{20, 19}, {21, 19}});
+                Path({{10, 3}, {10, 7}}); Path({{8, 10}, {8, 14}}); Path({{18, 17}, {18, 21}});
+        }
+        else if(str_comp(pTitle, "Visuals") == 0) // eye
+        {
+                Path({{2, 12}, {4, 9}, {8, 6}, {12, 5}, {16, 6}, {20, 9}, {22, 12}, {20, 15}, {16, 18}, {12, 19}, {8, 18}, {4, 15}, {2, 12}});
+                Circle(12, 12, 3);
+        }
+        else if(str_comp(pTitle, "Settings") == 0) // settings
+        {
+                Path({{12, 2}, {14, 2}, {15, 5}, {18, 6}, {21, 5}, {22, 7}, {20, 10}, {20, 14}, {22, 17}, {21, 19}, {17, 18}, {14, 20}, {13, 23}, {11, 23}, {10, 20}, {7, 19}, {4, 20}, {2, 18}, {4, 15}, {4, 10}, {2, 7}, {4, 5}, {8, 6}, {10, 4}, {12, 2}});
+                Circle(12, 12, 3);
+        }
+        else if(str_comp(pTitle, "Pathfinder") == 0) // route
+        {
+                Path({{9, 5}, {17, 5}, {18, 6}, {18, 10}, {17, 11}, {6, 11}, {5, 12}, {5, 17}, {6, 18}, {15, 18}});
+                Circle(6, 5, 3); Circle(18, 19, 3);
+        }
+        else if(str_comp(pTitle, "Binds") == 0) // keyboard
+        {
+                Path({{4, 4}, {20, 4}, {22, 6}, {22, 18}, {20, 20}, {4, 20}, {2, 18}, {2, 6}, {4, 4}});
+                Path({{6, 8}, {6.7f, 8}}); Path({{10, 8}, {10.7f, 8}}); Path({{14, 8}, {14.7f, 8}}); Path({{18, 8}, {18.7f, 8}});
+                Path({{8, 12}, {8.7f, 12}}); Path({{12, 12}, {12.7f, 12}}); Path({{16, 12}, {16.7f, 12}});
+                Path({{7, 16}, {17, 16}});
+        }
+        else if(str_comp(pTitle, "Info") == 0) // info
+        {
+                Circle(12, 12, 10); Path({{12, 11}, {12, 17}}); Circle(12, 7, 0.3f);
+        }
+        else if(str_comp(pTitle, "Real-Time Pathfinder") == 0) // waypoints
+        {
+                Path({{6, 6}, {10, 10}}); Path({{18, 6}, {14, 10}}); Path({{6, 18}, {10, 14}}); Path({{18, 18}, {14, 14}});
+                Path({{6, 12}, {18, 12}});
+                Circle(4, 4, 2); Circle(20, 4, 2); Circle(4, 20, 2); Circle(20, 20, 2); Circle(12, 12, 2);
+        }
+        else if(str_comp(pTitle, "TAS") == 0) // timer
+        {
+                Circle(12, 14, 8); Path({{10, 2}, {14, 2}}); Path({{12, 2}, {12, 5}}); Path({{12, 14}, {15, 11}});
+        }
+        else if(str_comp(pTitle, "Code Execution (Lua)") == 0) // code-xml
+        {
+                Path({{8, 7}, {3, 12}, {8, 17}}); Path({{16, 7}, {21, 12}, {16, 17}}); Path({{14, 4}, {10, 20}});
+        }
+        else if(str_comp(pTitle, "Dummy Manager") == 0) // users
+        {
+                Circle(9, 7, 4); Path({{2, 21}, {2, 19}, {4, 16}, {7, 15}, {11, 15}, {14, 17}, {15, 21}});
+                Path({{16, 4}, {18, 5}, {19, 8}, {18, 11}, {16, 12}});
+                Path({{18, 15}, {20, 16}, {22, 19}, {22, 21}});
+        }
+        else if(str_comp(pTitle, "Toggle Cross") == 0)
+        {
+                Path({{4, 4}, {20, 20}});
+                Path({{20, 4}, {4, 20}});
+        }
+        else if(str_comp(pTitle, "Toggle Check") == 0)
+                Path({{3, 12}, {9, 18}, {21, 5}});
+        else // Search
+        {
+                Circle(10, 10, 7); Path({{15, 15}, {22, 22}});
+        }
+
+        // Rasterize the union of round strokes. Coverage is counted once per
+        // sample, so joins don't get darker or thicker from overlapping quads.
+        constexpr int Resolution = 32;
+        constexpr int Samples = 4;
+        constexpr float Radius = 1.05f;
+        // Match TextRender's 2px outline growth for glyphs sized 18px and up.
+        constexpr float OutlineRadius = Radius + 2.0f * 24.0f / 22.0f;
+        CImageInfo Image;
+        Image.m_Width = Image.m_Height = Resolution;
+        Image.m_Format = CImageInfo::FORMAT_RGBA;
+        Image.Allocate();
+        for(int Y = 0; Y < Resolution; ++Y)
+                for(int X = 0; X < Resolution; ++X)
+                {
+                        int Covered = 0;
+                        int OutlineCovered = 0;
+                        for(int Sy = 0; Sy < Samples; ++Sy)
+                                for(int Sx = 0; Sx < Samples; ++Sx)
+                                {
+                                        const vec2 PointInMask((X + (Sx + 0.5f) / Samples) * 24.0f / Resolution,
+                                                (Y + (Sy + 0.5f) / Samples) * 24.0f / Resolution);
+                                        bool InCore = false;
+                                        bool InOutline = false;
+                                        for(const auto &Line : vLines)
+                                        {
+                                                const vec2 A(Line.m_X0, Line.m_Y0);
+                                                const vec2 D(Line.m_X1 - Line.m_X0, Line.m_Y1 - Line.m_Y0);
+                                                const float LengthSq = dot(D, D);
+                                                const float T = LengthSq > 0.0f ? std::clamp(dot(PointInMask - A, D) / LengthSq, 0.0f, 1.0f) : 0.0f;
+                                                const vec2 Offset = PointInMask - A - D * T;
+                                                const float DistanceSq = dot(Offset, Offset);
+                                                if(DistanceSq <= OutlineRadius * OutlineRadius)
+                                                        InOutline = true;
+                                                if(DistanceSq <= Radius * Radius)
+                                                {
+                                                        InCore = true;
+                                                        InOutline = true;
+                                                        break;
+                                                }
+                                        }
+                                        Covered += InCore;
+                                        OutlineCovered += InOutline;
+                                }
+                        auto *pPixel = Image.m_pData + (Y * Resolution + X) * 4;
+                        pPixel[0] = pPixel[1] = pPixel[2] = 255;
+                        const int Coverage = (Covered * 255 + Samples * Samples / 2) / (Samples * Samples);
+                        const int GrownCoverage = (OutlineCovered * 255 + Samples * Samples / 2) / (Samples * Samples);
+                        pPixel[3] = Outline ? std::max(0, GrownCoverage - Coverage) : Coverage;
+                }
+        return Image;
+}
+
+static void DrawKxPanelIcon(IGraphics *pGraphics, IGraphics::CTextureHandle Texture, IGraphics::CTextureHandle Outline,
+        float CenterX, float CenterY, float Size, ColorRGBA Color, ColorRGBA OutlineColor)
+{
+        if(!Texture.IsValid())
+                return;
+        const IGraphics::CQuadItem Quad(CenterX - Size * 0.5f, CenterY - Size * 0.5f, Size, Size);
+        if(Outline.IsValid())
+        {
+                pGraphics->TextureSet(Outline);
+                pGraphics->QuadsBegin();
+                pGraphics->SetColor(OutlineColor);
+                pGraphics->QuadsDrawTL(&Quad, 1);
+                pGraphics->QuadsEnd();
+        }
+        pGraphics->TextureSet(Texture);
+        pGraphics->QuadsBegin();
+        pGraphics->SetColor(Color);
+        pGraphics->QuadsDrawTL(&Quad, 1);
+        pGraphics->QuadsEnd();
+        pGraphics->TextureClear();
+}
+
 void CClickGui::DrawText(float x, float y, float size, const char *pText, ColorRGBA color, int align)
 {
         // CTextCursor has no m_Align field; center/right alignment is done by
@@ -5494,6 +5838,19 @@ void CClickGui::DrawText(float x, float y, float size, const char *pText, ColorR
         cursor.m_FontSize = size;
         TextRender()->TextColor(color);
         TextRender()->TextEx(&cursor, pText, -1);
+}
+
+std::vector<std::string> CClickGui::WrapDropdownOption(const char *pText)
+{
+        std::vector<std::string> vLines;
+        KxWrapText(pText, DROPDOWN_W - 16.0f, vLines);
+        return vLines;
+}
+
+float CClickGui::DropdownOptionHeight(const char *pText)
+{
+        const std::vector<std::string> vLines = WrapDropdownOption(pText);
+        return std::max(DROPDOWN_H, 6.0f + (float)vLines.size() * 17.0f);
 }
 
 // v1.56.60: UpdateAnimations — advance per-row (m_AnimExpand) and
@@ -5532,7 +5889,16 @@ void CClickGui::UpdateAnimations(float dt)
 		if(std::fabs(target - val) < 0.002f)
 			val = target;
 	};
-
+	auto updateChildAnimations = [&](auto &&Self, SRow &Row) -> void {
+		for(int c = 0; Row.pChildren && c < Row.childCount; ++c)
+		{
+			SRow &Child = Row.pChildren[c];
+			lerpToward(Child.m_AnimToggle, Child.on ? 1.0f : 0.0f, 2.5f);
+			if(Child.type == ERowType::Expandable)
+				lerpToward(Child.m_AnimExpand, Child.expanded ? 1.0f : 0.0f, expandSpeed);
+			Self(Self, Child);
+		}
+	};
         // Per-panel collapse animation.
         for(int i = 0; i < NUM_PANELS; ++i)
         {
@@ -5546,31 +5912,22 @@ void CClickGui::UpdateAnimations(float dt)
         for(int p = 0; p < NUM_PANELS; ++p)
         {
                 SPanel &panel = g_Panels[p];
-                for(int r = 0; r < panel.rowCount; ++r)
-                {
-                        SRow &row = panel.pRows[r];
-                        if(row.type == ERowType::Expandable)
-                        {
-                                const bool wasInLayout = (row.m_AnimExpand > 0.0f);
-                                lerpToward(row.m_AnimExpand, (row.expanded || row.m_SearchChildMatch) ? 1.0f : 0.0f, expandSpeed);
+				for(int r = 0; r < panel.rowCount; ++r)
+				{
+						SRow &row = panel.pRows[r];
+						lerpToward(row.m_AnimToggle, row.on ? 1.0f : 0.0f, 2.5f);
+						if(row.type == ERowType::Expandable)
+						{
+								const bool wasInLayout = (row.m_AnimExpand > 0.0f);
+								lerpToward(row.m_AnimExpand, (row.expanded || row.m_SearchChildMatch) ? 1.0f : 0.0f, expandSpeed);
                                 // v1.56.72: invalidate Yoga cache when row crosses the
                                 // 0 boundary (children added/removed from layout).
-                                if(wasInLayout != (row.m_AnimExpand > 0.0f))
-                                        m_aLayoutCacheDirty[p] = true;
-                        }
-
-                        // Children of expandable rows may themselves be expandable.
-                        if(row.pChildren)
-                        {
-                                for(int c = 0; c < row.childCount; ++c)
-                                {
-                                        SRow &child = row.pChildren[c];
-                                        if(child.type == ERowType::Expandable)
-                                                lerpToward(child.m_AnimExpand, child.expanded ? 1.0f : 0.0f, expandSpeed);
-                                }
-                        }
-                }
-        }
+								if(wasInLayout != (row.m_AnimExpand > 0.0f))
+										m_aLayoutCacheDirty[p] = true;
+						}
+						updateChildAnimations(updateChildAnimations, row);
+				}
+		}
 }
 
 // v1.56.282: Dummy Manager — apply the staged proxies and reconnect.
@@ -7241,6 +7598,14 @@ void CClickGui::OnInit()
         KxComputeExeHash();
         // v6.4: ArrayInfo logo icon (drawn inline in the info bar).
         m_ArrayInfoLogo = Graphics()->LoadTexture("kinetix_icon.png", IStorage::TYPE_ALL);
+        m_ToggleCrossIcon = Graphics()->LoadTextureRaw(RasterizeKxPanelIcon("Toggle Cross", false), 0, "ClickGUI toggle cross");
+        m_ToggleCheckIcon = Graphics()->LoadTextureRaw(RasterizeKxPanelIcon("Toggle Check", false), 0, "ClickGUI toggle check");
+        for(int i = 0; i < NUM_PANELS; ++i)
+        {
+                const char *pTitle = g_Panels[i].pTitle;
+                m_aPanelIcons[i] = Graphics()->LoadTextureRaw(RasterizeKxPanelIcon(pTitle, false), 0, pTitle);
+                m_aPanelIconOutlines[i] = Graphics()->LoadTextureRaw(RasterizeKxPanelIcon(pTitle, true), 0, pTitle);
+        }
 
         m_bPreloadLayout = true;
         for(int i = 0; i < NUM_PANELS; ++i)
@@ -7665,7 +8030,7 @@ void CClickGui::OnRender()
 			m_SavedAccentColorRGBA = m_AccentColorRGBA;
 			m_PanelBgRGBA = KxUiThemePanel(g_Config.m_KxUiTheme);
 			m_MainOpacity = 1.0f;
-			m_PanelOpacity = 1.0f;
+			m_PanelOpacity = 0.82f;
 			m_RainbowEnabled = false;
 			m_BgBlackout = g_Config.m_KxUiBlackout;
 			s_Off = false;
@@ -7938,52 +8303,78 @@ void CClickGui::OnRender()
                                         row.on = g_Config.m_KxDiscordRpc != 0;
                                 // Pathfinder top-level sliders/toggles
                                 else if(str_comp(row.pName, "A* Weight") == 0)
-                                        row.value = g_Config.m_KxPfAStarWeight / 100.0f;
+                                        row.value = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAStarWeight / 100.0f : g_Config.m_KxPfAStarWeight / 100.0f;
                                 else if(str_comp(row.pName, "Beam width") == 0)
-                                        row.value = (float)g_Config.m_KxPfBeamWidth;
+                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfBeamWidth : g_Config.m_KxPfBeamWidth);
                                 else if(str_comp(row.pName, "Evolutions") == 0)
-                                        row.value = (float)g_Config.m_KxPfRheaGenerations;
+                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfRheaGenerations : g_Config.m_KxPfRheaGenerations);
                                 else if(str_comp(row.pName, "Performance") == 0)
-                                        row.value = (float)g_Config.m_KxPfPerf;
+                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf);
                                 else if(str_comp(row.pName, "Effort") == 0)
-                                        row.valueIdx = g_Config.m_KxPfEffort;
+                                        row.valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfEffort : g_Config.m_KxPfEffort;
                                 else if(str_comp(row.pName, "Algorithm") == 0)
-                                        row.valueIdx = g_Config.m_KxPfAlgorithm;
+                                        row.valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAlgorithm : g_Config.m_KxPfAlgorithm;
                                 else if(str_comp(row.pName, "Freeze Support (Beta)") == 0)
                                         row.on = g_Config.m_KxPfFreezeSupport != 0;
                                 else if(str_comp(row.pName, "Freedom Path") == 0)
-                                        row.on = g_Config.m_KxPfFreedom != 0;
+                                {
+                                        const bool RtPanel = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0;
+                                        row.on = RtPanel ? g_Config.m_KxRtPfFreedom != 0 : g_Config.m_KxPfFreedom != 0;
+                                        row.pChildren[0].value = (RtPanel ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) / 10.0f;
+                                }
                                 else if(str_comp(row.pName, "Tunnel size") == 0)
-                                        row.value = (float)g_Config.m_KxPfTunnelSize;
+                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize);
                                 // v1.56.280: Real-Time Pathfinder top-level rows.
                                 // v1.56.281: "Reconstruct" expandable header checkbox is the
                                 // master toggle (kx_rt_pf_reconstruct); the trigger slider
-                                // lives inside it. "Future Limit" is also a master toggle (kx_rt_pf_future_limit).
+                                // lives inside it. "Future Buffer Limit" is also a master toggle (kx_rt_pf_future_limit).
                                 else if(str_comp(row.pName, "Reconstruct") == 0)
                                 {
                                         row.on = g_Config.m_KxRtPfReconstruct != 0;
                                         row.pChildren[0].value = (float)g_Config.m_KxRtPfTrigger;
                                 }
-                                else if(str_comp(row.pName, "Future Limit") == 0)
+                                else if(str_comp(row.pName, "Future Buffer Limit") == 0)
                                 {
                                         row.on = g_Config.m_KxRtPfFutureLimit != 0;
                                         row.pChildren[0].value = (float)g_Config.m_KxRtPfFutureTicks;
                                 }
                                 else if(str_comp(row.pName, "Mode") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
-                                        row.valueIdx = g_Config.m_KxRtPfMode;
+                                        row.valueIdx = g_Config.m_KxRtPfMode == 0 ? 0 : g_Config.m_KxRtPfMode == 1 ? 1 : g_Config.m_KxRtPfMode == 3 ? 2 : 3;
+                                else if(str_comp(row.pName, "Stand Radius") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
+                                        row.value = (float)g_Config.m_KxRtPfStandRadius;
+                                else if(str_comp(row.pName, "Fake Aim") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
+                                {
+                                        row.on = g_Config.m_KxRtPfFakeAim != 0;
+                                        row.pChildren[0].valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFakeAimMode : g_Config.m_KxTasFakeAimMode;
+                                }
                                 else if(str_comp(row.pName, "Target ID") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 && (!m_InputEditing || m_InputPanel != p || m_InputRow != r))
                                 {
                                         str_format(row.m_aInputBuf, sizeof(row.m_aInputBuf), "%d", g_Config.m_KxRtPfTargetId);
                                         row.m_InputInitialized = true;
                                 }
-                                else if(str_comp(row.pName, "Settings") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
+                                else if(str_comp(row.pName, "Settings") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 && row.pChildren == g_RtSettingsChildren)
                                 {
                                         row.pChildren[0].on = g_Config.m_KxRtPfPlayerPrediction != 0;
-                                        row.pChildren[1].value = (float)g_Config.m_KxRtPfPopulation;
-                                        row.pChildren[2].value = (float)g_Config.m_KxRtPfDepth;
-                                        row.pChildren[3].value = (float)g_Config.m_KxRtPfTopK;
-                                        row.pChildren[4].value = (float)g_Config.m_KxRtPfSequence;
-                                        row.pChildren[5].value = (float)g_Config.m_KxRtPfBudgetMs;
+                                        row.pChildren[1].value = g_Config.m_KxRtPfAStarWeight / 100.0f;
+                                        row.pChildren[2].value = (float)g_Config.m_KxRtPfRheaGenerations;
+                                        row.pChildren[3].value = (float)g_Config.m_KxRtPfBeamWidth;
+                                        row.pChildren[4].value = (float)g_Config.m_KxRtPfPerf;
+                                        row.pChildren[5].on = g_Config.m_KxRtPfFreezeSupport != 0;
+                                        row.pChildren[6].value = (float)g_Config.m_KxRtPfChunk;
+                                        row.pChildren[7].value = (float)g_Config.m_KxRtPfPolish;
+                                }
+                                else if(str_comp(row.pName, "Visuals") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
+                                {
+                                        for(int c = 0; c < row.childCount; ++c)
+                                        {
+                                                SRow &Child = row.pChildren[c];
+                                                if(str_comp(Child.pName, "Show Field") == 0) Child.on = g_Config.m_KxRtPfShowField != 0;
+                                                else if(str_comp(Child.pName, "Show Previous Path") == 0) Child.on = g_Config.m_KxRtPfShowPrevPath != 0;
+                                                else if(str_comp(Child.pName, "Show Path") == 0) Child.on = g_Config.m_KxRtPfShowPath != 0;
+                                                else if(str_comp(Child.pName, "Show Speed") == 0) Child.on = g_Config.m_KxRtPfShowSpeed != 0;
+                                                else if(str_comp(Child.pName, "Show Hooks") == 0) Child.on = g_Config.m_KxRtPfShowHooks != 0;
+                                                else if(str_comp(Child.pName, "Show Branches") == 0) Child.on = g_Config.m_KxRtPfShowBranches != 0;
+                                        }
                                 }
                                 // Settings → IRC/Spoofer top-level expandables are master toggles.
                                 else if(str_comp(row.pName, "IRC") == 0)
@@ -8534,43 +8925,49 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 {
                                         row.on = g_Config.m_KxAimBot;
                                         int w = aimbot.m_AimBotSelectedWeapon;
-                                        if(w < 0 || w >= CAimBot::NUM_WEAPONS_AIM)
+                                        if(w < 0 || w > CAimBot::NUM_WEAPONS_AIM)
                                                 w = 0;
-                                        auto &s = (w == CAimBot::NUM_WEAPONS_AIM - 1) ? aimbot.AimBotHookSettings(aimbot.m_AimBotSelectedEntity) : aimbot.m_AimBotWeapons[w];
+                                        auto &s = (w == CAimBot::NUM_WEAPONS_AIM - 1) ? aimbot.AimBotHookSettings(0) :
+                                                (w == CAimBot::NUM_WEAPONS_AIM ? aimbot.AimBotHookSettings(1) : aimbot.m_AimBotWeapons[w]);
                                         for(int c = 0; c < row.childCount; ++c)
                                         {
                                                 SRow &ch = row.pChildren[c];
                                                 if(str_comp(ch.pName, "Weapon") == 0)
                                                         ch.valueIdx = w;
-                                                else if(str_comp(ch.pName, "Entity Mode") == 0)
-                                                        ch.valueIdx = aimbot.m_AimBotSelectedEntity;
                                                 else if(str_comp(ch.pName, "Enable") == 0)
                                                         ch.on = s.m_Enabled;
-                                                else if(str_comp(ch.pName, "FOV") == 0)
-                                                        ch.value = s.m_Fov;
-                                                else if(str_comp(ch.pName, "Radius") == 0)
+                                                else if(str_comp(ch.pName, "AimBot FOV Radius") == 0 && ch.pChildren)
                                                 {
-                                                        // v1.56.297: hook TILE blocks only reach the last FULL
-                                                        // hook step (≈362) — the clamped tip never attaches to
-                                                        // a tile. The Tee block (players) keeps the full hook
-                                                        // length (380 + grab radius).
-                                                        const bool HookTile = w == CAimBot::NUM_WEAPONS_AIM - 1 && aimbot.m_AimBotSelectedEntity != 0;
-                                                        ch.max = HookTile ? CAimBot::HOOK_TILE_REACH : aimbot.GetWeaponRadius(w);
-                                                        // Keep old configs (380) inside the real tile reach.
-                                                        if(HookTile && s.m_Radius > ch.max)
-                                                                s.m_Radius = ch.max;
-                                                        ch.value = s.m_Radius;
+                                                        for(int i = 0; i < ch.childCount; ++i)
+                                                        {
+                                                                SRow &Slider = ch.pChildren[i];
+                                                                if(str_comp(Slider.pName, "FOV") == 0)
+                                                                        Slider.value = s.m_Fov;
+                                                                else if(str_comp(Slider.pName, "Radius") == 0)
+                                                                {
+                                                                        const bool HookTile = w == CAimBot::NUM_WEAPONS_AIM;
+                                                                        Slider.max = HookTile ? CAimBot::HOOK_TILE_REACH : aimbot.GetWeaponRadius(w);
+                                                                        if(HookTile && s.m_Radius > Slider.max)
+                                                                                s.m_Radius = Slider.max;
+                                                                        Slider.value = s.m_Radius;
+                                                                }
+                                                        }
                                                 }
-                                                else if(str_comp(ch.pName, "Show FOV") == 0)
-                                                        ch.on = aimbot.m_AimBotShowFov;
-                                                else if(str_comp(ch.pName, "Show Radius") == 0)
-                                                        ch.on = aimbot.m_AimBotShowRadius;
+                                                else if(str_comp(ch.pName, "AimBot Show Toggles") == 0 && ch.pChildren)
+                                                {
+                                                        for(int i = 0; i < ch.childCount; ++i)
+                                                        {
+                                                                SRow &Toggle = ch.pChildren[i];
+                                                                if(str_comp(Toggle.pName, "Show FOV") == 0)
+                                                                        Toggle.on = aimbot.m_AimBotShowFov;
+                                                                else if(str_comp(Toggle.pName, "Show Radius") == 0)
+                                                                        Toggle.on = aimbot.m_AimBotShowRadius;
+                                                        }
+                                                }
                                                 else if(str_comp(ch.pName, "Auto Switch Weapon") == 0)
                                                         ch.on = s.m_AutoSwitchWeapon != 0;
-                                                else if(str_comp(ch.pName, "Use raycast (Show)") == 0)
+                                                else if(str_comp(ch.pName, "Raycast For Show") == 0)
                                                         ch.on = s.m_UseRaycastShow;
-                                                else if(str_comp(ch.pName, "Rules") == 0)
-                                                        ch.valueIdx = s.m_Rules;
                                                 else if(str_comp(ch.pName, "Use raycast angle (AB)") == 0)
                                                         ch.on = s.m_UseAngle;
                                                 else if(str_comp(ch.pName, "Silent") == 0)
@@ -8600,8 +8997,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         ch.valueIdx = s.m_TeamFilter;
                                                 else if(str_comp(ch.pName, "Friend") == 0)
                                                         ch.valueIdx = s.m_FriendFilter;
-                                                else if(str_comp(ch.pName, "Predict") == 0)
-                                                        ch.on = s.m_Predict;
                                                 else if(str_comp(ch.pName, "Jitter") == 0)
                                                         ch.value = s.m_Jitter;
                                                 else if(str_comp(ch.pName, "Dummy") == 0)
@@ -8633,9 +9028,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 {
                                         row.on = g_Config.m_KxTriggerBot;
                                         int w = aimbot.m_TriggerBotSelectedWeapon;
-                                        if(w < 0 || w >= CAimBot::NUM_WEAPONS_TRIGGER)
+                                        if(w < 0 || w > CAimBot::NUM_WEAPONS_TRIGGER)
                                                 w = 0;
-                                        auto &s = (w == CAimBot::NUM_WEAPONS_TRIGGER - 1) ? aimbot.TriggerBotHookSettings(aimbot.m_TriggerBotSelectedEntity) : aimbot.m_TriggerBotWeapons[w];
+                                        auto &s = (w == CAimBot::NUM_WEAPONS_TRIGGER - 1) ? aimbot.TriggerBotHookSettings(0) :
+                                                (w == CAimBot::NUM_WEAPONS_TRIGGER ? aimbot.TriggerBotHookSettings(1) : aimbot.m_TriggerBotWeapons[w]);
                                         for(int c = 0; c < row.childCount; ++c)
                                         {
                                                 SRow &ch = row.pChildren[c];
@@ -8643,34 +9039,45 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         ch.valueIdx = w;
                                                 else if(str_comp(ch.pName, "Enable") == 0)
                                                         ch.on = s.m_Enabled;
-                                                else if(str_comp(ch.pName, "Entity Mode") == 0)
-                                                        ch.valueIdx = aimbot.m_TriggerBotSelectedEntity;
-                                                else if(str_comp(ch.pName, "Trigger mode") == 0)
+                                                else if(str_comp(ch.pName, "Mode") == 0)
                                                         ch.valueIdx = s.m_TriggerMode;
-                                                else if(str_comp(ch.pName, "FOV") == 0)
-                                                        ch.value = s.m_Fov;
-                                                else if(str_comp(ch.pName, "Radius") == 0)
+                                                else if(str_comp(ch.pName, "TriggerBot FOV Radius") == 0 && ch.pChildren)
                                                 {
-                                                        // v1.56.297: same tile reach accounting as the AimBot
-                                                        // hook block — tiles attach only up to the last full step.
-                                                        const bool HookTile = w == CAimBot::NUM_WEAPONS_TRIGGER - 1 && aimbot.m_TriggerBotSelectedEntity != 0;
-                                                        ch.max = HookTile ? CAimBot::HOOK_TILE_REACH : aimbot.GetWeaponRadius(w);
-                                                        if(HookTile && s.m_Radius > ch.max)
-                                                                s.m_Radius = ch.max;
-                                                        ch.value = s.m_Radius;
+                                                        for(int i = 0; i < ch.childCount; ++i)
+                                                        {
+                                                                SRow &Slider = ch.pChildren[i];
+                                                                if(str_comp(Slider.pName, "FOV") == 0)
+                                                                        Slider.value = s.m_Fov;
+                                                                else if(str_comp(Slider.pName, "Radius") == 0)
+                                                                {
+                                                                        const bool HookTile = w == CAimBot::NUM_WEAPONS_TRIGGER;
+                                                                        Slider.max = HookTile ? CAimBot::HOOK_TILE_REACH : aimbot.GetWeaponRadius(w);
+                                                                        if(HookTile && s.m_Radius > Slider.max)
+                                                                                s.m_Radius = Slider.max;
+                                                                        Slider.value = s.m_Radius;
+                                                                }
+                                                        }
                                                 }
-                                                else if(str_comp(ch.pName, "Show FOV") == 0)
-                                                        ch.on = aimbot.m_TriggerBotShowFov;
-                                                else if(str_comp(ch.pName, "Show Radius") == 0)
-                                                        ch.on = aimbot.m_TriggerBotShowRadius;
+                                                else if(str_comp(ch.pName, "TriggerBot Show Toggles") == 0 && ch.pChildren)
+                                                {
+                                                        for(int i = 0; i < ch.childCount; ++i)
+                                                        {
+                                                                SRow &Toggle = ch.pChildren[i];
+                                                                if(str_comp(Toggle.pName, "Show FOV") == 0)
+                                                                        Toggle.on = aimbot.m_TriggerBotShowFov;
+                                                                else if(str_comp(Toggle.pName, "Show Radius") == 0)
+                                                                        Toggle.on = aimbot.m_TriggerBotShowRadius;
+                                                        }
+                                                }
                                                 else if(str_comp(ch.pName, "Auto Switch Weapon") == 0)
                                                         ch.on = s.m_AutoSwitchWeapon != 0;
-                                                else if(str_comp(ch.pName, "Use raycast (Show)") == 0)
+                                                else if(str_comp(ch.pName, "Raycast For Show") == 0)
                                                         ch.on = s.m_UseRaycastShow;
-                                                else if(str_comp(ch.pName, "Rules") == 0)
-                                                        ch.valueIdx = s.m_Rules;
                                                 else if(str_comp(ch.pName, "Latency") == 0)
-                                                        ch.value = (float)s.m_RandomLatency;
+                                                {
+                                                        ch.value = (float)s.m_RandomLatencyMin;
+                                                        ch.value2 = (float)s.m_RandomLatencyMax;
+                                                }
                                                 else if(str_comp(ch.pName, "Team") == 0)
                                                         ch.valueIdx = s.m_TeamFilter;
                                                 else if(str_comp(ch.pName, "Friend") == 0)
@@ -9071,6 +9478,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         // v6.18: preset theme dropdown mirrors its cvar.
                                         if(str_comp(child.pName, "ClickGUI Theme") == 0)
                                                 child.valueIdx = g_Config.m_KxUiTheme;
+                                        else if(str_comp(child.pName, "Toggle Style") == 0)
+                                                child.valueIdx = g_Config.m_KxUiToggleStyle;
+                                        else if(str_comp(child.pName, "Force Main Color") == 0)
+                                                child.on = g_Config.m_KxUiForceMainColor != 0;
                                         // v6.16: Main/Panel Color are Color rows bound to the
                                         // hex config strings (alpha = opacity). While the picker
                                         // is open on the row, sync pulls config→runtime (the
@@ -10085,6 +10496,21 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 if((*child.pColorValue & 0xff000000u) == 0)
                                                         *child.pColorValue |= 0xff000000u;
                                         }
+                                        else if(str_comp(child.pName, "Force Color") == 0)
+                                        {
+                                                switch(comp)
+                                                {
+                                                case KX_LINE_AIMBOT: child.on = g_Config.m_KxLineAimBotForceColor != 0; break;
+                                                case KX_LINE_TRIGGERBOT: child.on = g_Config.m_KxLineTriggerBotForceColor != 0; break;
+                                                case KX_LINE_TRAJECTORY: child.on = g_Config.m_KxLineTrajectoryForceColor != 0; break;
+                                                case KX_LINE_LASER_UNFREEZE: child.on = g_Config.m_KxLineLaserUnfreezeForceColor != 0; break;
+                                                case KX_LINE_PATHFINDER: child.on = g_Config.m_KxLinePathfinderForceColor != 0; break;
+                                                case KX_LINE_ESP: child.on = g_Config.m_KxLineEspForceColor != 0; break;
+                                                case KX_LINE_TAS: child.on = g_Config.m_KxLineTasForceColor != 0; break;
+                                                case KX_LINE_HITBOXES: child.on = g_Config.m_KxLineHitboxesForceColor != 0; break;
+                                                case KX_LINE_RT_PATHFINDER: child.on = g_Config.m_KxLineRtPathfinderForceColor != 0; break;
+                                                }
+                                        }
                                         else if(str_comp(child.pName, "Line size") == 0)
                                                 child.value = (float)KxLineSize(comp);
                                         // v1.56.201: per-component rainbow sync
@@ -10225,6 +10651,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 const unsigned ub = (unsigned)(b * 255.0f);
                 m_AccentColorRGBA = 0xff000000u | (ur << 16) | (ug << 8) | ub;
         }
+        g_KxUiMainColor = m_AccentColorRGBA;
 
         // When fully closed, restore relative mouse mode (hide cursor) and bail.
         // Don't touch mouse mode if game console (F1/F2) is open — it manages
@@ -10354,7 +10781,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 : SUB_LIST_INDENT;
                 else if(m_DragSliderChild < 0 && RowInContainerGroup(panel.pRows, m_DragSliderRow))
                         ContainerIndent = CONT_INNER_INDENT + CONT_PAD_R;
-                if(pTarget->type == ERowType::Slider && pTarget->max > pTarget->min)
+                if((pTarget->type == ERowType::Slider || pTarget->type == ERowType::RangeSlider) && pTarget->max > pTarget->min)
                 {
                         // Track width MUST match RenderPanel: the px→value scale is
                         // derived from it. Child sliders are indented by
@@ -10382,29 +10809,32 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         // re-based again on release), so toggling Shift never makes
                         // the thumb jump.
                         const bool Shift = Input()->ShiftIsPressed();
+                        float &DragValue = pTarget->type == ERowType::RangeSlider && m_DragRangeUpper ? pTarget->value2 : pTarget->value;
                         if(m_DragSliderShiftHeld && !Shift)
                         {
                                 m_DragSliderAnchorX = m_MousePos.x;
-                                m_DragSliderAnchorVal = pTarget->value;
+                                m_DragSliderAnchorVal = pTarget->type == ERowType::RangeSlider && m_DragRangeUpper ? pTarget->value2 : pTarget->value;
                         }
                         const float Scale = Shift ? (1.0f / 3.0f) : 1.0f;
                         float raw = m_DragSliderAnchorVal + (m_MousePos.x - m_DragSliderAnchorX) * ((pTarget->max - pTarget->min) / trackW) * Scale;
                         raw = std::clamp(raw, pTarget->min, pTarget->max);
                         if(pTarget->step > 0.0f)
                         {
-                                pTarget->value = pTarget->min + roundf((raw - pTarget->min) / pTarget->step) * pTarget->step;
-                                if(pTarget->value > pTarget->max)
-                                        pTarget->value = pTarget->max;
-                                if(pTarget->value < pTarget->min)
-                                        pTarget->value = pTarget->min;
+                                DragValue = std::clamp(pTarget->min + roundf((raw - pTarget->min) / pTarget->step) * pTarget->step, pTarget->min, pTarget->max);
                         }
                         else
-                                pTarget->value = raw;
+                                DragValue = raw;
+                        if(pTarget->type == ERowType::RangeSlider && ((!m_DragRangeUpper && pTarget->value > pTarget->value2) || (m_DragRangeUpper && pTarget->value2 < pTarget->value)))
+                        {
+                                std::swap(pTarget->value, pTarget->value2);
+                                m_DragRangeUpper = !m_DragRangeUpper;
+                        }
                         if(!Shift)
                         {
-                                // Anchor the UNSNAPPED value — the snap only shapes
-                                // the applied value, so slow sub-step drags still
-                                // accumulate instead of being discarded.
+                                // Keep the unsnapped value in the drag anchor. The
+                                // displayed endpoint is snapped to `step`, but using
+                                // that snapped value here discards sub-step movement
+                                // on every frame (e.g. a 0..10 range becomes click-only).
                                 m_DragSliderAnchorX = m_MousePos.x;
                                 m_DragSliderAnchorVal = raw;
                         }
@@ -10504,11 +10934,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         // v1.56.260: Panels Start X/Y live update while dragging.
                         // v6.16: the pairs are zone sliders now — the container
                         // (pZoneRow) selects the cvar pair.
-                        else if(pTarget->type == ERowType::Slider && pZoneRow)
-                        {
-                                if(int *pCvar = KxPanelXYSliderCvar(pZoneRow, pTarget->pName))
-                                        *pCvar = (int)pTarget->value;
-                        }
+                        else if(pTarget->type == ERowType::Slider && pZoneRow &&
+                                KxPanelXYSliderCvar(pZoneRow, pTarget->pName))
+                                *KxPanelXYSliderCvar(pZoneRow, pTarget->pName) = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Latency (ms)") == 0 && str_comp(row.pName, "Custom latency") == 0)
                                 g_Config.m_KxDummyHammerLatencyMs = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "BG Blackout") == 0)
@@ -10557,7 +10985,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         else if(str_comp(pTarget->pName, "Latency (ms)") == 0 && str_comp(row.pName, "Copy Moves Latency") == 0)
                                 g_Config.m_KxCopyMovesLatency = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Ratio") == 0 && str_comp(row.pName, "Freedom Path") == 0)
-                                g_Config.m_KxPfFreedomRatio = (int)(pTarget->value * 10.0f + 0.5f);
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) = (int)(pTarget->value * 10.0f + 0.5f);
                         // v6.7: Smart Copy Moves top-N slider.
                         else if(str_comp(pTarget->pName, "Apply Dummies") == 0 && str_comp(row.pName, "Smart Copy Moves") == 0)
                                 g_Config.m_KxSmartCopyCount = (int)pTarget->value;
@@ -10742,34 +11170,28 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         else if(str_comp(pTarget->pName, "Stand Radius") == 0)
                                 g_Config.m_KxBalanceBotStandRadius = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "A* Weight") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfAStarWeight = (int)(pTarget->value * 100.0f + 0.5f);
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAStarWeight : g_Config.m_KxPfAStarWeight) = (int)(pTarget->value * 100.0f + 0.5f);
                         else if(str_comp(pTarget->pName, "Evolutions") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfRheaGenerations = (int)pTarget->value;
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfRheaGenerations : g_Config.m_KxPfRheaGenerations) = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Beam width") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfBeamWidth = (int)pTarget->value;
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfBeamWidth : g_Config.m_KxPfBeamWidth) = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Performance") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfPerf = (int)pTarget->value;
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf) = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Chunk") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfChunk = (int)pTarget->value;
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfChunk : g_Config.m_KxPfChunk) = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Polish") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfPolish = (int)pTarget->value;
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPolish : g_Config.m_KxPfPolish) = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Tunnel size") == 0)
-                                g_Config.m_KxPfTunnelSize = (int)pTarget->value;
+                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize) = (int)pTarget->value;
                         // v1.56.280: RT Pathfinder sliders (live while dragging)
-                        else if(str_comp(pTarget->pName, "Reconstruct Trigger") == 0)
+                        else if(str_comp(pTarget->pName, "Trigger") == 0 && str_comp(row.pName, "Reconstruct") == 0)
                                 g_Config.m_KxRtPfTrigger = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Future Ticks") == 0)
+                        else if(str_comp(pTarget->pName, "Ticks") == 0 && str_comp(row.pName, "Future Buffer Limit") == 0)
                                 g_Config.m_KxRtPfFutureTicks = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Population") == 0)
-                                g_Config.m_KxRtPfPopulation = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Exploration Depth") == 0)
-                                g_Config.m_KxRtPfDepth = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Top Candidates") == 0)
-                                g_Config.m_KxRtPfTopK = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Sequence Length") == 0)
-                                g_Config.m_KxRtPfSequence = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Search Budget") == 0)
-                                g_Config.m_KxRtPfBudgetMs = (int)pTarget->value;
+                        else if(str_comp(pTarget->pName, "Stand Radius") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                g_Config.m_KxRtPfStandRadius = (int)pTarget->value;
+                        else if(str_comp(pTarget->pName, "Freedom Path") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                g_Config.m_KxRtPfFreedom = pTarget->on ? 1 : 0;
                         // v1.56.282: Dummy Manager — live dummy limit while dragging.
                         else if(str_comp(pTarget->pName, "Dummies") == 0)
                         {
@@ -10806,7 +11228,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 else if(str_comp(pTarget->pName, "Radius") == 0)
                                                         s.m_Radius = pTarget->value;
                                                 else if(str_comp(pTarget->pName, "Latency") == 0)
-                                                        s.m_RandomLatency = (int)pTarget->value;
+                                                {
+                                                        s.m_RandomLatencyMin = (int)pTarget->value;
+                                                        s.m_RandomLatencyMax = (int)pTarget->value2;
+                                                }
                                         }
                                 }
                         }
@@ -11525,7 +11950,7 @@ bool CClickGui::OnTouchState(std::vector<IInput::CTouchFingerState> &vTouchFinge
                                         SRow *pTarget = (outChild >= 0 && row.pChildren) ? &row.pChildren[outChild] : &row;
                                         if(outSubChild >= 0 && pTarget->pChildren && outSubChild < pTarget->childCount)
                                                 pTarget = &pTarget->pChildren[outSubChild];
-                                        if(pTarget->type == ERowType::Slider && pTarget->max > pTarget->min)
+                                        if((pTarget->type == ERowType::Slider || pTarget->type == ERowType::RangeSlider) && pTarget->max > pTarget->min)
                                                 return true;
                                 }
                         }
@@ -11790,8 +12215,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                 {
                         BringToFront(i);
 
-                        // Collapse arrow ▼ on left side of header (first ~24px).
-                        if(PointInRect(mousePos, ppos.x + 4.0f, ppos.y + 4.0f, 24.0f, HEADER_HEIGHT - 8.0f))
+                        // Collapse arrow ▼ on the right side of the header.
+                        if(PointInRect(mousePos, ppos.x + PANEL_WIDTH - 36.0f, ppos.y + 4.0f, 24.0f, HEADER_HEIGHT - 8.0f))
                         {
                                 m_aPanelCollapsed[i] = !m_aPanelCollapsed[i];
                                 return;
@@ -11836,7 +12261,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 // toggled off — only expand/collapse. Click on name = expand toggle.
                                 const bool isVisualExpandable = (pTarget->type == ERowType::Expandable) &&
                                         IsVisualExpandableName(pTarget->pName, &panel);
-                                         // v1.56.281: Future Limit is a master toggle now (click dispatch below).
+                                          // Future Buffer Limit is a master toggle (click dispatch below).
                                 // Click on check area or name area → toggle on/off (or expand for visual).
                                 const float toggleEndX = rx + rw - (pTarget->type == ERowType::Expandable ? ARROW_W + 4.0f : (pTarget->type == ERowType::ToggleDropdown ? DROPDOWN_W + 4.0f : 0.0f));
                                 if(mousePos.x < toggleEndX)
@@ -12174,12 +12599,12 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                                                 BN.PfThreadStop();
                                                         // Stop pressed: if A* hasn't reached goal yet, try to
                                                         // reconstruct best partial path so kx_pf_paste works.
-                                                        if(!BN.m_PfAPathReady && !BN.m_PfAOpen.empty())
+                                                        if(!BN.m_PfAPathReady && !BN.m_PfSearch.m_Open.empty())
                                                         {
                                                                 // Find best open node (lowest H = closest to goal)
                                                                 int bestIdx = -1;
                                                                 float bestH = 1e18f;
-                                                                for(const CBotNet::KxPfOpenEnt &ent : BN.m_PfAOpen)
+                                                                for(const CBotNet::KxPfOpenEnt &ent : BN.m_PfSearch.m_Open)
                                                                 {
                                                                         if(ent.Idx < 0 || ent.Idx >= BN.PfNodeTotal())
                                                                                 continue;
@@ -12206,7 +12631,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
 															BN.m_PfVPath.clear();
 														}
                                                         // BUG4 v1.56.165: release heavy A* search buffers
-                                                        // (m_PfANodes, m_PfFullInputs, ...)
+                                                        // (m_PfSearch.m_Nodes, m_PfFullInputs, ...)
                                                         // before going idle. They were left alive across the
                                                         // idle period before, and any heap corruption from the
                                                         // long Advanced Search sim landed inside their vector
@@ -12241,7 +12666,10 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 }
                                 else if(str_comp(pTarget->pName, "Generate tunnel") == 0 && pTarget->type == ERowType::Button)
                                 {
-                                        GameClient()->m_BotNet.PfGenerateTunnel();
+                                        if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                                GameClient()->m_BotNet.RtPfGenerateTunnel();
+                                        else
+                                                GameClient()->m_BotNet.PfGenerateTunnel();
                                 }
                                 // v6.17: "Send Command (Beta)" — the command goes to every
                                 // dummy whose "Send" toggle is enabled in the Dummies
@@ -12271,18 +12699,14 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         }
                                 }
                                 // v1.56.280: RT Pathfinding button — IDLE <-> RUNNING (no FINISHED state).
-                                else if(str_comp(pTarget->pName, "Pathfinding") == 0 && pTarget->type == ERowType::Button && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                else if(row.type == ERowType::Custom && outChild >= 0 && pTarget->type == ERowType::Button &&
+                                        str_comp(row.pName, "Pathfinding") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
-                                        if(BN.m_RtPfState == 0)
-                                        {
-                                                BN.m_RtPfState = 1;
+                                        if(str_comp(pTarget->pName, "Pathfinding") == 0 && BN.m_RtPfState == 0)
                                                 BN.RtPfResetRun();
-                                        }
-                                        else
-                                        {
+                                        else if(str_comp(pTarget->pName, "Stop") == 0 && BN.m_RtPfState != 0)
                                                 BN.RtPfStop();
-                                        }
                                 }
                                 // RT tile editors — SEPARATE storage from the Pathfinder editors.
                                 else if(row.type == ERowType::Custom && outChild >= 0 && str_comp(row.pName, "Editor Forbidden Tiles") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
@@ -12672,7 +13096,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         return;
                                 }
                         }
-                        if(pTarget->type == ERowType::Slider)
+                        if(pTarget->type == ERowType::Slider || pTarget->type == ERowType::RangeSlider)
                         {
                                 // Start slider drag. v6.17: outChild/outSubChild
                                 // identify the slider inside a Custom row zone too —
@@ -12687,18 +13111,36 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 const float trackW = rw - 4.0f;
                                 float pct = (mousePos.x - trackX) / trackW;
                                 pct = std::clamp(pct, 0.0f, 1.0f);
+                                if(pTarget->type == ERowType::RangeSlider)
+                                {
+                                        const float LowerPct = (pTarget->value - pTarget->min) / (pTarget->max - pTarget->min);
+                                        const float UpperPct = (pTarget->value2 - pTarget->min) / (pTarget->max - pTarget->min);
+                                        m_DragRangeUpper = std::abs(pct - UpperPct) < std::abs(pct - LowerPct);
+                                }
+                                float &DragValue = pTarget->type == ERowType::RangeSlider && m_DragRangeUpper ? pTarget->value2 : pTarget->value;
                                 {
                                         float raw = pTarget->min + pct * (pTarget->max - pTarget->min);
                                         if(pTarget->step >= 1.0f)
-                                                pTarget->value = pTarget->min + roundf((raw - pTarget->min) / pTarget->step) * pTarget->step;
+                                                DragValue = pTarget->min + roundf((raw - pTarget->min) / pTarget->step) * pTarget->step;
                                         else
-                                                pTarget->value = raw;
+                                                DragValue = raw;
+                                }
+                                if(pTarget->type == ERowType::RangeSlider && ((!m_DragRangeUpper && pTarget->value > pTarget->value2) || (m_DragRangeUpper && pTarget->value2 < pTarget->value)))
+                                {
+                                        std::swap(pTarget->value, pTarget->value2);
+                                        m_DragRangeUpper = !m_DragRangeUpper;
                                 }
                                 // v6.16: seed the Shift fine-drag anchor at the click
                                 // point, so holding Shift from the very start of the
                                 // drag moves the value at 1/3 speed from here.
                                 m_DragSliderAnchorX = mousePos.x;
-                                m_DragSliderAnchorVal = pTarget->value;
+                                // Crossing a RangeSlider endpoint swaps the stored
+                                // values and flips m_DragRangeUpper. DragValue still
+                                // refers to the pre-swap endpoint, so anchor from the
+                                // endpoint now selected for dragging instead.
+                                m_DragSliderAnchorVal = pTarget->type == ERowType::RangeSlider && m_DragRangeUpper
+                                        ? pTarget->value2
+                                        : pTarget->value;
                                 m_DragSliderShiftHeld = false;
                                 // v6.3: ArrayList HUD + ToolTips sliders (parent-gated:
                                 // "Speed"/"Step"/"Main Opacity" are shared names).
@@ -12805,7 +13247,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 else if(str_comp(pTarget->pName, "Latency (ms)") == 0 && str_comp(row.pName, "Copy Moves Latency") == 0)
                                         g_Config.m_KxCopyMovesLatency = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Ratio") == 0 && str_comp(row.pName, "Freedom Path") == 0)
-                                        g_Config.m_KxPfFreedomRatio = (int)(pTarget->value * 10.0f + 0.5f);
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) = (int)(pTarget->value * 10.0f + 0.5f);
                                 // v6.7: Smart Copy Moves top-N slider.
                                 else if(str_comp(pTarget->pName, "Apply Dummies") == 0 && str_comp(row.pName, "Smart Copy Moves") == 0)
                                         g_Config.m_KxSmartCopyCount = (int)pTarget->value;
@@ -12907,34 +13349,26 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 traj.m_aTypes[sel].m_PredictionTicks = (int)pTarget->value;
                                 }
                                 else if(str_comp(pTarget->pName, "A* Weight") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfAStarWeight = (int)(pTarget->value * 100.0f + 0.5f);
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAStarWeight : g_Config.m_KxPfAStarWeight) = (int)(pTarget->value * 100.0f + 0.5f);
                                 else if(str_comp(pTarget->pName, "Evolutions") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfRheaGenerations = (int)pTarget->value;
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfRheaGenerations : g_Config.m_KxPfRheaGenerations) = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Beam width") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfBeamWidth = (int)pTarget->value;
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfBeamWidth : g_Config.m_KxPfBeamWidth) = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Performance") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfPerf = (int)pTarget->value;
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf) = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Chunk") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfChunk = (int)pTarget->value;
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfChunk : g_Config.m_KxPfChunk) = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Polish") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfPolish = (int)pTarget->value;
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPolish : g_Config.m_KxPfPolish) = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Tunnel size") == 0)
-                                        g_Config.m_KxPfTunnelSize = (int)pTarget->value;
+                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize) = (int)pTarget->value;
                                 // v1.56.280: RT Pathfinder sliders (commit on click)
-                                else if(str_comp(pTarget->pName, "Reconstruct Trigger") == 0)
+                                else if(str_comp(pTarget->pName, "Trigger") == 0 && str_comp(row.pName, "Reconstruct") == 0)
                                         g_Config.m_KxRtPfTrigger = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Future Ticks") == 0)
+                                else if(str_comp(pTarget->pName, "Ticks") == 0 && str_comp(row.pName, "Future Buffer Limit") == 0)
                                         g_Config.m_KxRtPfFutureTicks = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Population") == 0)
-                                        g_Config.m_KxRtPfPopulation = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Exploration Depth") == 0)
-                                        g_Config.m_KxRtPfDepth = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Top Candidates") == 0)
-                                        g_Config.m_KxRtPfTopK = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Sequence Length") == 0)
-                                        g_Config.m_KxRtPfSequence = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Search Budget") == 0)
-                                        g_Config.m_KxRtPfBudgetMs = (int)pTarget->value;
+                                else if(str_comp(pTarget->pName, "Stand Radius") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                        g_Config.m_KxRtPfStandRadius = (int)pTarget->value;
                                 return;
                         }
                         if(pTarget->type == ERowType::Dropdown || pTarget->type == ERowType::ToggleDropdown)
@@ -13170,12 +13604,10 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                             ab.m_AimBotShowRadius = pTarget->on;
                         else if(str_comp(pTarget->pName, "Auto Switch Weapon") == 0)
                             s.m_AutoSwitchWeapon = pTarget->on;
-                        else if(str_comp(pTarget->pName, "Use raycast (Show)") == 0)
+                        else if(str_comp(pTarget->pName, "Raycast For Show") == 0)
                             s.m_UseRaycastShow = pTarget->on;
                         else if(str_comp(pTarget->pName, "Use raycast angle (AB)") == 0)
                             s.m_UseAngle = pTarget->on;
-                        else if(str_comp(pTarget->pName, "Predict") == 0)
-                            s.m_Predict = pTarget->on;
                         else if(str_comp(pTarget->pName, "Silent") == 0)
                         {
                             s.m_Silent = pTarget->on;
@@ -13203,7 +13635,7 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                             tb.m_TriggerBotShowRadius = pTarget->on;
                         else if(str_comp(pTarget->pName, "Auto Switch Weapon") == 0)
                             s.m_AutoSwitchWeapon = pTarget->on;
-                        else if(str_comp(pTarget->pName, "Use raycast (Show)") == 0)
+                        else if(str_comp(pTarget->pName, "Raycast For Show") == 0)
                             s.m_UseRaycastShow = pTarget->on;
                         else if(str_comp(pTarget->pName, "Use silent channel AB") == 0)
                             s.m_UseSilentChannelAB = pTarget->on;
@@ -13386,36 +13818,40 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                 g_Config.m_KxPfShowSpeed = pTarget->on ? 1 : 0;
         // Pathfinder top-level
         else if(str_comp(pTarget->pName, "Freeze Support (Beta)") == 0)
-                g_Config.m_KxPfFreezeSupport = pTarget->on ? 1 : 0;
+                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreezeSupport : g_Config.m_KxPfFreezeSupport) = pTarget->on ? 1 : 0;
         else if(str_comp(pTarget->pName, "Freedom Path") == 0)
-                g_Config.m_KxPfFreedom = pTarget->on ? 1 : 0;
+                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedom : g_Config.m_KxPfFreedom) = pTarget->on ? 1 : 0;
         // v1.56.280: RT Pathfinder top-level toggle
         else if(str_comp(pTarget->pName, "Reconstruct") == 0)
                 g_Config.m_KxRtPfReconstruct = pTarget->on ? 1 : 0;
-        else if(str_comp(pTarget->pName, "Future Limit") == 0)
+        else if(str_comp(pTarget->pName, "Future Buffer Limit") == 0)
                 g_Config.m_KxRtPfFutureLimit = pTarget->on ? 1 : 0;
         // RT Pathfinder Visuals children (panel-gated: TAS/Pathfinder
         // use overlapping child labels — generic names are safe here).
         else if(str_comp(row.pName, "Visuals") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
         {
-                if(str_comp(pTarget->pName, "Previous Path") == 0)
+                if(str_comp(pTarget->pName, "Show Previous Path") == 0)
                         g_Config.m_KxRtPfShowPrevPath = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Path") == 0)
+                else if(str_comp(pTarget->pName, "Show Path") == 0)
                         g_Config.m_KxRtPfShowPath = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Speed") == 0)
+                else if(str_comp(pTarget->pName, "Show Speed") == 0)
                         g_Config.m_KxRtPfShowSpeed = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Hooks") == 0)
+                else if(str_comp(pTarget->pName, "Show Hooks") == 0)
                         g_Config.m_KxRtPfShowHooks = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Field") == 0)
+                else if(str_comp(pTarget->pName, "Show Field") == 0)
                         g_Config.m_KxRtPfShowField = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Start/End Pos") == 0)
-                        g_Config.m_KxRtPfDrawStartEndPos = pTarget->on ? 1 : 0;
+                else if(str_comp(pTarget->pName, "Show Branches") == 0)
+                        g_Config.m_KxRtPfShowBranches = pTarget->on ? 1 : 0;
         }
         else if(str_comp(row.pName, "Settings") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
         {
                 if(str_comp(pTarget->pName, "Simulate Players") == 0)
                         g_Config.m_KxRtPfPlayerPrediction = pTarget->on ? 1 : 0;
+                else if(str_comp(pTarget->pName, "Freeze Support (Beta)") == 0)
+                        g_Config.m_KxRtPfFreezeSupport = pTarget->on ? 1 : 0;
         }
+        else if(str_comp(pTarget->pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                g_Config.m_KxRtPfFakeAim = pTarget->on ? 1 : 0;
         // Settings → IRC/Spoofer expandables are master toggles.
         else if(str_comp(pTarget->pName, "IRC") == 0)
                 g_Config.m_KxIrcEnabled = pTarget->on ? 1 : 0;
@@ -13450,6 +13886,8 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                         m_AccentColorRGBA = m_SavedAccentColorRGBA;
                 m_RainbowEnabled = pTarget->on;
         }
+        else if(str_comp(pTarget->pName, "Force Main Color") == 0)
+                g_Config.m_KxUiForceMainColor = pTarget->on ? 1 : 0;
         // v1.56.201: Line rendering per-component Rainbow toggle
         else if(str_comp(pTarget->pName, "Rainbow") == 0 && str_comp(row.pName, "Line Rendering") == 0)
         {
@@ -13466,6 +13904,22 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                 case KX_LINE_ESP: g_Config.m_KxLineEspRainbow = pTarget->on ? 1 : 0; break;
                 case KX_LINE_TAS: g_Config.m_KxLineTasRainbow = pTarget->on ? 1 : 0; break;
                 case KX_LINE_HITBOXES: g_Config.m_KxLineHitboxesRainbow = pTarget->on ? 1 : 0; break;
+                }
+        }
+        else if(str_comp(pTarget->pName, "Force Color") == 0 && str_comp(row.pName, "Line Rendering") == 0)
+        {
+                switch((EKxLineComponent)g_Config.m_KxLineComponent)
+                {
+                case KX_LINE_AIMBOT: g_Config.m_KxLineAimBotForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_TRIGGERBOT: g_Config.m_KxLineTriggerBotForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_TRAJECTORY: g_Config.m_KxLineTrajectoryForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_LASER_UNFREEZE: g_Config.m_KxLineLaserUnfreezeForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_PATHFINDER: g_Config.m_KxLinePathfinderForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_ESP: g_Config.m_KxLineEspForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_TAS: g_Config.m_KxLineTasForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_HITBOXES: g_Config.m_KxLineHitboxesForceColor = pTarget->on ? 1 : 0; break;
+                case KX_LINE_RT_PATHFINDER: g_Config.m_KxLineRtPathfinderForceColor = pTarget->on ? 1 : 0; break;
+                default: break;
                 }
         }
         // v1.56.210: Line rendering per-component Gradient toggle
@@ -13621,7 +14075,8 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
 		// Conditional visibility: skip hidden rows in Functions panel.
 		if(str_comp(panel.pTitle, "Functions") == 0 && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
-		if(str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r))
+		if((str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
+			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
 			continue;
 		if(str_comp(panel.pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
@@ -13658,17 +14113,19 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                         const float ddY = cursorY + (rh - DROPDOWN_H) * 0.5f;
                         // Popup is a vertical list below the dropdown box.
                         SRow &target = *pTargetRow;
-                        const float itemH = DROPDOWN_H + 2.0f;
                         const float popupW = DROPDOWN_W;
+                        float itemY = ddY + DROPDOWN_H + 2.0f;
                         for(int o = 0; o < target.optionCount; ++o)
                         {
-                                const float itemY = ddY + DROPDOWN_H + 2.0f + o * itemH;
-                                if(PointInRect(mousePos, ddX, itemY, popupW, itemH - 2.0f))
+                                const float itemH = DropdownOptionHeight(target.pOptions[o]);
+                                if(PointInRect(mousePos, ddX, itemY, popupW, itemH))
                                 {
                                         target.valueIdx = o;
                                         // v6.18: ClickGUI Theme preset (0 = Custom).
                                         if(str_comp(target.pName, "ClickGUI Theme") == 0)
                                                 g_Config.m_KxUiTheme = o;
+                                        else if(str_comp(target.pName, "Toggle Style") == 0)
+                                                g_Config.m_KxUiToggleStyle = o;
                                         // v6.18: TAS output format selector.
                                         else if(str_comp(target.pName, "Format") == 0 && str_comp(panel.pTitle, "TAS") == 0)
                                                 g_Config.m_KxTasFormat = o;
@@ -13748,14 +14205,17 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                         else if(str_comp(target.pName, "Box Style") == 0 && str_comp(row.pName, "ESP") == 0)
                                                 g_Config.m_KxEspBoxStyle = o;
                                         else if(str_comp(target.pName, "Effort") == 0)
-                                                g_Config.m_KxPfEffort = o;
+                                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfEffort : g_Config.m_KxPfEffort) = o;
                                         else if(str_comp(target.pName, "Algorithm") == 0)
-                                                g_Config.m_KxPfAlgorithm = o;
-                                        else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Mode") == 0)
-                                                g_Config.m_KxRtPfMode = o;
+                                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAlgorithm : g_Config.m_KxPfAlgorithm) = o;
+                                        else if(str_comp(target.pName, "Mode") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && str_comp(row.pName, "Mode") == 0)
+                                                g_Config.m_KxRtPfMode = o == 2 ? 3 : o == 3 ? 2 : o;
+                                        else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                                g_Config.m_KxRtPfFakeAimMode = o;
                                         m_DropdownOpen = false;
                                         return true;
                                 }
+                                itemY += itemH + 2.0f;
                         }
                         return false;
                 }
@@ -13823,11 +14283,11 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         const float ddX = bodyX + cInd + ZoneX + ZoneW - DROPDOWN_W - 2.0f;
                                         const float ddY = cursorY + (crh - DROPDOWN_H) * 0.5f;
                                         SRow &target = *pTargetRow;
-                                        const float itemH = DROPDOWN_H + 2.0f;
+                                        float itemY = ddY + DROPDOWN_H + 2.0f;
                                         for(int o = 0; o < target.optionCount; ++o)
                                         {
-                                                const float itemY = ddY + DROPDOWN_H + 2.0f + o * itemH;
-                                                if(PointInRect(mousePos, ddX, itemY, DROPDOWN_W, itemH - 2.0f))
+                                                const float itemH = DropdownOptionHeight(target.pOptions[o]);
+                                                if(PointInRect(mousePos, ddX, itemY, DROPDOWN_W, itemH))
                                                 {
                                                         target.valueIdx = o;
                                                         // v6.18: the theme row is a child of
@@ -13835,6 +14295,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         // by the child dropdown dispatcher.
                                                         if(str_comp(target.pName, "ClickGUI Theme") == 0)
                                                                 g_Config.m_KxUiTheme = o;
+                                                        else if(str_comp(target.pName, "Toggle Style") == 0)
+                                                                g_Config.m_KxUiToggleStyle = o;
                                                         else if(str_comp(target.pName, "Aim mode") == 0)
                                                                 g_Config.m_KxDummyCopyAimMode = o;
                                                         else if(str_comp(target.pName, "Dummy mode") == 0)
@@ -14019,11 +14481,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                                 CAimBot &ab = GameClient()->m_AimBot;
                                                                 if(str_comp(target.pName, "Weapon") == 0)
                                                                         ab.m_AimBotSelectedWeapon = o;
-                                                                // v1.56.292: Entity Mode is a GUI selection (not
-                                                                // saved) — it also switches the edited block below.
-                                                                else if(str_comp(target.pName, "Entity Mode") == 0)
-                                                                        ab.m_AimBotSelectedEntity = o;
-                                                                else
+                                                                 else
                                                                 {
                                                                         auto &s = AbEditSettings(ab);
                                                                         if(str_comp(target.pName, "Mode") == 0)
@@ -14032,8 +14490,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                                                 // "Trigger" — remap the displayed index.
                                                                                 s.m_AimMode = s.m_Silent ? (o == 0 ? 0 : o == 1 ? 2 : 3) : o;
                                                                         }
-                                                                        else if(str_comp(target.pName, "Rules") == 0)
-                                                                                s.m_Rules = o;
                                                                         else if(str_comp(target.pName, "Team") == 0)
                                                                                 s.m_TeamFilter = o;
                                                                         else if(str_comp(target.pName, "Friend") == 0)
@@ -14056,17 +14512,11 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                                 CAimBot &tb = GameClient()->m_AimBot;
                                                                 if(str_comp(target.pName, "Weapon") == 0)
                                                                         tb.m_TriggerBotSelectedWeapon = o;
-                                                                // v1.56.292: Entity Mode is a GUI selection (not
-                                                                // saved) — it also switches the edited block below.
-                                                                else if(str_comp(target.pName, "Entity Mode") == 0)
-                                                                        tb.m_TriggerBotSelectedEntity = o;
-                                                                else
+                                                                 else
                                                                 {
                                                                         auto &s = TbEditSettings(tb);
-                                                                        if(str_comp(target.pName, "Trigger mode") == 0)
-                                                                                s.m_TriggerMode = o;
-                                                                        else if(str_comp(target.pName, "Rules") == 0)
-                                                                                s.m_Rules = o;
+                                                                         if(str_comp(target.pName, "Mode") == 0)
+                                                                                 s.m_TriggerMode = o;
                                                                         else if(str_comp(target.pName, "Team") == 0)
                                                                                 s.m_TeamFilter = o;
                                                                         else if(str_comp(target.pName, "Friend") == 0)
@@ -14194,6 +14644,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         m_DropdownOpen = false;
                                                         return true;
                                                 }
+                                                itemY += itemH + 2.0f;
                                         }
                                         return false;
                                 }
@@ -14640,12 +15091,12 @@ void CClickGui::UpdateColorPopupDrag()
 			const int A = I == 3 ? (int)v : OldA;
 			rgb = ColorRGBA(R / 255.0f, G / 255.0f, B / 255.0f, A / 255.0f);
 		}
-		else if(row.ColorMode == 2) // HSL
-		{
+        else if(row.ColorMode == 2) // HSL
+        {
 			const float H = I == 0 ? v / 255.0f : hsl.h;
 			const float S = I == 1 ? v / 255.0f : hsl.s;
 			const float L = I == 2 ? v / 255.0f : hsl.l;
-			hsl = ColorHSLA(H, S, L, hsl.a);
+			hsl = ColorHSLA(H, S, L, I == 3 ? v / 255.0f : hsl.a);
 			rgb = color_cast<ColorRGBA>(hsl);
 		}
 		else // HSV
@@ -14653,7 +15104,7 @@ void CClickGui::UpdateColorPopupDrag()
 			const float H = I == 0 ? v / 255.0f : hsv.h;
 			const float S = I == 1 ? v / 255.0f : hsv.s;
 			const float V = I == 2 ? v / 255.0f : hsv.v;
-			hsv = ColorHSVA(H, S, V, hsv.a);
+			hsv = ColorHSVA(H, S, V, I == 3 ? v / 255.0f : hsv.a);
 			rgb = color_cast<ColorRGBA>(hsv);
 		}
 	}
@@ -14682,9 +15133,10 @@ void CClickGui::RenderDropdownPopup(float alpha)
         const float animT = std::clamp(m_DropdownAnim, 0.0f, 1.0f);
         const float openT = 1.0f - (1.0f - animT) * (1.0f - animT) * (1.0f - animT);
         auto RenderList = [&](SRow &target, float ddX, float ddY) {
-                const float itemStep = DROPDOWN_H + 2.0f;
-                const float popupH = target.optionCount * itemStep + 4.0f;
                 const float popY = ddY + DROPDOWN_H + 2.0f;
+                float popupH = 4.0f;
+                for(int o = 0; o < target.optionCount; ++o)
+                        popupH += DropdownOptionHeight(target.pOptions[o]) + 2.0f;
                 const float bgH = popupH * openT;
                 DrawRoundedRect(ddX + 4.0f, popY + 4.0f, DROPDOWN_W, bgH, 4.0f,
                         IGraphics::CORNER_ALL,
@@ -14695,30 +15147,39 @@ void CClickGui::RenderDropdownPopup(float alpha)
                 DrawRoundedRect(ddX, popY, DROPDOWN_W, bgH, 4.0f,
                         IGraphics::CORNER_ALL,
                         ColorRGBA(0xff0d0d18, true).WithAlpha(alpha * openT));
+                float itemY = popY + 2.0f;
                 for(int o = 0; o < target.optionCount; ++o)
                 {
-                        const float itemY = popY + 2.0f + o * itemStep;
-                        const float reveal = (popY + bgH - itemY) / DROPDOWN_H;
+                        const float itemH = DropdownOptionHeight(target.pOptions[o]);
+                        const float reveal = (popY + bgH - itemY) / itemH;
                         if(reveal <= 0.0f)
+                        {
+                                itemY += itemH + 2.0f;
                                 continue;
+                        }
                         const float ia = std::clamp(reveal, 0.0f, 1.0f) * openT;
-                        const bool hovered = PointInRect(m_MousePos, ddX, itemY, DROPDOWN_W, DROPDOWN_H);
+                        const bool hovered = PointInRect(m_MousePos, ddX, itemY, DROPDOWN_W, itemH);
                         if(hovered)
                         {
-                                DrawRoundedRect(ddX + 2.0f, itemY, DROPDOWN_W - 4.0f, DROPDOWN_H, 3.0f,
+                                DrawRoundedRect(ddX + 2.0f, itemY, DROPDOWN_W - 4.0f, itemH, 3.0f,
                                         IGraphics::CORNER_ALL,
                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * 0.4f * ia * m_MainOpacity));
                         }
                         if(o == target.valueIdx)
                         {
-                                DrawRoundedRect(ddX + 3.0f, itemY + 6.0f, 2.5f, DROPDOWN_H - 12.0f, 1.0f,
+                                DrawRoundedRect(ddX + 3.0f, itemY + 6.0f, 2.5f, itemH - 12.0f, 1.0f,
                                         IGraphics::CORNER_ALL,
                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * ia * m_MainOpacity));
                         }
                         const ColorRGBA optCol = (o == target.valueIdx)
                                 ? KxColorWithAlpha(m_AccentColorRGBA, alpha * ia * m_MainOpacity)
                                 : ColorRGBA(0xffd8d8e8, true).WithAlpha(alpha * ia);
-                        DrawText(ddX + 10.0f, itemY + 5.0f, 14.0f, target.pOptions[o], optCol);
+                        const std::vector<std::string> vLines = WrapDropdownOption(target.pOptions[o]);
+                        ClipEnableVirtual(ddX + 8.0f, itemY + 2.0f, DROPDOWN_W - 16.0f, itemH - 4.0f);
+                        for(size_t Line = 0; Line < vLines.size(); ++Line)
+                                DrawText(ddX + 10.0f, itemY + 2.0f + (float)Line * 17.0f, 16.0f, vLines[Line].c_str(), optCol);
+                        Graphics()->ClipDisable();
+                        itemY += itemH + 2.0f;
                 }
         };
         // Locate the dropdown box position (mirror HandleDropdownClick traversal).
@@ -14732,7 +15193,8 @@ void CClickGui::RenderDropdownPopup(float alpha)
                 // Conditional visibility: skip hidden rows in Functions panel.
                 if(str_comp(panel.pTitle, "Functions") == 0 && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-		if(str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r))
+		if((str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
+			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
 			continue;
 		if(str_comp(panel.pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
@@ -15159,7 +15621,8 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
                 // Conditional visibility: skip hidden rows in Functions panel.
                 if(str_comp(g_Panels[panelIdx].pTitle, "Functions") == 0 && !FunctionsRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r))
                         continue;
-		if(str_comp(g_Panels[panelIdx].pTitle, "Pathfinder") == 0 && !PfRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r))
+		if((str_comp(g_Panels[panelIdx].pTitle, "Pathfinder") == 0 && !PfRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)) ||
+			(str_comp(g_Panels[panelIdx].pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)))
 			continue;
 		if(str_comp(g_Panels[panelIdx].pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r))
 			continue;
@@ -15677,6 +16140,55 @@ void CClickGui::RenderToolTip(float alpha)
 void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
 {
         const SPanel &panel = g_Panels[panelIdx];
+        const SKxPanelColors Colors(m_PanelBgRGBA);
+        const int ToggleStyle = g_Config.m_KxUiSettingsOn ? std::clamp(g_Config.m_KxUiToggleStyle, 0, 3) : 0;
+        const float ToggleLabelOffset = ToggleStyle == 3 ? CHECK_W * 2.0f + 4.0f : CHECK_W + 4.0f;
+        auto DrawToggleControl = [&](float x, float y, float progress, float a) {
+                progress = std::clamp(progress, 0.0f, 1.0f);
+                if(ToggleStyle == 3)
+                {
+                        const float w = CHECK_W * 2.0f, h = CHECK_W;
+                        const ColorRGBA Main(m_AccentColorRGBA, true);
+                        const ColorRGBA Panel(m_PanelBgRGBA, true);
+                        auto Blend = [](const ColorRGBA &From, const ColorRGBA &To, float Amount, float Alpha) {
+                                return ColorRGBA(From.r + (To.r - From.r) * Amount,
+                                        From.g + (To.g - From.g) * Amount,
+                                        From.b + (To.b - From.b) * Amount, Alpha);
+                        };
+                        const ColorRGBA TrackOff = Blend(Panel, Main, 0.22f, a);
+                        const ColorRGBA TrackOnBase = Blend(Panel, Main, 0.38f, a);
+                        const ColorRGBA TrackOn(TrackOnBase.r + (1.0f - TrackOnBase.r) * 0.10f,
+                                TrackOnBase.g + (1.0f - TrackOnBase.g) * 0.10f,
+                                TrackOnBase.b + (1.0f - TrackOnBase.b) * 0.10f, a);
+                        const ColorRGBA Track(TrackOff.r + (TrackOn.r - TrackOff.r) * progress,
+                                TrackOff.g + (TrackOn.g - TrackOff.g) * progress,
+                                TrackOff.b + (TrackOn.b - TrackOff.b) * progress, a);
+                        DrawRoundedRect(x, y, w, h, 3.0f, IGraphics::CORNER_ALL, Track);
+                        const float knobSize = h - 4.0f;
+                        const float knobX = x + 2.0f + progress * (w - h);
+                        const ColorRGBA KnobOff = Blend(Panel, Main, 0.50f, a);
+                        const ColorRGBA Knob = Blend(KnobOff, Main, progress, a);
+                        DrawRoundedRect(knobX, y + 2.0f, knobSize, knobSize, 3.0f,
+                                IGraphics::CORNER_ALL, Knob);
+                        return;
+                }
+                const ColorRGBA Off = Colors.Toggle(a);
+                const ColorRGBA On = KxColorWithAlpha(m_AccentColorRGBA, a * m_MainOpacity);
+                const ColorRGBA Surface = ToggleStyle == 2
+                        ? ColorRGBA(Off.r + (On.r - Off.r) * progress,
+                                Off.g + (On.g - Off.g) * progress, Off.b + (On.b - Off.b) * progress, a)
+                        : Off;
+                DrawRoundedRect(x, y, CHECK_W, CHECK_W, 3.0f, IGraphics::CORNER_ALL, Surface);
+                if(progress > 0.01f && ToggleStyle < 2)
+                {
+                        const ColorRGBA Mark = ColorRGBA(m_AccentColorRGBA, true).WithAlpha(a * progress);
+                        const IGraphics::CTextureHandle Icon = ToggleStyle == 0 ? m_ToggleCrossIcon : m_ToggleCheckIcon;
+                        DrawKxPanelIcon(Graphics(), Icon, IGraphics::CTextureHandle(),
+                                x + CHECK_W * 0.5f, y + CHECK_W * 0.5f, 20.0f * progress,
+                                Mark, ColorRGBA(0.0f, 0.0f, 0.0f, 0.0f));
+                }
+        };
+        const bool Preset = g_Config.m_KxUiSettingsOn && KxUiThemeActive();
         // v1.56.60: collapse is now animated — use the progress value instead of
         // the boolean. collapseAnim = 0 → fully expanded, 1 → fully collapsed.
         const float collapseAnim = m_aPanelCollapseAnim[panelIdx];
@@ -15700,7 +16212,8 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
                 const SRow &row = panel.pRows[r];
                 if(isFunctionsPanel && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-		if(isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r))
+		if((isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
+			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
 			continue;
 		if(str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
@@ -15805,7 +16318,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 SRow &row = panel.pRows[r];
                                 if(isFunctionsPanel && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                                         continue;
-		if(isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r))
+		if((isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
+			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
 			continue;
 		if(isCodeExecPanel && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
@@ -15922,7 +16436,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 SRow &row = panel.pRows[r];
                 if(isFunctionsPanel && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-                if(isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r))
+                if((isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
+                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
                         continue;
                 if(isCodeExecPanel && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
@@ -16053,36 +16568,46 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 5.0f, IGraphics::CORNER_ALL,
                 ColorRGBA(0xff000000, true).WithAlpha(alpha * 0.15f * m_PanelOpacity));
 
-        // Panel border (1px-ish outline via slightly larger dark rect behind).
-        DrawRoundedRect(px - 1.0f, py - 1.0f, PANEL_WIDTH + 2.0f, panelH + 2.0f,
-                5.0f, IGraphics::CORNER_ALL,
-                ColorRGBA(COL_PANEL_BORDER, true).WithAlpha(alpha * m_PanelOpacity));
-
-        // Panel background (stored ARGB alpha multiplies the UI fade alpha).
-        DrawRoundedRect(px, py, PANEL_WIDTH, panelH,
-                5.0f, IGraphics::CORNER_ALL,
-                KxColorWithAlpha(m_PanelBgRGBA, alpha * m_PanelOpacity));
-
-        // ---- Step 3: header ----
-        // Header is the top HEADER_HEIGHT px; rounded only on top corners so it
-        // blends with the body below.
-        DrawRoundedRect(px, py, PANEL_WIDTH, HEADER_HEIGHT,
-                5.0f, IGraphics::CORNER_T,
-                KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
-
-        // ▼/▶ collapse arrow (left side of header) — ▼ when expanded, ▶ when collapsed.
+        // The body starts below the header, so its alpha never accumulates
+        // underneath the independently translucent title bar.
+        if(visibleBodyHeight > 0.5f)
         {
-                const char *pArrowStr = collapsed ? "\xe2\x96\xb6" /* ▶ */ : "\xe2\x96\xbc" /* ▼ */;
-                DrawText(px + 10.0f, py + 9.0f, 18.0f, pArrowStr,
-                        ColorRGBA(COL_ARROW, true).WithAlpha(alpha));
+                auto BodyColor = KxColorWithAlpha(m_PanelBgRGBA, alpha * m_PanelOpacity);
+                if(Preset && !Colors.m_Light)
+                {
+                        // Preserve the hue and tone of the old preset fill + black
+                        // backdrop as a single tint, without stacking two alphas.
+                        constexpr float OldPresetOpacity = 0.92f;
+                        constexpr float OldBackdrop = OldPresetOpacity * 0.5f;
+                        const float OldBase = Colors.m_Panel.a * OldPresetOpacity * (1.0f - OldBackdrop);
+                        BodyColor = Colors.Shade(OldBase / (OldBase + OldBackdrop), BodyColor.a);
+                }
+                DrawRoundedRect(px, py + HEADER_HEIGHT, PANEL_WIDTH, visibleBodyHeight,
+                        5.0f, IGraphics::CORNER_B, BodyColor);
         }
 
-        // Title centered.
+        // ---- Step 3: header ----
+        DrawRoundedRect(px, py, PANEL_WIDTH, HEADER_HEIGHT,
+                5.0f, IGraphics::CORNER_T,
+                Colors.Header(alpha * m_PanelOpacity));
+
+        // Panel icon on the left; collapse arrow on the right.
         {
+                const ColorRGBA HeaderTextColor = Colors.Text(COL_HEADER_TEXT).WithAlpha(alpha);
+                DrawKxPanelIcon(Graphics(), m_aPanelIcons[panelIdx], m_aPanelIconOutlines[panelIdx],
+                        px + 17.0f, py + HEADER_HEIGHT * 0.5f, 22.0f,
+                        HeaderTextColor.WithMultipliedAlpha(0.90f),
+                        TextRender()->GetTextOutlineColor().WithMultipliedAlpha(alpha));
                 const float titleSize = 18.0f;
-                DrawText(px + PANEL_WIDTH * 0.5f, py + 9.0f, titleSize,
-                        panel.pTitle, ColorRGBA(COL_HEADER_TEXT, true).WithAlpha(alpha),
-                        TEXTALIGN_CENTER);
+                const float maxTitleW = PANEL_WIDTH - 62.0f;
+                const float titleW = TextRender()->TextWidth(titleSize, panel.pTitle);
+                const float fittedTitleSize = titleW > maxTitleW ? titleSize * maxTitleW / titleW : titleSize;
+                DrawText(px + 34.0f, py + 9.0f, fittedTitleSize,
+                        panel.pTitle, HeaderTextColor);
+
+                const char *pArrowStr = collapsed ? "\xe2\x96\xb6" /* ▶ */ : "\xe2\x96\xbc" /* ▼ */;
+                DrawText(px + PANEL_WIDTH - 30.0f, py + 10.0f, 16.0f, pArrowStr,
+                        Colors.Text(COL_ARROW).WithAlpha(alpha));
         }
 
         // ---- Step 4: body (drawn while bodyHeight > 0, i.e. during expand/collapse anim) ----
@@ -16094,11 +16619,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 const float bodyY = py + HEADER_HEIGHT;
                 const float bodyW = PANEL_WIDTH;
 
-                // Subtle sub-list backdrop tint (the HTML has rgba(0,0,0,0.18) under
-                // expandable children; we tint the whole body faintly for visual depth).
-                DrawRoundedRect(bodyX, bodyY, bodyW, visibleBodyHeight,
-                        0.0f, IGraphics::CORNER_NONE,
-                        ColorRGBA(COL_SUB_LIST_BG, true).WithAlpha(alpha * 0.5f * m_PanelOpacity));
+                if(!Preset && !Colors.m_Light)
+                        DrawRoundedRect(bodyX, bodyY, bodyW, visibleBodyHeight,
+                                0.0f, IGraphics::CORNER_NONE,
+                                ColorRGBA(COL_SUB_LIST_BG, true).WithAlpha(alpha * 0.5f * m_PanelOpacity));
 
                 ClipEnableVirtual(bodyX, bodyY, bodyW, visibleBodyHeight);
 
@@ -16131,18 +16655,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // The outline spans the ROW area: bodyX is the panel edge, the
                 // rows start at bodyX + BODY_PADDING (the Yoga root padding).
                 // DrawRoundedOutline is a fixed 1px stroke — a second pass 1px
-                // outward thickens it to ~2px. The color is READ from the Panel
-                // Color (m_PanelBgRGBA): each channel lifted a HALF-STEP toward
-                // white, fully opaque — no alpha of any kind.
+                // outward thickens it to ~2px.
                 const float OLX = BX + BODY_PADDING;
                 const float OLY = ContTop;
                 const float OLW = (PANEL_WIDTH - BODY_PADDING * 2.0f) - 1.0f;
                 const float OLH = (ContBottom + CONT_PAD_B) - ContTop - 1.0f;
-                const unsigned Bg = m_PanelBgRGBA;
-                const auto Lift = [Bg](unsigned Shift) {
-                        return std::min(0xffu, ((Bg >> Shift) & 0xff) + 0x0cu) / 255.0f;
-                };
-                const ColorRGBA OLCol = ColorRGBA(Lift(16), Lift(8), Lift(0), 1.0f);
+                const ColorRGBA OLCol = Colors.Outline(alpha * m_PanelOpacity);
                 DrawRoundedOutline(OLX - 0.5f, OLY - 0.5f, OLW + 1.0f, OLH + 1.0f, CONT_RADIUS + 0.5f, OLCol, true, true);
                 DrawRoundedOutline(OLX + 0.5f, OLY + 0.5f, OLW - 1.0f, OLH - 1.0f, CONT_RADIUS - 0.5f, OLCol, true, true);
                 ContEndIdx = -1;
@@ -16157,7 +16675,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // Conditional visibility: skip hidden rows in Functions panel.
                 if(str_comp(panel.pTitle, "Functions") == 0 && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-	if(str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r))
+	if((str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
+		(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
 		continue;
 	if(str_comp(panel.pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 		continue;
@@ -16195,7 +16714,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const float HlX = InfoLbl ? rx + 40.0f : rx - 2.0f;
                         const float HlW = InfoLbl ? rw - 38.0f : rw + 4.0f;
                         DrawRoundedRect(HlX, ry - 1.0f, HlW, rh + 2.0f, 3.0f,
-                                IGraphics::CORNER_ALL, ColorRGBA(1.0f, 1.0f, 1.0f, alpha * 0.06f));
+                                IGraphics::CORNER_ALL, Colors.Hover(alpha * 0.06f));
                 }
 
                 // v1.56.289: record the hovered top-level row for the ToolTip
@@ -16234,8 +16753,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
 
                 // Common text color: brighter when "on".
                 const ColorRGBA rowTextCol = row.on
-                        ? ColorRGBA(COL_ROW_TEXT_ON, true)
-                        : ColorRGBA(COL_ROW_TEXT, true);
+                        ? Colors.Text(COL_ROW_TEXT_ON)
+                        : Colors.Text(COL_ROW_TEXT);
                 const ColorRGBA textCol = rowTextCol.WithAlpha(alpha);
 
                 // v6.15: shared sparkline drawing for Graph rows and the Info
@@ -16244,7 +16763,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 const size_t GraphWantPts = (size_t)std::max(10, row.GraphPoints);
                 const float GraphH = 20.0f; // graph height (name takes the rest)
                 auto DrawGraph = [&](float x, float w, KxGraphSeries *pSeries, const char *pName) {
-                        const ColorRGBA GraphTextCol = ColorRGBA(0xffb8b8c8, true).WithAlpha(alpha);
+                        const ColorRGBA GraphTextCol = Colors.Text(0xffb8b8c8, true).WithAlpha(alpha);
                         const float GutterW = 20.0f; // Y-labels gutter on the left
                         const float Gx = x + 4.0f + GutterW;
                         const float Gw = w - 8.0f - GutterW;
@@ -16380,14 +16899,18 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 const float zx = rx + aX[z];
                                 const float zw = aW[z];
                                 const ColorRGBA cText = Child.on
-                                        ? ColorRGBA(COL_ROW_TEXT_ON, true).WithAlpha(alpha)
-                                        : ColorRGBA(0xffb0b0d0, true).WithAlpha(alpha);
+                                        ? Colors.Text(COL_ROW_TEXT_ON).WithAlpha(alpha)
+                                        : Colors.Text(0xffb0b0d0).WithAlpha(alpha);
                                 switch(Child.type)
                                 {
                                 case ERowType::Button:
                                 {
-                                        const ColorRGBA ZoneCol = aAccent[aIdx[z]] ? KxColorWithAlpha(m_AccentColorRGBA, alpha)
-                                                : aCol[aIdx[z]].WithAlpha(alpha);
+                                        const bool ForceMainColor = g_Config.m_KxUiSettingsOn &&
+                                                g_Config.m_KxUiForceMainColor;
+                                        const ColorRGBA ZoneCol = ForceMainColor
+                                                ? KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity)
+                                                : aAccent[aIdx[z]] ? KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity)
+                                                : aCol[aIdx[z]].WithAlpha(alpha * m_MainOpacity);
                                         DrawRoundedRect(zx, ry + 2.0f, zw, rh - 4.0f, 4.0f,
                                                 IGraphics::CORNER_ALL, ZoneCol);
                                         float FontSize = 13.0f;
@@ -16409,16 +16932,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         // Same checkbox style as a real Toggle row,
                                         // squeezed into the zone.
                                         const float cbY = ry + (rh - CHECK_W) * 0.5f;
-                                        DrawRoundedRect(zx + 1.0f, cbY, CHECK_W, CHECK_W, 3.0f,
-                                                IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                        if(Child.on)
-                                                DrawText(zx + 1.0f + CHECK_W * 0.5f, cbY - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                        DrawText(zx + 1.0f + CHECK_W + 4.0f, cbY + 3.0f, 17.0f, Child.pName, cText);
+                                        DrawToggleControl(zx + 1.0f, cbY, Child.m_AnimToggle, alpha);
+                                        DrawText(zx + 1.0f + ToggleLabelOffset, cbY + 3.0f, 17.0f, Child.pName, cText);
                                         break;
                                 }
                                 case ERowType::Slider:
+                                case ERowType::RangeSlider:
                                 {
                                         // Same layout/geometry as a real Slider row,
                                         // squeezed into the zone (click + drag derive
@@ -16441,25 +16960,39 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 else
                                                         str_format(vbuf, sizeof(vbuf), "%.*f", Dec, Shown);
                                         }
+                                        if(Child.type == ERowType::RangeSlider)
+                                                str_format(vbuf, sizeof(vbuf), "%d-%d%s", (int)Shown,
+                                                        (int)(Child.min + roundf((Child.value2 - Child.min) / Child.step) * Child.step),
+                                                        Child.pSuffix ? Child.pSuffix : "");
                                         const char *pVText = Child.pValueLabel ? Child.pValueLabel : vbuf;
                                         const float vw = TextRender()->TextWidth(17.0f, pVText) + 10.0f;
                                         const float vx = zx + zw - vw - 2.0f;
                                         DrawRoundedRect(vx, ry + 1.0f, vw, 18.0f, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_VALUE_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_VALUE_BG, 0.86f).WithAlpha(alpha));
                                         DrawText(vx + 6.0f, ry + 2.0f, 17.0f, pVText, cText);
                                         const float trx = zx + 2.0f;
                                         const float trY = ry + rh - SLIDER_TRACK_H - 4.0f;
                                         const float trW = zw - 4.0f;
                                         DrawRoundedRect(trx, trY, trW, SLIDER_TRACK_H, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_SLIDER_TRACK, true).WithAlpha(alpha));
+                                                Colors.Control(COL_SLIDER_TRACK, 0.76f).WithAlpha(alpha));
                                         float pct = 0.0f;
                                         if(Child.max > Child.min)
                                                 pct = (Shown - Child.min) / (Child.max - Child.min);
                                         pct = std::clamp(pct, 0.0f, 1.0f);
-                                        const float thX = trx + trW * pct;
-                                        const float thY = trY + SLIDER_TRACK_H * 0.5f;
+                                         const float thX = trx + trW * pct;
+                                         const float thY = trY + SLIDER_TRACK_H * 0.5f;
+                                         if(Child.type == ERowType::RangeSlider)
+                                         {
+                                                 const float UpperPct = std::clamp((Child.value2 - Child.min) / (Child.max - Child.min), 0.0f, 1.0f);
+                                                 DrawRoundedRect(trx + trW * pct, trY, trW * (UpperPct - pct), SLIDER_TRACK_H, 2.0f,
+                                                         IGraphics::CORNER_ALL, KxColorWithAlpha(m_AccentColorRGBA, alpha * 0.35f * m_MainOpacity));
+                                                 const float upperX = trx + trW * UpperPct;
+                                                 DrawRoundedRect(upperX - SLIDER_THUMB_W * 0.5f, thY - SLIDER_THUMB_H * 0.5f,
+                                                         SLIDER_THUMB_W, SLIDER_THUMB_H, 3.0f, IGraphics::CORNER_ALL,
+                                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
+                                         }
                                         DrawRoundedRect(thX - SLIDER_THUMB_W * 0.5f, thY - SLIDER_THUMB_H * 0.5f,
                                                 SLIDER_THUMB_W, SLIDER_THUMB_H, 3.0f, IGraphics::CORNER_ALL,
                                                 KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
@@ -16475,13 +17008,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         if(Child.type == ERowType::ToggleInput)
                                         {
                                                 const float cbY = ry + (rh - CHECK_W) * 0.5f;
-                                                DrawRoundedRect(zx + 1.0f, cbY, CHECK_W, CHECK_W, 3.0f,
-                                                        IGraphics::CORNER_ALL,
-                                                        ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                                if(Child.on)
-                                                        DrawText(zx + 1.0f + CHECK_W * 0.5f, cbY - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                                ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                                tx = zx + 1.0f + CHECK_W + 4.0f;
+                                                DrawToggleControl(zx + 1.0f, cbY, Child.m_AnimToggle, alpha);
+                                                tx = zx + 1.0f + ToggleLabelOffset;
                                         }
                                         DrawText(tx, ry + 5.0f, 17.0f, Child.pName, cText);
                                         const float iw = zw / 2.0f;
@@ -16498,10 +17026,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 (SRow *)GetEditingInputRowPtr() == &Child;
                                         DrawRoundedRect(ix, iy, iw, ih, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                                         DrawRoundedRect(ix - 1.0f, iy - 1.0f, iw + 2.0f, ih + 2.0f, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                                         const char *pT;
                                         ColorRGBA ic;
                                         if(editingChild)
@@ -16514,7 +17042,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 pT = (Child.m_aInputBuf[0]) ? Child.m_aInputBuf : Child.pPlaceholder;
                                                 ic = (Child.m_aInputBuf[0])
                                                         ? cText
-                                                        : ColorRGBA(0xff8a8aa8, true).WithAlpha(alpha);
+                                                        : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
                                         }
                                         float ScrollOff = 0.0f;
                                         if(editingChild)
@@ -16548,20 +17076,15 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         if(Child.type == ERowType::ToggleDropdown)
                                         {
                                                 const float cbY = ry + (rh - CHECK_W) * 0.5f;
-                                                DrawRoundedRect(zx + 1.0f, cbY, CHECK_W, CHECK_W, 3.0f,
-                                                        IGraphics::CORNER_ALL,
-                                                        ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                                if(Child.on)
-                                                        DrawText(zx + 1.0f + CHECK_W * 0.5f, cbY - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                                ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                                tx = zx + 1.0f + CHECK_W + 4.0f;
+                                                DrawToggleControl(zx + 1.0f, cbY, Child.m_AnimToggle, alpha);
+                                                tx = zx + 1.0f + ToggleLabelOffset;
                                         }
                                         DrawText(tx, ry + 5.0f, 17.0f, Child.pName, cText);
                                         const float ddX = zx + zw - DROPDOWN_W - 2.0f;
                                         const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
                                         DrawRoundedRect(ddX, ddY, DROPDOWN_W, DROPDOWN_H, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                                         const char *pVal = (Child.optionCount > 0 && Child.valueIdx >= 0 && Child.valueIdx < Child.optionCount)
                                                 ? Child.pOptions[Child.valueIdx]
                                                 : "";
@@ -16580,7 +17103,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
                                         DrawRoundedRect(swX - 1.0f, swY - 1.0f, COLOR_SW_W + 2.0f, COLOR_SW_H + 2.0f, 4.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                                         DrawRoundedRect(swX, swY, COLOR_SW_W, COLOR_SW_H, 4.0f,
                                                 IGraphics::CORNER_ALL,
                                                 ColorRGBA(Swatch, true).WithMultipliedAlpha(alpha * m_MainOpacity));
@@ -16596,33 +17119,21 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 {
                 case ERowType::Toggle:
                 {
-                        // [✕ or empty] [name]
-                        DrawRoundedRect(rx + 1.0f, ry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                        if(row.on)
-                                DrawText(rx + 1.0f + CHECK_W * 0.5f, ry + 3.0f - 2.0f, 24.0f, "\xe2\x9c\x95" /* ✕ */,
-                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                        DrawText(rx + CHECK_W + 4.0f, ry + 5.0f, 18.0f, row.pName, textCol);
+                        DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
+                        DrawText(rx + ToggleLabelOffset, ry + 5.0f, 18.0f, row.pName, textCol);
                         break;
                 }
                 case ERowType::ToggleDropdown:
                 {
-                        // [✕ or empty] [name] [select box]
-                        DrawRoundedRect(rx + 1.0f, ry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                        if(row.on)
-                                DrawText(rx + 1.0f + CHECK_W * 0.5f, ry + 3.0f - 2.0f, 24.0f, "\xe2\x9c\x95",
-                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                        DrawText(rx + CHECK_W + 4.0f, ry + 5.0f, 18.0f, row.pName, textCol);
+                        DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
+                        DrawText(rx + ToggleLabelOffset, ry + 5.0f, 18.0f, row.pName, textCol);
 
                         // Dropdown box on the right.
                         const float ddX = rx + rw - DROPDOWN_W - 2.0f;
                         const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
                         DrawRoundedRect(ddX, ddY, DROPDOWN_W, DROPDOWN_H, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                         const char *pVal = (row.optionCount > 0 && row.valueIdx >= 0 && row.valueIdx < row.optionCount)
                                 ? row.pOptions[row.valueIdx]
                                 : "";
@@ -16630,6 +17141,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         break;
                 }
                 case ERowType::Slider:
+                case ERowType::RangeSlider:
                 {
                         // Top: [name]              [value]
                         // Bottom: [track with thumb at value%]
@@ -16654,13 +17166,15 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 else
                                         str_format(valBuf, sizeof(valBuf), "%.*f", StepDec, ShownVal);
                         }
+                        if(row.type == ERowType::RangeSlider)
+                                str_format(valBuf, sizeof(valBuf), "%d-%d%s", (int)ShownVal, (int)(row.min + roundf((row.value2 - row.min) / row.step) * row.step), row.pSuffix ? row.pSuffix : "");
                         const char *pValueText = row.pValueLabel ? row.pValueLabel : valBuf;
                         const float valW = TextRender()->TextWidth(17.0f, pValueText) + 10.0f;
                         const float valX = rx + rw - valW - 2.0f;
                         const float valY = ry + 1.0f;
                         DrawRoundedRect(valX, valY, valW, 18.0f, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_VALUE_BG, true).WithAlpha(alpha));
+                                Colors.Control(COL_VALUE_BG, 0.86f).WithAlpha(alpha));
                         DrawText(valX + 6.0f, valY + 3.0f, 17.0f, pValueText, textCol);
 
                         // Track.
@@ -16669,7 +17183,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const float trackW = rw - 4.0f;
                         DrawRoundedRect(trackX, trackY, trackW, SLIDER_TRACK_H, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_SLIDER_TRACK, true).WithAlpha(alpha));
+                                Colors.Control(COL_SLIDER_TRACK, 0.76f).WithAlpha(alpha));
 
                         // Thumb at the value position.
                         float pct = 0.0f;
@@ -16678,6 +17192,16 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         pct = std::clamp(pct, 0.0f, 1.0f);
                         const float thumbX = trackX + trackW * pct;
                         const float thumbY = trackY + SLIDER_TRACK_H * 0.5f;
+                        if(row.type == ERowType::RangeSlider)
+                        {
+                                const float UpperPct = std::clamp((row.value2 - row.min) / (row.max - row.min), 0.0f, 1.0f);
+                                DrawRoundedRect(trackX + trackW * pct, trackY, trackW * (UpperPct - pct), SLIDER_TRACK_H, 2.0f,
+                                        IGraphics::CORNER_ALL, KxColorWithAlpha(m_AccentColorRGBA, alpha * 0.35f * m_MainOpacity));
+                                const float upperX = trackX + trackW * UpperPct;
+                                DrawRoundedRect(upperX - SLIDER_THUMB_W * 0.5f, thumbY - SLIDER_THUMB_H * 0.5f,
+                                        SLIDER_THUMB_W, SLIDER_THUMB_H, 3.0f, IGraphics::CORNER_ALL,
+                                        KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
+                        }
                         DrawRoundedRect(thumbX - SLIDER_THUMB_W * 0.5f, thumbY - SLIDER_THUMB_H * 0.5f,
                                 SLIDER_THUMB_W, SLIDER_THUMB_H, 3.0f, IGraphics::CORNER_ALL,
                                 KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
@@ -16699,10 +17223,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const bool editingThis = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild < 0);
                         DrawRoundedRect(inX, inY, inW, inH, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                         DrawRoundedRect(inX - 1.0f, inY - 1.0f, inW + 2.0f, inH + 2.0f, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                         // Lazy-init the row's mutable buffer.
                         if(!row.m_InputInitialized)
                         {
@@ -16723,7 +17247,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 pText = (row.m_aInputBuf[0]) ? row.m_aInputBuf : row.pPlaceholder;
                                 inCol = (row.m_aInputBuf[0])
                                         ? textCol
-                                        : ColorRGBA(0xff8a8aa8, true).WithAlpha(alpha);
+                                        : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
                         }
                         // Horizontal scroll: keep the caret inside the field.
                         float ScrollOff = 0.0f;
@@ -16785,13 +17309,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 }
                 case ERowType::ToggleInput: // v1.56.282: [✕] [name] [input box]
                 {
-                        DrawRoundedRect(rx + 1.0f, ry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                        if(row.on)
-                                DrawText(rx + 1.0f + CHECK_W * 0.5f, ry + 3.0f - 2.0f, 24.0f, "\xe2\x9c\x95",
-                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                        DrawText(rx + CHECK_W + 4.0f, ry + 5.0f, 17.0f, row.pName, textCol);
+                        DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
+                        DrawText(rx + ToggleLabelOffset, ry + 5.0f, 17.0f, row.pName, textCol);
 
                         const float inW = rw / 2.0f;
                         const float inX = rx + rw - inW - 2.0f;
@@ -16800,10 +17319,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const bool editingThis = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild < 0);
                         DrawRoundedRect(inX, inY, inW, inH, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                         DrawRoundedRect(inX - 1.0f, inY - 1.0f, inW + 2.0f, inH + 2.0f, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                         if(!row.m_InputInitialized)
                         {
                                 if(row.pInputValue)
@@ -16820,7 +17339,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         else
                         {
                                 pText = (row.m_aInputBuf[0]) ? row.m_aInputBuf : row.pPlaceholder;
-                                inCol = (row.m_aInputBuf[0]) ? textCol : ColorRGBA(0xff8a8aa8, true).WithAlpha(alpha);
+                                inCol = (row.m_aInputBuf[0]) ? textCol : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
                         }
                         float ScrollOff = 0.0f;
                         if(editingThis)
@@ -16871,7 +17390,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
                         DrawRoundedRect(ddX, ddY, DROPDOWN_W, DROPDOWN_H, 2.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                         const char *pVal = (row.optionCount > 0 && row.valueIdx >= 0 && row.valueIdx < row.optionCount)
                                 ? row.pOptions[row.valueIdx]
                                 : "";
@@ -16894,7 +17413,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
                         DrawRoundedRect(swX - 1.0f, swY - 1.0f, COLOR_SW_W + 2.0f, COLOR_SW_H + 2.0f, 4.0f,
                                 IGraphics::CORNER_ALL,
-                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                         DrawRoundedRect(swX, swY, COLOR_SW_W, COLOR_SW_H, 4.0f,
                                 IGraphics::CORNER_ALL,
                                 ColorRGBA(Swatch, true).WithMultipliedAlpha(alpha * m_MainOpacity));
@@ -16907,23 +17426,16 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         // checkbox — the row only opens/closes.
                         const bool VisualRow = IsVisualExpandableName(row.pName, &panel);
                         if(!VisualRow)
-                        {
-                                DrawRoundedRect(rx + 1.0f, ry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                        IGraphics::CORNER_ALL,
-                                        ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                if(row.on)
-                                        DrawText(rx + 1.0f + CHECK_W * 0.5f, ry + 3.0f - 2.0f, 24.0f, "\xe2\x9c\x95",
-                                                ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                        }
+                                DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
                         // Visual expandables have no checkbox — their text starts
                         // at the same column as the checkbox of toggle rows.
-                        DrawText(rx + (VisualRow ? 1.0f : CHECK_W + 4.0f), ry + 5.0f, 18.0f, row.pName,
-                                row.on ? ColorRGBA(COL_ROW_TEXT_ON, true).WithAlpha(alpha) : textCol);
+                        DrawText(rx + (VisualRow ? 1.0f : ToggleLabelOffset), ry + 5.0f, 18.0f, row.pName,
+                                row.on ? Colors.Text(COL_ROW_TEXT_ON).WithAlpha(alpha) : textCol);
                         // Arrow on the right (▶ collapsed, ▼ expanded).
                         const char *pArrow = row.expanded ? "\xe2\x96\xbc" : "\xe2\x96\xb6";
                         const ColorRGBA arrowCol = row.expanded
-                                ? ColorRGBA(0xffb8b8e8, true).WithAlpha(alpha)
-                                : ColorRGBA(COL_EXPAND_ARROW, true).WithAlpha(alpha);
+                                ? Colors.Text(0xffb8b8e8).WithAlpha(alpha)
+                                : Colors.Text(COL_EXPAND_ARROW, true).WithAlpha(alpha);
                         DrawText(rx + rw - ARROW_W - 2.0f, ry + 5.0f, 14.0f, pArrow, arrowCol);
                         break;
                 }
@@ -17023,6 +17535,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         ? ColorRGBA(0xffc43d3d, true).WithAlpha(alpha)
                                         : ColorRGBA(0xff3da35a, true).WithAlpha(alpha);
                         // Button background (full row width, centered).
+                        if(g_Config.m_KxUiSettingsOn && g_Config.m_KxUiForceMainColor)
+                                btnCol = KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity);
                         DrawRoundedRect(rx + 2.0f, ry + 2.0f, rw - 4.0f, rh - 4.0f, 4.0f,
                                 IGraphics::CORNER_ALL, btnCol);
                         // Centered label.
@@ -17093,7 +17607,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         {
                                 DrawText(rx + 4.0f + IconShift, LabelY, 16.0f, Line.c_str(),
                                         WarnLabel ? ColorRGBA(0xffc43d3d, true).WithAlpha(alpha)
-                                                  : ColorRGBA(0xffb8b8c8, true).WithAlpha(alpha));
+                                                  : Colors.Text(0xffb8b8c8, true).WithAlpha(alpha));
                                 LabelY += 17.0f;
                         }
                         break;
@@ -17105,7 +17619,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         // member (ContGroupClose). With an active search filter
                         // the group is suspended — plain label row.
                         DrawText(rx + 4.0f, ry + (ContainerGroupsActive() ? CONT_PAD_T : 0.0f) + 2.0f, 16.0f, row.pName,
-                                ColorRGBA(0xffb8b8c8, true).WithAlpha(alpha));
+                                Colors.Text(0xffb8b8c8, true).WithAlpha(alpha));
                         break;
                 }
                 case ERowType::Graph:
@@ -17265,13 +17779,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 const float cbW = (TintContMember ? rw : bodyW) - SUB_LIST_INDENT + 4.0f;
                                 const float cbH = childBlockBottom - childBlockTop;
                                 DrawRoundedRect(cbX, childBlockTop, cbW, cbH, 0.0f, IGraphics::CORNER_NONE,
-                                        ColorRGBA(COL_SUB_LIST_BG, true).WithAlpha(alpha * 0.6f * m_PanelOpacity));
+                                        Colors.Children(alpha * m_PanelOpacity));
                                 const float stripeX = rx + 1.0f + CHECK_W * 0.5f - 1.0f;
                                 const float stripeY = childBlockTop;
                                 const float stripeH = childBlockBottom - childBlockTop;
                                 if(stripeH > 0.5f)
                                         DrawRoundedRect(stripeX, stripeY, 2.0f, stripeH, 0.0f, IGraphics::CORNER_NONE,
-                                                ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha));
+                                                Colors.Text(COL_CHECK_ON).WithAlpha(alpha));
                         }
 
                         for(int c = 0; c < row.childCount; ++c)
@@ -17350,22 +17864,18 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 }
 
                                 const ColorRGBA cText = child.on
-                                        ? ColorRGBA(COL_ROW_TEXT_ON, true).WithAlpha(alpha)
-                                        : ColorRGBA(0xffb0b0d0, true).WithAlpha(alpha);
+                                        ? Colors.Text(COL_ROW_TEXT_ON).WithAlpha(alpha)
+                                        : Colors.Text(0xffb0b0d0).WithAlpha(alpha);
 
                                 // v1.56.118: per-child bg removed (merged block drawn above).
                                 switch(child.type)
                                 {
                                 case ERowType::Toggle:
-                                        DrawRoundedRect(crx + 1.0f, cry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                                IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                        if(child.on)
-                                                DrawText(crx + 1.0f + CHECK_W * 0.5f, cry + 3.0f - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                        DrawText(crx + CHECK_W + 4.0f, cry + 5.0f, 17.0f, child.pName, cText);
+                                        DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
+                                        DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
                                         break;
                                 case ERowType::Slider:
+                                case ERowType::RangeSlider:
                                 {
                                         DrawText(crx + 2.0f, cry + 5.0f, 17.0f, child.pName, cText);
                                         // v1.56.284: stepped value + step-derived decimals.
@@ -17386,19 +17896,23 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 else
                                                         str_format(vbuf, sizeof(vbuf), "%.*f", cDec, cShown);
                                         }
+                                        if(child.type == ERowType::RangeSlider)
+                                                str_format(vbuf, sizeof(vbuf), "%d-%d%s", (int)cShown,
+                                                        (int)(child.min + roundf((child.value2 - child.min) / child.step) * child.step),
+                                                        child.pSuffix ? child.pSuffix : "");
                                         const char *pVText = child.pValueLabel ? child.pValueLabel : vbuf;
                                         const float vw = TextRender()->TextWidth(17.0f, pVText) + 10.0f;
                                         const float vx = crx + crw - vw - 2.0f;
                                         DrawRoundedRect(vx, cry + 1.0f, vw, 18.0f, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_VALUE_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_VALUE_BG, 0.86f).WithAlpha(alpha));
                                         DrawText(vx + 6.0f, cry + 2.0f, 17.0f, pVText, cText);
                                         const float trx = crx + 2.0f;
                                         const float trY = cry + crh - SLIDER_TRACK_H - 4.0f;
                                         const float trW = crw - 4.0f;
                                         DrawRoundedRect(trx, trY, trW, SLIDER_TRACK_H, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_SLIDER_TRACK, true).WithAlpha(alpha));
+                                                Colors.Control(COL_SLIDER_TRACK, 0.76f).WithAlpha(alpha));
                                         // v1.56.284: thumb at the snapped (step) position.
                                         float cpct = 0.0f;
                                         if(child.max > child.min)
@@ -17406,6 +17920,16 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         cpct = std::clamp(cpct, 0.0f, 1.0f);
                                         const float thX = trx + trW * cpct;
                                         const float thY = trY + SLIDER_TRACK_H * 0.5f;
+                                        if(child.type == ERowType::RangeSlider)
+                                        {
+                                                const float UpperPct = std::clamp((child.value2 - child.min) / (child.max - child.min), 0.0f, 1.0f);
+                                                DrawRoundedRect(trx + trW * cpct, trY, trW * (UpperPct - cpct), SLIDER_TRACK_H, 2.0f,
+                                                        IGraphics::CORNER_ALL, KxColorWithAlpha(m_AccentColorRGBA, alpha * 0.35f * m_MainOpacity));
+                                                const float upperX = trx + trW * UpperPct;
+                                                DrawRoundedRect(upperX - SLIDER_THUMB_W * 0.5f, thY - SLIDER_THUMB_H * 0.5f,
+                                                        SLIDER_THUMB_W, SLIDER_THUMB_H, 3.0f, IGraphics::CORNER_ALL,
+                                                        KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
+                                        }
                                         DrawRoundedRect(thX - SLIDER_THUMB_W * 0.5f, thY - SLIDER_THUMB_H * 0.5f,
                                                 SLIDER_THUMB_W, SLIDER_THUMB_H, 3.0f, IGraphics::CORNER_ALL,
                                                 KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
@@ -17429,10 +17953,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         const bool editingChild = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild == c);
                                         DrawRoundedRect(ix, iy, iw, ih, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                                         DrawRoundedRect(ix - 1.0f, iy - 1.0f, iw + 2.0f, ih + 2.0f, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                                         const char *pT;
                                         ColorRGBA ic;
                                         if(editingChild)
@@ -17445,7 +17969,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 pT = (child.m_aInputBuf[0]) ? child.m_aInputBuf : child.pPlaceholder;
                                                 ic = (child.m_aInputBuf[0])
                                                         ? cText
-                                                        : ColorRGBA(0xff8a8aa8, true).WithAlpha(alpha);
+                                                        : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
                                         }
                                         if(editingChild && m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
                                         {
@@ -17507,13 +18031,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 }
                                 case ERowType::ToggleInput: // v1.56.282: [✕] [name] [input box]
                                 {
-                                        DrawRoundedRect(crx + 1.0f, cry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                                IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                        if(child.on)
-                                                DrawText(crx + 1.0f + CHECK_W * 0.5f, cry + 3.0f - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                        DrawText(crx + CHECK_W + 4.0f, cry + 5.0f, 17.0f, child.pName, cText);
+                                        DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
+                                        DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
 
                                         const float iw = crw / 2.0f;
                                         const float ix = crx + crw - iw - 2.0f;
@@ -17528,10 +18047,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         const bool editingChild = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild == c);
                                         DrawRoundedRect(ix, iy, iw, ih, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                                         DrawRoundedRect(ix - 1.0f, iy - 1.0f, iw + 2.0f, ih + 2.0f, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                                         const char *pT;
                                         ColorRGBA ic;
                                         if(editingChild)
@@ -17542,7 +18061,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         else
                                         {
                                                 pT = (child.m_aInputBuf[0]) ? child.m_aInputBuf : child.pPlaceholder;
-                                                ic = (child.m_aInputBuf[0]) ? cText : ColorRGBA(0xff8a8aa8, true).WithAlpha(alpha);
+                                                ic = (child.m_aInputBuf[0]) ? cText : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
                                         }
                                         if(editingChild && m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
                                         {
@@ -17606,23 +18125,16 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 case ERowType::ToggleDropdown:
                                 {
                                         if(child.type == ERowType::ToggleDropdown)
-                                        {
-                                                DrawRoundedRect(crx + 1.0f, cry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                                        IGraphics::CORNER_ALL,
-                                                        ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                                if(child.on)
-                                                        DrawText(crx + 1.0f + CHECK_W * 0.5f, cry + 3.0f - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                                                                ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                        }
+                                                DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
                                         if(child.type == ERowType::ToggleDropdown)
-                                                DrawText(crx + CHECK_W + 4.0f, cry + 5.0f, 17.0f, child.pName, cText);
+                                                DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
                                         else
                                                 DrawText(crx + 2.0f, cry + 5.0f, 17.0f, child.pName, cText);
                                         const float ddx = crx + crw - DROPDOWN_W - 2.0f;
                                         const float ddy = cry + (crh - DROPDOWN_H) * 0.5f;
                                         DrawRoundedRect(ddx, ddy, DROPDOWN_W, DROPDOWN_H, 2.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BG, true).WithAlpha(alpha));
+                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
                                         const char *pV = (child.optionCount > 0 && child.valueIdx >= 0 && child.valueIdx < child.optionCount)
                                                 ? child.pOptions[child.valueIdx]
                                                 : "";
@@ -17641,7 +18153,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
                                         DrawRoundedRect(cswX - 1.0f, cswY - 1.0f, COLOR_SW_W + 2.0f, COLOR_SW_H + 2.0f, 4.0f,
                                                 IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * 0.5f));
+                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
                                         DrawRoundedRect(cswX, cswY, COLOR_SW_W, COLOR_SW_H, 4.0f,
                                                 IGraphics::CORNER_ALL,
                                                 ColorRGBA(CSwatch, true).WithMultipliedAlpha(alpha * m_MainOpacity));
@@ -17649,13 +18161,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 }
                                 case ERowType::Expandable:
                                         // Nested expandables not in the data model; render as a plain toggle.
-                                        DrawRoundedRect(crx + 1.0f, cry + 3.0f, CHECK_W, CHECK_W, 3.0f,
-                                                IGraphics::CORNER_ALL,
-                                                ColorRGBA(COL_CHECK_SQUARE, true).WithAlpha(alpha));
-                                        if(child.on)
-                                                DrawText(crx + 1.0f + CHECK_W * 0.5f, cry + 3.0f - 2.0f, 22.0f, "\xe2\x9c\x95",
-                                                                                        ColorRGBA(COL_CHECK_ON, true).WithAlpha(alpha), TEXTALIGN_CENTER);
-                                        DrawText(crx + CHECK_W + 4.0f, cry + 5.0f, 17.0f, child.pName, cText);
+                                        DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
+                                        DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
                                         break;
                                 case ERowType::Button:
                                 {
@@ -17708,6 +18215,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 btnCol = GameClient()->m_Tas.SpawnerLoopActive()
                                                         ? ColorRGBA(0xffc43d3d, true).WithAlpha(alpha)
                                                         : ColorRGBA(0xff3da35a, true).WithAlpha(alpha);
+                                        if(g_Config.m_KxUiSettingsOn && g_Config.m_KxUiForceMainColor)
+                                                btnCol = KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity);
                                         DrawRoundedRect(crx + 2.0f, cry + 2.0f, crw - 4.0f, crh - 4.0f, 4.0f,
                                                 IGraphics::CORNER_ALL, btnCol);
                                         const float labelW = TextRender()->TextWidth(15.0f, pLabel);
@@ -17753,7 +18262,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         str_append(s_aHashLine, " ...", sizeof(s_aHashLine));
                                                 }
                                                 DrawText(crx + 4.0f, cry + 2.0f, 15.0f, s_aHashLine,
-                                                        ColorRGBA(0xffb8b8c8, true).WithAlpha(alpha));
+                                                        Colors.Text(0xffb8b8c8, true).WithAlpha(alpha));
                                                 break;
                                         }
                                         // v1.56.258: Label child — non-interactive text.
@@ -17764,7 +18273,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         for(const std::string &Line : vLines)
                                         {
                                                 DrawText(crx + 4.0f, LabelY, 15.0f, Line.c_str(),
-                                                        ColorRGBA(0xffb8b8c8, true).WithAlpha(alpha));
+                                                        Colors.Text(0xffb8b8c8, true).WithAlpha(alpha));
                                                 LabelY += 17.0f;
                                         }
                                         break;
@@ -17806,6 +18315,14 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
 		ContGroupClose(bodyX, true);
 		Graphics()->ClipDisable();
 		} // end if(!collapsed)
+
+        // Two rounded strokes, matching Container outlines in both color and
+        // thickness. Draw last so body fills and clipped rows cannot cover it.
+        const ColorRGBA PanelOutline = Colors.Outline(alpha * m_PanelOpacity);
+        DrawRoundedOutline(px - 0.5f, py - 0.5f, PANEL_WIDTH + 1.0f, panelH + 1.0f,
+                5.5f, PanelOutline, true, true);
+        DrawRoundedOutline(px + 0.5f, py + 0.5f, PANEL_WIDTH - 1.0f, panelH - 1.0f,
+                4.5f, PanelOutline, true, true);
 
         // v1.56.72: do NOT free bodyRoot here — the Yoga tree is now cached in
         // m_aLayoutCache[panelIdx].pRoot and reused across frames. It is freed

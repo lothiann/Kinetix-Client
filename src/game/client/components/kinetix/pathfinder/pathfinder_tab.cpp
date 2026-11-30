@@ -30,12 +30,16 @@ void CBotNet::PfClearSearchState()
 	m_PfLocalID = -1;
 	m_PfThreadResult.store(-1);
 	PfNodeStoreReset();
-	std::vector<KxPfOpenEnt>().swap(m_PfAOpen);
-	std::vector<KxPfOpenEnt>().swap(m_PfABeamReserve);
-	m_PfABestG.Clear();
-	std::unordered_map<uint64_t, PfHookCell>().swap(m_PfAHookCells);
-	std::vector<uint64_t>().swap(m_PfAHookCellOrder);
-	m_PfAHookCellOrderHead = 0;
+	std::vector<KxPfOpenEnt>().swap(m_PfSearch.m_Open);
+	std::vector<KxPfOpenEnt>().swap(m_PfSearch.m_BeamReserve);
+	std::vector<KxPfOpenEnt>().swap(m_PfSearch.m_OpenBackup);
+	m_PfSearch.m_BestG.Clear();
+	m_PfSearch.m_GreedyG.Clear();
+	m_PfSearch.m_Greedy = false;
+	m_PfSearch.m_GreedyTried = false;
+	std::unordered_map<uint64_t, PfHookCell>().swap(m_PfSearch.m_HookCells);
+	std::vector<uint64_t>().swap(m_PfSearch.m_HookCellOrder);
+	m_PfSearch.m_HookCellOrderHead = 0;
 	m_PfVBranchCache.clear();
 	m_PfVBranchBuilt = 0;
 	m_PfARefined = false;
@@ -1426,11 +1430,9 @@ bool CBotNet::PfSpectateUpdateCamera(vec2 &outCamPos)
 //
 // Thread-safety contract: ALL shared RT variables (m_RtPfInputs /
 // m_RtPfPath / m_RtPfHookSegs / m_RtPfPlayIdx / the reproduced history)
-// are written ONLY by the main thread — UpdateRtPathfinder commits the
-// chunks the worker generated and advances the cursor; ApplyRtPfRealInput
-// only reads. The worker writes exactly one thing: the m_RtPfOut* mailbox
-// (guarded by m_RtPfDataMutex). m_RtPfRebuildPending + payload: main
-// writes, worker consumes, under mutex.
+// are written only by the main thread. ApplyRtPfRealInput advances the
+// cursor once per sent tick. The worker and main thread transfer inputs
+// through the mailbox and track buffer occupancy under m_RtPfDataMutex.
 // =========================================================
 
 // Join the worker + free the sim world. Main thread only.
@@ -1504,7 +1506,27 @@ void CBotNet::RtPfAfterEditorChange()
 void CBotNet::RtPfResetRun()
 {
 	// join any previous worker first — after this point we own all RT state
-	RtPfThreadStop();
+	RtPfStop();
+	m_RtPfRunMode = pf_clamp(g_Config.m_KxRtPfMode, 0, 3);
+	m_RtPfBufferLimit = g_Config.m_KxRtPfFutureLimit ? pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 300) : 0;
+	m_RtPfAStar.Run.Algorithm = pf_clamp(g_Config.m_KxRtPfAlgorithm, 0, 3);
+	m_RtPfAStar.Run.Effort = pf_clamp(g_Config.m_KxRtPfEffort, 0, 6);
+	m_RtPfAStar.Run.BeamWidth = g_Config.m_KxRtPfBeamWidth;
+	m_RtPfAStar.Run.Weight = g_Config.m_KxRtPfAStarWeight;
+	m_RtPfAStar.Run.NodeBudget = g_Config.m_KxRtPfNodeBudget;
+	static const int s_aRtRheaPopulation[] = {12, 12, 24, 48, 96, 128};
+	static const int s_aRtRheaGenerations[] = {5, 5, 10, 10, 10, 15};
+	m_RtPfAStar.Run.RheaPopulation = m_RtPfAStar.Run.Effort == 6 ?
+		g_Config.m_KxRtPfPopulation : s_aRtRheaPopulation[m_RtPfAStar.Run.Effort];
+	m_RtPfAStar.Run.RheaGenerations = m_RtPfAStar.Run.Effort == 6 ?
+		g_Config.m_KxRtPfRheaGenerations : s_aRtRheaGenerations[m_RtPfAStar.Run.Effort];
+	static const int s_aRtMctsIters[] = {300, 300, 600, 1200, 2400, 4800};
+	m_RtPfAStar.Run.MctsIters = s_aRtMctsIters[pf_clamp(m_RtPfAStar.Run.Effort, 0, 5)];
+	m_RtPfAStar.Run.HookAngles = m_RtPfAStar.Run.Effort >= 2 ? 32 : 24;
+	m_RtPfAStar.Run.FreezeSupport = m_RtPfAStar.Run.Effort == 6 && g_Config.m_KxRtPfFreezeSupport;
+	m_RtPfAStar.Run.pCancel = &m_RtPfThreadCancel;
+	m_RtPfAStar.Run.pRebuildPending = &m_RtPfRebuildPending;
+	m_RtPfAStar.Run.WholeFinishTile = true;
 
 	CGameClient *pGame = GameClient();
 	if(!pGame || !pGame->m_Snap.m_pLocalInfo)
@@ -1534,15 +1556,60 @@ void CBotNet::RtPfResetRun()
 
 	RtPfEnsureEditorGrids();
 	RtPfComputeFlowField();
-	if(RtPfActiveFinishTiles().empty())
+	if(m_RtPfRunMode == 0 && RtPfActiveFinishTiles().empty())
+	{
 		dbg_msg("rtpathfinder", "RtPfResetRun: no finish tiles (paint custom finish tiles or play a map with finish)");
+		return;
+	}
 
 	// snapshot the predicted world for the worker thread
-	if(m_RtPfBaseWorld)
-		delete m_RtPfBaseWorld;
-	m_RtPfBaseWorld = new CGameWorld();
-	m_RtPfBaseWorld->CopyWorld(&pGame->m_PredictedWorld);
+	if(m_RtPfAStar.Run.Algorithm > 3)
+	{
+		m_RtPfBaseWorld = new CGameWorld();
+		m_RtPfBaseWorld->CopyWorldIsolated(&pGame->m_PredictedWorld);
+	}
 	m_RtPfLocalID = LocalID;
+	m_RtPfAStar.BaseWorld = std::make_unique<CGameWorld>();
+	m_RtPfAStar.BaseWorld->CopyWorldIsolated(&pGame->m_PredictedWorld);
+	m_RtPfAStar.Run.pSearch = &m_RtPfAStar.Search;
+	m_RtPfAStar.Run.pBaseWorld = m_RtPfAStar.BaseWorld.get();
+	m_RtPfAStar.Run.ppOwnedSimWorld = &m_RtPfAStar.SimWorld;
+	m_RtPfAStar.Run.LocalID = LocalID;
+	m_RtPfAStar.Run.pGoalTiles = &m_RtPfAStar.GoalTiles;
+	m_RtPfAStar.GoalTiles = RtPfActiveFinishTiles();
+	m_RtPfAStar.FlowField.clear();
+	if(m_RtPfFlowField && m_MapWidth > 0 && m_MapHeight > 0)
+		m_RtPfAStar.FlowField.assign(m_RtPfFlowField, m_RtPfFlowField + (size_t)m_MapWidth * m_MapHeight);
+	m_RtPfAStar.ForbiddenGrid.clear();
+	m_RtPfAStar.CustomFinishGrid.clear();
+	if(m_pRtForbiddenGrid && m_MapWidth > 0 && m_MapHeight > 0)
+		m_RtPfAStar.ForbiddenGrid.assign(m_pRtForbiddenGrid, m_pRtForbiddenGrid + (size_t)m_MapWidth * m_MapHeight);
+	if(m_pRtCustomFinishGrid && m_MapWidth > 0 && m_MapHeight > 0)
+		m_RtPfAStar.CustomFinishGrid.assign(m_pRtCustomFinishGrid, m_pRtCustomFinishGrid + (size_t)m_MapWidth * m_MapHeight);
+	m_RtPfAStar.Run.pFlowField = m_RtPfAStar.FlowField.empty() ? nullptr : m_RtPfAStar.FlowField.data();
+	m_RtPfAStar.Run.pForbiddenGrid = m_RtPfAStar.ForbiddenGrid.empty() ? nullptr : m_RtPfAStar.ForbiddenGrid.data();
+	// A non-null custom-finish grid suppresses native TILE_FINISH checks in
+	// simulation. Only pass it when custom finish tiles are actually active.
+	m_RtPfAStar.Run.pCustomFinishGrid =
+		m_RtPfAStar.CustomFinishGrid.empty() || m_RtPfCustomFinishTiles.empty() ?
+			nullptr : m_RtPfAStar.CustomFinishGrid.data();
+	m_RtPfAStar.Run.MapWidth = m_MapWidth;
+	m_RtPfAStar.Run.MapHeight = m_MapHeight;
+	m_RtPfAStar.Run.pExpandCount = &m_RtPfAStar.ExpandCount;
+	m_RtPfAStar.Run.pBestH = &m_RtPfAStar.BestH;
+	m_RtPfAStar.Run.pRootH = &m_RtPfAStar.RootH;
+	m_RtPfAStar.Run.pDataMutex = &m_RtPfAStar.DataMutex;
+	m_RtPfAStar.Run.FastSim = 1;
+	m_RtPfAStar.Run.ChunkSize = pf_clamp(g_Config.m_KxRtPfChunk, 1, 32);
+	m_RtPfAStar.Run.PolishPasses = pf_clamp(g_Config.m_KxRtPfPolish, 0, 8);
+	// Live during-search preview: the worker draws the path to its best open
+	// node into the RT mailbox (same visual feedback as the Pathfinder tab).
+	m_RtPfAStar.Run.pPreviewPath = &m_RtPfPreviewPath;
+	m_RtPfAStar.Run.pPreviewMutex = &m_RtPfDataMutex;
+	// Live planning: the worker publishes playable prefixes from its best open
+	// node straight into the plan, so the tee moves while the search runs.
+	m_RtPfAStar.Run.LivePrefix = true;
+	m_RtPfAStar.Run.pOwner = this;
 
 	// reset the plan + history on the MAIN thread and post the run's root to
 	// the worker (the worker never touches shared RT variables — it only
@@ -1557,6 +1624,7 @@ void CBotNet::RtPfResetRun()
 		m_RtPfOutSegs.clear();
 		m_RtPfOutValid = false;
 		m_RtPfOutTruncateTo = -1;
+		m_RtPfPreviewPath.clear();
 		const CCharacterCore &Core = pChar->GetCore();
 		m_RtPfPath.push_back(Core.m_Pos); // path[0] = plan root
 		m_RtPfRebuildCore.Pos = Core.m_Pos;
@@ -1568,7 +1636,41 @@ void CBotNet::RtPfResetRun()
 		m_RtPfRebuildCore.Jumped = Core.m_Jumped;
 		m_RtPfRebuildCore.JumpedTotal = Core.m_JumpedTotal;
 		m_RtPfRebuildFreeze = pChar->m_FreezeTime;
+		const int Mode = m_RtPfRunMode;
+		m_RtPfTargetValid = Mode == 0;
+		m_RtPfTargetPoint = Core.m_Pos;
+		if(Mode == 1)
+		{
+			m_RtPfTargetPoint = pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy];
+			m_RtPfTargetValid = true;
+		}
+		else if(Mode == 3)
+		{
+			m_RtPfTargetPoint = pGame->m_Camera.m_Center;
+			m_RtPfTargetValid = true;
+			m_RtPfFreeCamLastCheck = time_get();
+		}
+		else if(Mode == 2)
+		{
+			const int WantId = g_Config.m_KxRtPfTargetId;
+			if(WantId >= 0 && WantId < MAX_CLIENTS && WantId != LocalID &&
+				pGame->m_Snap.m_aCharacters[WantId].m_Active)
+			{
+				m_RtPfTargetPoint = pGame->m_aClients[WantId].m_Predicted.m_Pos;
+				m_RtPfTargetValid = true;
+			}
+		}
+		m_RtPfAStar.Run.RootCore = m_RtPfRebuildCore;
+		m_RtPfAStar.Run.RootFreeze = m_RtPfRebuildFreeze;
+		m_RtPfAStar.Run.RootJumpedTotal = m_RtPfRebuildCore.JumpedTotal;
+		m_RtPfAStar.Run.TargetPoint = m_RtPfTargetPoint;
+		m_RtPfAStar.Run.TargetValid = Mode != 0 && m_RtPfTargetValid;
+		m_RtPfAStar.Run.GoalRadius = Mode == 1 ? 16.0f :
+			((Mode == 2 || Mode == 3) ? (float)g_Config.m_KxRtPfStandRadius : 0.0f);
 		m_RtPfAnchorTick = Client()->PredGameTick(g_Config.m_ClDummy);
+		m_RtPfAStar.Run.SimStartTick = m_RtPfAnchorTick;
+		m_RtPfAnchorPosted = true;
+		m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 		m_RtPfRebuildPending.store(true);
 		m_RtPfPlayIdx = 0;
 	}
@@ -1576,12 +1678,14 @@ void CBotNet::RtPfResetRun()
 	m_RtPfPassedHookSegs.clear();
 	m_RtPfPrevHookState = 0;
 	m_RtPfLastProcessedTick = -1;
+	m_RtPfLastInputTick = -1;
 	m_RtPfReady = false;
 
 	// start the worker
 	m_RtPfThreadCancel.store(false);
 	m_RtPfThreadRunning.store(true);
 	m_RtPfThread = std::thread(&CBotNet::RtPfThreadWorker, this);
+	m_RtPfState = 1;
 
 	const char *pRtFlowStatus = "unavailable";
 	if(m_RtPfFlowField)
@@ -1592,13 +1696,17 @@ void CBotNet::RtPfResetRun()
 	}
 	dbg_msg("rtpathfinder", "RtPfResetRun: start=(%.0f,%.0f) finishes=%d flow=%s future=%s(%d)",
 		pChar->GetCore().m_Pos.x, pChar->GetCore().m_Pos.y,
-		(int)RtPfActiveFinishTiles().size(), pRtFlowStatus, g_Config.m_KxRtPfFutureLimit ? "limited" : "unlimited", pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 150));
+		(int)RtPfActiveFinishTiles().size(), pRtFlowStatus, g_Config.m_KxRtPfFutureLimit ? "limited" : "unlimited", pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 300));
 }
 
 // Stop: kill the worker and clear all RT state (no FINISHED state — back to IDLE).
 void CBotNet::RtPfStop()
 {
 	RtPfThreadStop();
+	PfNodeStoreReset(m_RtPfAStar.Search);
+	m_RtPfAStar.SimWorld.reset();
+	m_RtPfAStar.BaseWorld.reset();
+	m_RtPfAStar.Run.GoalIdx = -1;
 	if(m_RtPfBaseWorld)
 	{
 		delete m_RtPfBaseWorld;
@@ -1614,37 +1722,125 @@ void CBotNet::RtPfStop()
 		m_RtPfOutPath.clear();
 		m_RtPfOutSegs.clear();
 		m_RtPfPlayIdx = 0;
+		m_RtPfAnchorPosted = false;
+		m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 		m_RtPfRebuildPending.store(false);
 		m_RtPfOutValid = false;
 		m_RtPfOutTruncateTo = -1;
+		m_RtPfPreviewPath.clear();
 	}
 	m_RtPfPassedPath.clear();
 	m_RtPfPassedHookSegs.clear();
 	m_RtPfReady = false;
 	m_RtPfState = 0;
+	m_RtPfAStar.Run.pSimWorld = nullptr;
+	m_RtPfAStar.Run.pBaseWorld = nullptr;
+	m_RtPfAStar.Run.pPreviewPath = nullptr;
+	m_RtPfAStar.Run.pPreviewMutex = nullptr;
+	m_RtPfAStar.Run.LivePrefix = false;
+	m_RtPfAStar.Run.pOwner = nullptr;
+	m_RtPfAStar.Run.pFlowField = nullptr;
+	m_RtPfAStar.Run.pForbiddenGrid = nullptr;
+	m_RtPfAStar.Run.pCustomFinishGrid = nullptr;
+	m_RtPfAStar.Run.pGoalTiles = nullptr;
+}
+
+// The worker has already reserved buffer space for these playable inputs.
+void CBotNet::RtPfCommitSearchOutput()
+{
+	if(!m_RtPfOutValid || m_RtPfRebuildPending.load(std::memory_order_relaxed))
+		return;
+	// The verified plan replaces the unplayed tail the live prefix left
+	// behind: shrink back to the requested tick (never below played ones)
+	// before appending.
+	if(m_RtPfOutTruncateTo >= 0)
+	{
+		// The tee advanced past the verified plan's first tick while the
+		// worker was publishing: the branches cannot be aligned any more.
+		// Drop this plan and let the run re-anchor at the live tee.
+		if(m_RtPfPlayIdx > m_RtPfOutTruncateTo)
+		{
+			m_RtPfOutInputs.clear();
+			m_RtPfOutPath.clear();
+			m_RtPfOutSegs.clear();
+			m_RtPfOutValid = false;
+			m_RtPfOutTruncateTo = -1;
+			return;
+		}
+		const int Keep = pf_clamp(m_RtPfOutTruncateTo, m_RtPfPlayIdx, (int)m_RtPfInputs.size());
+		m_RtPfOutTruncateTo = -1;
+		if(Keep < (int)m_RtPfInputs.size())
+		{
+			m_RtPfInputs.resize(Keep);
+			if((int)m_RtPfPath.size() > Keep + 1)
+				m_RtPfPath.resize(Keep + 1);
+			for(int i = (int)m_RtPfHookSegs.size() - 1; i >= 0; i--)
+				if(m_RtPfHookSegs[i].tick >= Keep)
+					m_RtPfHookSegs.erase(m_RtPfHookSegs.begin() + i);
+		}
+	}
+	const int Begin = (int)m_RtPfInputs.size();
+	m_RtPfInputs.insert(m_RtPfInputs.end(), m_RtPfOutInputs.begin(), m_RtPfOutInputs.end());
+	m_RtPfPath.insert(m_RtPfPath.end(), m_RtPfOutPath.begin(), m_RtPfOutPath.end());
+	for(const RtPfHookSeg &Seg : m_RtPfOutSegs)
+		m_RtPfHookSegs.push_back({Seg.teePos, Seg.hookPos, Begin + Seg.tick});
+	m_RtPfOutInputs.clear();
+	m_RtPfOutPath.clear();
+	m_RtPfOutSegs.clear();
+	m_RtPfOutValid = false;
+}
+
+bool CBotNet::RtPfMatchesAnchor(CCharacter &Character) const
+{
+	return RtPfMatchesState(Character, m_RtPfRebuildCore, m_RtPfRebuildFreeze);
+}
+
+bool CBotNet::RtPfMatchesState(CCharacter &Character, const PfAState &Anchor, int Freeze)
+{
+	const CCharacterCore &Core = Character.GetCore();
+	return distance(Core.m_Pos, Anchor.Pos) <= 1.0f &&
+		distance(Core.m_Vel, Anchor.Vel) <= 0.5f &&
+		Core.m_HookState == Anchor.HookState &&
+		((Core.m_HookState != HOOK_GRABBED && Core.m_HookState != HOOK_FLYING) ||
+			(distance(Core.m_HookPos, Anchor.HookPos) <= 1.0f &&
+				distance(Core.m_HookDir, Anchor.HookDir) <= 0.01f &&
+				Core.m_HookTick == Anchor.HookTick)) &&
+		Core.m_Jumped == Anchor.Jumped &&
+		Core.m_JumpedTotal == Anchor.JumpedTotal &&
+		Character.m_FreezeTime == Freeze;
 }
 
 // Per-tick MAIN-THREAD update — the only place any shared RT variable is
 // written (the worker only generates path data): commit the chunk the worker
 // produced, record the reproduced history, run the Reconstruct deviation
-// check and advance the plan cursor. Runs once per PREDICTED tick — the same
+// check. Runs once per PREDICTED tick — the same
 // clock SendInput fires on (the snapshot-driven GameTick advances only when
 // a snapshot is applied and skips every second predicted tick).
 void CBotNet::UpdateRtPathfinder()
 {
 	if(m_RtPfState != 1)
 		return;
-	if(!m_MapGridLoaded)
-		LoadMapGrid();
+	// The worker owns its map data. OnMapLoad stops it; an unrelated
+	// invalidation of the shared grid must not reload it every frame.
+	if(!m_RtPfThreadRunning.load())
+	{
+		RtPfStop();
+		return;
+	}
 	CGameClient *pGame = GameClient();
 	if(!pGame || !pGame->m_Snap.m_pLocalInfo)
+	{
+		RtPfStop();
 		return;
+	}
 
 	// commit the ticks the worker generated — the only place the plan grows;
 	// runs every frame so the worker never stalls on the mailbox
 	{
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		if(m_RtPfOutValid)
+		if(m_RtPfAStar.Run.Algorithm <= 3)
+			RtPfCommitSearchOutput();
+		else if(m_RtPfOutValid)
 		{
 			m_RtPfOutValid = false;
 			// worker backtracked: shrink the plan back to the rollback point and
@@ -1681,29 +1877,103 @@ void CBotNet::UpdateRtPathfinder()
 		return;
 	m_RtPfLastProcessedTick = Tick;
 
-	CCharacter *pChar = pGame->m_PredictedWorld.GetCharacterById(pGame->m_Snap.m_LocalClientId);
-	if(!pChar)
+	const int LocalID = pGame->m_Snap.m_LocalClientId;
+	const int BufferLimit = g_Config.m_KxRtPfFutureLimit ? pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 300) : 0;
+	if(LocalID != m_RtPfLocalID || m_RtPfRunMode != g_Config.m_KxRtPfMode ||
+		m_RtPfBufferLimit != BufferLimit ||
+		((m_RtPfRunMode == 2 || m_RtPfRunMode == 3) && m_RtPfAStar.Run.GoalRadius != (float)g_Config.m_KxRtPfStandRadius))
+	{
+		RtPfResetRun();
 		return;
+	}
+	CCharacter *pChar = pGame->m_PredictedWorld.GetCharacterById(LocalID);
+	if(!pChar)
+	{
+		RtPfStop();
+		return;
+	}
 	const CCharacterCore &Core = pChar->GetCore();
+	bool FreeCamTargetChanged = false;
+	bool PointTargetChanged = false;
+	const int TargetMode = m_RtPfRunMode;
+	vec2 CurrentTarget = Core.m_Pos;
+	bool TargetValid = TargetMode == 0;
+	if(TargetMode == 1)
+	{
+		CurrentTarget = pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy];
+		TargetValid = true;
+	}
+	else if(TargetMode == 3)
+	{
+		CurrentTarget = pGame->m_Camera.m_Center;
+		const int64_t Now = time_get();
+		if(Now - m_RtPfFreeCamLastCheck >= time_freq() / 10)
+		{
+			m_RtPfFreeCamLastCheck = Now;
+			std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
+			if(distance(CurrentTarget, m_RtPfTargetPoint) >= 64.0f)
+			{
+				m_RtPfTargetPoint = CurrentTarget;
+				FreeCamTargetChanged = true;
+			}
+		}
+		TargetValid = true;
+	}
+	else if(TargetMode == 2)
+	{
+		const int WantId = g_Config.m_KxRtPfTargetId;
+		if(WantId >= 0 && WantId < MAX_CLIENTS && WantId != pGame->m_Snap.m_LocalClientId &&
+			pGame->m_Snap.m_aCharacters[WantId].m_Active)
+		{
+			CurrentTarget = pGame->m_aClients[WantId].m_Predicted.m_Pos;
+			TargetValid = true;
+		}
+	}
+	if(TargetMode != 3)
+	{
+		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
+		const float ReplanDistance = TargetMode == 2 ?
+			std::max(32.0f, (float)g_Config.m_KxRtPfStandRadius * 0.5f) : 32.0f;
+		PointTargetChanged = TargetMode != 0 && (m_RtPfTargetValid != TargetValid ||
+			(TargetValid && distance(CurrentTarget, m_RtPfTargetPoint) >= ReplanDistance));
+		if(PointTargetChanged)
+			m_RtPfTargetPoint = CurrentTarget;
+		m_RtPfTargetValid = TargetValid;
+	}
+	if(TargetMode == 3)
+	{
+		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
+		m_RtPfTargetValid = TargetValid;
+	}
 
 	// ── Finish: the live tee reached a finish tile — the run is complete.
-	if(RtPfIsAtFinishPos(Core.m_Pos))
+	if(TargetMode == 0 && RtPfIsAtFinishPos(Core.m_Pos))
 	{
 		dbg_msg("rtpathfinder", "finish reached — run complete");
 		RtPfStop();
 		return;
 	}
 
-	// ── (Re)anchoring: playback is resumed by ApplyRtPfRealInput the moment
-	// a plan tick generated from the PREVIOUS tick's state is available (the
-	// anchor-tick freshness check there — a plan rooted any earlier is stale).
-	// Until then the input hook feeds the tee BRAKE inputs (deterministic
-	// standstill, no player drift) and this re-posts the live state as the
-	// plan root every tick, so the fresh plan always starts exactly where
-	// the tee is. No position alignment, no buffering wait.
+	// ── Keep one search alive per root while braking. Reposting the root every
+	// predicted tick would continually reset A*/Beam before it can finish.
+	// If a completed plan's root no longer matches the live state, the block
+	// below posts one fresh root; otherwise playback can start from that plan.
 	if(!m_RtPfReady)
 	{
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
+		const bool TargetChanged = FreeCamTargetChanged || PointTargetChanged;
+		const bool SearchDone = m_RtPfSearchDone.load(std::memory_order_relaxed);
+		const bool SettledSinceAnchor = m_RtPfAnchorPosted && Core.m_HookState == HOOK_IDLE &&
+			length(Core.m_Vel) <= 0.125f && pChar->m_FreezeTime == 0 &&
+			(m_RtPfRebuildCore.HookState != HOOK_IDLE || length(m_RtPfRebuildCore.Vel) > 0.5f || m_RtPfRebuildFreeze > 0);
+		if(m_RtPfAnchorPosted && (!m_RtPfInputs.empty() || TargetChanged || SearchDone || SettledSinceAnchor))
+		{
+			if(!TargetChanged && RtPfMatchesAnchor(*pChar))
+				return;
+			m_RtPfAnchorPosted = false;
+		}
+		if(m_RtPfAnchorPosted)
+			return;
 		m_RtPfInputs.clear();
 		m_RtPfPath.clear();
 		m_RtPfHookSegs.clear();
@@ -1712,8 +1982,10 @@ void CBotNet::UpdateRtPathfinder()
 		m_RtPfOutSegs.clear();
 		m_RtPfOutValid = false;
 		m_RtPfOutTruncateTo = -1;
+		m_RtPfPreviewPath.clear();
 		m_RtPfPath.push_back(Core.m_Pos);
 		m_RtPfPlayIdx = 0;
+		m_RtPfLastInputTick = -1;
 		m_RtPfRebuildCore.Pos = Core.m_Pos;
 		m_RtPfRebuildCore.Vel = Core.m_Vel;
 		m_RtPfRebuildCore.HookState = Core.m_HookState;
@@ -1724,15 +1996,9 @@ void CBotNet::UpdateRtPathfinder()
 		m_RtPfRebuildCore.JumpedTotal = Core.m_JumpedTotal;
 		m_RtPfRebuildFreeze = pChar->m_FreezeTime;
 		m_RtPfAnchorTick = Tick;
+		m_RtPfAnchorPosted = true;
+		m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 		m_RtPfRebuildPending.store(true);
-		return;
-	}
-
-	// bookkeeping for the plan input of THIS tick (the input hook only READS
-	// inputs[m_RtPfPlayIdx] — the cursor is advanced here)
-	if(m_RtPfPlayIdx >= (int)m_RtPfInputs.size())
-	{
-		m_RtPfReady = false; // plan exhausted mid-run — brake + re-anchor
 		return;
 	}
 
@@ -1746,11 +2012,14 @@ void CBotNet::UpdateRtPathfinder()
 	// Reconstruct: planned position after this tick vs the real one — clear
 	// the plan and post the live state as the new root; the worker refills it
 	// and the input hook resumes playback in sync (anchor-freshness check).
-	if(g_Config.m_KxRtPfReconstruct &&
-		m_RtPfPlayIdx + 1 < (int)m_RtPfPath.size() &&
-		distance(Core.m_Pos, m_RtPfPath[m_RtPfPlayIdx + 1]) >= (float)g_Config.m_KxRtPfTrigger)
+	if((FreeCamTargetChanged || PointTargetChanged || (m_RtPfLastInputTick == Tick && g_Config.m_KxRtPfReconstruct &&
+		m_RtPfLastInputIdx + 1 < (int)m_RtPfPath.size() &&
+		distance(Core.m_Pos, m_RtPfPath[m_RtPfLastInputIdx + 1]) >= (float)g_Config.m_KxRtPfTrigger)))
 	{
-		dbg_msg("rtpathfinder", "reconstruct: deviation >= %d — re-anchoring from the live position", g_Config.m_KxRtPfTrigger);
+		if(FreeCamTargetChanged || PointTargetChanged)
+			dbg_msg("rtpathfinder", "point target moved — rebuilding the future path");
+		else
+			dbg_msg("rtpathfinder", "reconstruct: deviation >= %d — re-anchoring from the live position", g_Config.m_KxRtPfTrigger);
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
 			m_RtPfInputs.clear();
 			m_RtPfPath.clear();
@@ -1760,39 +2029,36 @@ void CBotNet::UpdateRtPathfinder()
 			m_RtPfOutSegs.clear();
 			m_RtPfPath.push_back(Core.m_Pos);
 			m_RtPfPlayIdx = 0;
+			m_RtPfLastInputTick = -1;
 			m_RtPfOutValid = false;
 			m_RtPfOutTruncateTo = -1;
+			m_RtPfPreviewPath.clear();
 			m_RtPfReady = false; // brake + re-anchor; the hook resumes on a fresh plan
+			m_RtPfAnchorPosted = true;
+			m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 			m_RtPfAnchorTick = Tick;
-		m_RtPfRebuildCore.Pos = Core.m_Pos;
-		m_RtPfRebuildCore.Vel = Core.m_Vel;
-		m_RtPfRebuildCore.HookState = Core.m_HookState;
-		m_RtPfRebuildCore.HookPos = Core.m_HookPos;
-		m_RtPfRebuildCore.HookDir = Core.m_HookDir;
-		m_RtPfRebuildCore.HookTick = Core.m_HookTick;
-		m_RtPfRebuildCore.Jumped = Core.m_Jumped;
-		m_RtPfRebuildCore.JumpedTotal = Core.m_JumpedTotal;
-		m_RtPfRebuildFreeze = pChar->m_FreezeTime;
-		m_RtPfRebuildPending.store(true);
+			m_RtPfRebuildCore.Pos = Core.m_Pos;
+			m_RtPfRebuildCore.Vel = Core.m_Vel;
+			m_RtPfRebuildCore.HookState = Core.m_HookState;
+			m_RtPfRebuildCore.HookPos = Core.m_HookPos;
+			m_RtPfRebuildCore.HookDir = Core.m_HookDir;
+			m_RtPfRebuildCore.HookTick = Core.m_HookTick;
+			m_RtPfRebuildCore.Jumped = Core.m_Jumped;
+			m_RtPfRebuildCore.JumpedTotal = Core.m_JumpedTotal;
+			m_RtPfRebuildFreeze = pChar->m_FreezeTime;
+			m_RtPfRebuildPending.store(true);
 		return; // cursor stays at 0 — the fresh plan starts at the live position
 	}
-	m_RtPfPlayIdx++;
 }
 
-// Live playback: apply the planned input of the CURRENT tick to the real
-// player. Called from CControls::SnapInput for every sent input (the engine
-// force-sends while a run is active). While the plan is being (re)anchored
-// (!m_RtPfReady) this feeds BRAKE inputs — a deterministic standstill the
-// worker re-anchors from every tick — and resumes the moment a tick built
-// from the PREVIOUS tick's state is available (anchor-freshness check; a
-// stale plan gets re-anchored by UpdateRtPathfinder instead of replaying
-// out of sync). Fresh worker ticks are pulled straight from the mailbox so
-// the resume never waits for the next UpdateRtPathfinder commit.
+// Apply the current plan input. While searching, release the movement keys
+// and resume only if prediction still matches the root of the solved route.
 bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 {
 	if(m_RtPfState != 1 || !pInput)
 		return false;
-	if(GameClient()->m_Tas.IsRealPlaying())
+	CGameClient *pGame = GameClient();
+	if(pGame->m_Tas.IsRealPlaying() || pGame->m_Snap.m_LocalClientId != m_RtPfLocalID)
 		return false; // TAS real replay owns the input
 
 	const int Tick = Client()->PredGameTick(g_Config.m_ClDummy);
@@ -1801,7 +2067,9 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 	// pull freshly generated ticks straight from the worker mailbox — the
 	// UpdateRtPathfinder commit may not have run since the worker published
 	// and the resume must not wait for it
-	if(m_RtPfPlayIdx >= (int)m_RtPfInputs.size() && m_RtPfOutTruncateTo < 0 &&
+	if(m_RtPfAStar.Run.Algorithm <= 3)
+		RtPfCommitSearchOutput();
+	else if(m_RtPfPlayIdx >= (int)m_RtPfInputs.size() && m_RtPfOutTruncateTo < 0 &&
 		!m_RtPfOutInputs.empty() && !m_RtPfRebuildPending.load(std::memory_order_relaxed))
 	{
 		const int Base = (int)m_RtPfInputs.size();
@@ -1815,25 +2083,65 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 		m_RtPfOutValid = false;
 	}
 
-	const CNetObj_PlayerInput *pSrc = nullptr;
+	int InputIdx = -1;
 	if(m_RtPfReady)
 	{
-		if(m_RtPfPlayIdx >= 0 && m_RtPfPlayIdx < (int)m_RtPfInputs.size())
-			pSrc = &m_RtPfInputs[m_RtPfPlayIdx];
-		else
-			m_RtPfReady = false; // plan exhausted mid-run — brake + re-anchor
+		InputIdx = Tick == m_RtPfLastInputTick ? m_RtPfLastInputIdx : m_RtPfPlayIdx;
+		if(InputIdx < 0 || InputIdx >= (int)m_RtPfInputs.size())
+		{
+			InputIdx = -1;
+			// The search is still filling the plan: hold the last planned
+			// input so the tee keeps moving instead of stopping and losing
+			// the whole plan. Once the search is done the plan is truly
+			// exhausted and the run re-anchors at the live tee.
+			if(!m_RtPfSearchDone.load(std::memory_order_relaxed) && !m_RtPfInputs.empty())
+			{
+				const CNetObj_PlayerInput *pLast = &m_RtPfInputs.back();
+				pInput->m_Direction = pLast->m_Direction;
+				pInput->m_Jump = pLast->m_Jump;
+				pInput->m_Hook = pLast->m_Hook;
+				pInput->m_Fire = 0;
+				pInput->m_TargetX = pLast->m_TargetX;
+				pInput->m_TargetY = pLast->m_TargetY;
+				return true;
+			}
+			// Keep an in-flight refill if a neutral tick won't move its
+			// root. Otherwise the next update must anchor at the live tee.
+			CCharacter *pChar = pGame->m_PredictedWorld.GetCharacterById(m_RtPfLocalID);
+			const bool CanWait = pChar && !m_RtPfSearchDone.load(std::memory_order_relaxed) &&
+				pChar->GetCore().m_HookState == HOOK_IDLE && length(pChar->GetCore().m_Vel) <= 0.125f &&
+				pChar->m_FreezeTime == 0;
+			if(!CanWait)
+			{
+				m_RtPfReady = false;
+				m_RtPfAnchorPosted = false;
+			}
+		}
 	}
 	else if(m_RtPfPlayIdx == 0 && (int)m_RtPfInputs.size() > 0 &&
-		Tick == m_RtPfAnchorTick + 1 && !m_RtPfRebuildPending.load(std::memory_order_relaxed))
+		!m_RtPfRebuildPending.load(std::memory_order_relaxed))
 	{
-		// fresh plan: rooted at the state of the PREVIOUS tick, so its first
-		// input belongs to THIS tick — start playback exactly in sync
-		m_RtPfReady = true;
-		pSrc = &m_RtPfInputs[0];
+		CCharacter *pChar = pGame->m_PredictedWorld.GetCharacterById(m_RtPfLocalID);
+		if(pChar && RtPfMatchesAnchor(*pChar))
+		{
+			// A completed search can outlive one predicted tick. If braking
+			// kept the root state unchanged, its first planned input is still
+			// valid; otherwise UpdateRtPathfinder posts a fresh root.
+			m_RtPfReady = true;
+			m_RtPfAnchorPosted = false;
+			InputIdx = 0;
+		}
 	}
 
-	if(pSrc)
+	if(InputIdx >= 0)
 	{
+		const CNetObj_PlayerInput *pSrc = &m_RtPfInputs[InputIdx];
+		if(Tick != m_RtPfLastInputTick)
+		{
+			m_RtPfPlayIdx = InputIdx + 1;
+		}
+		m_RtPfLastInputTick = Tick;
+		m_RtPfLastInputIdx = InputIdx;
 		pInput->m_Direction = pSrc->m_Direction;
 		pInput->m_Jump = pSrc->m_Jump;
 		pInput->m_Hook = pSrc->m_Hook;
@@ -1850,6 +2158,81 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 	pInput->m_Fire = 0;
 	pInput->m_TargetX = 0;
 	pInput->m_TargetY = -1; // aim up, avoid the (0,0) target
+	return true;
+}
+
+bool CBotNet::RtPfFakeAimOffset(vec2 *pOffset)
+{
+	if(!pOffset || m_RtPfState != 1 || !m_RtPfReady)
+		return false;
+	std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+	const int Idx = m_RtPfLastInputIdx;
+	if(m_RtPfLastInputTick != Client()->PredGameTick(g_Config.m_ClDummy))
+		return false;
+	if(Idx < 0 || Idx >= (int)m_RtPfInputs.size())
+		return false;
+
+	const int Speed = pf_clamp(g_Config.m_KxFakeAimSpeed, 1, 100);
+	constexpr float AimDistance = 200.0f;
+	const CNetObj_PlayerInput &Current = m_RtPfInputs[Idx];
+	vec2 Offset((float)Current.m_TargetX, (float)Current.m_TargetY);
+	const int Mode = pf_clamp(g_Config.m_KxRtPfFakeAimMode, 0, 5);
+	if(Mode == 1 || Mode == 3)
+	{
+		auto IsAnchor = [](const CNetObj_PlayerInput &Input, const CNetObj_PlayerInput &Previous) {
+			return Input.m_Fire != Previous.m_Fire || (Input.m_Hook && !Previous.m_Hook);
+		};
+		int Anchor = 0;
+		for(int i = 1; i <= Idx; ++i)
+			if(IsAnchor(m_RtPfInputs[i], m_RtPfInputs[i - 1]))
+				Anchor = i;
+		const CNetObj_PlayerInput &From = m_RtPfInputs[Anchor];
+		const vec2 P0((float)From.m_TargetX, (float)From.m_TargetY);
+		if(Mode == 3)
+			Offset = P0;
+		else
+		{
+			int Next = -1;
+			for(int i = Idx + 1; i < (int)m_RtPfInputs.size(); ++i)
+				if(IsAnchor(m_RtPfInputs[i], m_RtPfInputs[i - 1]))
+				{
+					Next = i;
+					break;
+				}
+			if(Next < 0)
+				Offset = P0;
+			else
+			{
+				const CNetObj_PlayerInput &To = m_RtPfInputs[Next];
+				const vec2 P1((float)To.m_TargetX, (float)To.m_TargetY);
+				const float Alpha = (float)(Idx - Anchor) / (float)(Next - Anchor);
+				const float A0 = atan2f(P0.y, P0.x);
+				const float A1 = atan2f(P1.y, P1.x);
+				const float Delta = atan2f(sinf(A1 - A0), cosf(A1 - A0));
+				const float Len = mix(length(P0), length(P1), Alpha);
+				Offset = vec2(cosf(A0 + Delta * Alpha), sinf(A0 + Delta * Alpha)) * Len;
+			}
+		}
+	}
+	else if(Mode == 2)
+	{
+		float Hash = sinf((float)(Idx / Speed) * 12.9898f) * 43758.5473f;
+		Hash -= floorf(Hash);
+		const float Angle = Hash * 2.0f * pi;
+		Offset = vec2(cosf(Angle), sinf(Angle)) * AimDistance;
+	}
+	else if(Mode == 4)
+	{
+		const float Angle = (float)Idx * (Speed / 100.0f) * 0.5f;
+		Offset = vec2(cosf(Angle), sinf(Angle)) * AimDistance;
+	}
+	else if(Mode == 5)
+	{
+		const int LagIdx = (Idx / Speed) * Speed;
+		const CNetObj_PlayerInput &Lagged = m_RtPfInputs[LagIdx];
+		Offset = vec2((float)Lagged.m_TargetX, (float)Lagged.m_TargetY);
+	}
+	*pOffset = Offset;
 	return true;
 }
 
@@ -1890,7 +2273,11 @@ void CBotNet::RtPfComputeFlowField()
 			return false;
 		if(m_pRtForbiddenGrid && m_pRtForbiddenGrid[ty * m_MapWidth + tx])
 			return false;
-		return IsTileWalkable(tx, ty);
+		const int Idx = ty * m_MapWidth + tx;
+		const unsigned char Tile = m_pMapGrid[Idx];
+		const unsigned char Front = m_pFrontGrid[Idx];
+		return Tile != TILE_SOLID && Tile != TILE_DEATH && Tile != TILE_NOHOOK &&
+			Front != TILE_SOLID && Front != TILE_DEATH;
 	};
 	auto fnTileFreeze = [this](int tx, int ty) -> bool {
 		if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
@@ -1910,10 +2297,9 @@ void CBotNet::RtPfComputeFlowField()
 		vSrcTiles.emplace_back(tx, ty);
 	}
 
-	// Freedom Path (shared Pathfinder setting): tiles far from any non-air
-	// tile are cheaper, so the plan prefers open space. Uses the RT forbidden
-	// grid — the RT editor is separate from the Pathfinder editor.
-	const float freedomRatio = (g_Config.m_KxPfFreedom != 0) ? (float)g_Config.m_KxPfFreedomRatio / 10.0f : 0.0f;
+	// RT Freedom Path: tiles far from any non-air tile are cheaper, so the
+	// plan prefers open space. Uses the RT editor's independent forbidden grid.
+	const float freedomRatio = (g_Config.m_KxRtPfFreedom != 0) ? (float)g_Config.m_KxRtPfFreedomRatio / 10.0f : 0.0f;
 	std::vector<float> vHop;
 	if(freedomRatio > 0.0f)
 	{
@@ -1963,9 +2349,9 @@ void CBotNet::RtPfComputeFlowField()
 	// Phase 1: freeze impassable
 	PfBfsFill(m_RtPfFlowField, m_MapWidth, m_MapHeight, vSrcTiles, fnTileWalk, fnTileFreeze, false, pHop);
 
-	// Phase 2 (shared Freeze Support setting): only if phase 1 cannot reach
+	// Phase 2 (RT Freeze Support setting): only if phase 1 cannot reach
 	// the live position — the only route crosses freeze.
-	if(g_Config.m_KxPfFreezeSupport != 0)
+	if(g_Config.m_KxRtPfFreezeSupport != 0)
 	{
 		CGameClient *pGame = GameClient();
 		if(pGame && pGame->m_Snap.m_pLocalInfo)
@@ -2254,15 +2640,28 @@ void CBotNet::RenderRtPathfinderPath()
 	// snapshot the plan (the worker mutates it concurrently)
 	std::vector<vec2> vPath;
 	std::vector<RtPfHookSeg> vSegs;
+	std::vector<vec2> vPreview;
 	int playIdx = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
 		vPath = m_RtPfPath;
 		vSegs = m_RtPfHookSegs;
+		vPreview = m_RtPfPreviewPath;
 		playIdx = m_RtPfPlayIdx;
 	}
 	if(playIdx < 0)
 		playIdx = 0;
+
+	// No verified plan yet (the search is still running): draw the worker's
+	// live preview — the same "best open node" path the Pathfinder tab shows
+	// while its search runs — so progress is visible instead of an empty map.
+	bool ShowingPreview = false;
+	if(vPath.size() < 2 && vPreview.size() >= 2)
+	{
+		vPath = std::move(vPreview);
+		playIdx = 0;
+		ShowingPreview = true;
+	}
 
 	Graphics()->MapScreenToInterface(pGame->m_Camera.m_Center.x, pGame->m_Camera.m_Center.y, pGame->m_Camera.m_Zoom);
 	Graphics()->TextureClear();
@@ -2431,8 +2830,13 @@ void CBotNet::RenderRtPathfinderPath()
 	}
 
 	// ── Show Path — the FUTURE portion of the plan (passed part trimmed) ──
+	// While the search still runs, vPath holds the worker's live preview and
+	// playIdx is 0, so the same loop draws the growing preview path.
 	if(g_Config.m_KxRtPfShowPath && playIdx + 1 < (int)vPath.size())
 	{
+		// The live preview is in-progress: draw it dimmer so it reads as
+		// "still searching" instead of a finished plan.
+		const float PathAlpha = ShowingPreview ? ConfigAlpha * 0.65f : ConfigAlpha;
 		if(LineSize > 0)
 		{
 			Graphics()->QuadsBegin();
@@ -2448,7 +2852,7 @@ void CBotNet::RenderRtPathfinderPath()
 					p1.x - Perp.x, p1.y - Perp.y,
 					p1.x + Perp.x, p1.y + Perp.y);
 				ColorRGBA c = fnSegColor(distance(p0, p1), t - 1);
-				Graphics()->SetColor(c.r, c.g, c.b, ConfigAlpha);
+				Graphics()->SetColor(c.r, c.g, c.b, PathAlpha);
 				Graphics()->QuadsDrawFreeform(&Quad, 1);
 			}
 			Graphics()->QuadsEnd();
@@ -2461,7 +2865,7 @@ void CBotNet::RenderRtPathfinderPath()
 				vec2 p0 = vPath[t - 1];
 				vec2 p1 = vPath[t];
 				ColorRGBA c = fnSegColor(distance(p0, p1), t - 1);
-				Graphics()->SetColor(c.r, c.g, c.b, ConfigAlpha);
+				Graphics()->SetColor(c.r, c.g, c.b, PathAlpha);
 				IGraphics::CLineItem Line(p0, p1);
 				Graphics()->LinesDraw(&Line, 1);
 			}

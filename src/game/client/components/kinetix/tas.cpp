@@ -4214,8 +4214,8 @@ void CTas::SaveTabPathfinderState()
 	S.m_AExpandCount = Bot.m_PfAExpandCount;
 	S.m_ABestH = Bot.m_PfABestH.load();
 	S.m_AHRoot = Bot.m_PfAHRoot;
-	S.m_AGreedy = Bot.m_PfAGreedy;
-	S.m_AGreedyTried = Bot.m_PfAGreedyTried;
+	S.m_AGreedy = Bot.m_PfSearch.m_Greedy;
+	S.m_AGreedyTried = Bot.m_PfSearch.m_GreedyTried;
 	S.m_AChunkCur = Bot.m_PfAChunkCur;
 	S.m_ARefined = Bot.m_PfARefined;
 	S.m_ARefinedInputs = Bot.m_PfARefinedInputs;
@@ -4636,8 +4636,8 @@ void CTas::RestoreTabPathfinder()
 	Bot.m_PfAExpandCount = S.m_AExpandCount;
 	Bot.m_PfABestH.store(S.m_ABestH);
 	Bot.m_PfAHRoot = S.m_AHRoot;
-	Bot.m_PfAGreedy = S.m_AGreedy;
-	Bot.m_PfAGreedyTried = S.m_AGreedyTried;
+	Bot.m_PfSearch.m_Greedy = S.m_AGreedy;
+	Bot.m_PfSearch.m_GreedyTried = S.m_AGreedyTried;
 	Bot.m_PfAChunkCur = S.m_AChunkCur;
 	Bot.m_PfARefined = S.m_ARefined;
 	Bot.m_PfARefinedInputs = S.m_ARefinedInputs;
