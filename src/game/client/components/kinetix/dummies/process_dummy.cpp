@@ -5,6 +5,7 @@ void CBotNet::ProcessDummy(int Dummy)
 {
         CGameClient *pGame = GameClient();
         CBotNetDummy &State = m_aDummies[Dummy];
+        State.m_AledOwnsInput = false;
         CNetObj_PlayerInput *pInput = &pGame->m_aDummyInput[Dummy];
         int LocalID = pGame->m_aLocalIds[Dummy];
         int64_t CurTick = Client()->GameTick(0);
@@ -22,7 +23,10 @@ void CBotNet::ProcessDummy(int Dummy)
 
         // v6.9: AledBot — replays its recorded input plan, or builds a new one.
         if(ProcessAledBot(pGame, pInput, Dummy, State, LocalID))
+        {
+                State.m_AledOwnsInput = true;
                 return;
+        }
 
         // No feature active — clear inputs and bail.
         if(HandleNoFeatureIdle(pGame, pInput, Dummy, State))
@@ -48,15 +52,8 @@ void CBotNet::ProcessDummy(int Dummy)
         if(ProcessPathfinderGo(pGame, pInput, Dummy, State, LocalID))
                 return;
 
-        // Helpers (attack / rescue / escort): target selection, movement,
-        // aim/hook/fire.  Implemented in attack/attack.cpp on top of the
-        // movement stack in pathfinder/pathfinder.cpp.  The "Dummy IDs"
-        // field gates which dummies act as helpers.
-        if(g_Config.m_KxHelpers && IsHelpersDummy(Dummy))
-                UpdateHelpers(pGame, pInput, Dummy, State, LocalID);
-
-        // Random aim (fall-through — overrides aim on a schedule, does not return).
-
+        // Helpers selects the complete input at OnSnapInput, after this legacy
+        // pipeline and before the dummy hammer branch.
         // Always copy back at end
         pGame->m_Controls.m_aInputData[Dummy] = *pInput;
 }

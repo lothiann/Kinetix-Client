@@ -4990,13 +4990,33 @@ void CTas::TogglePlay()
 	BeginRealPlayback();
 }
 
+static bool KxTasCrossedFinish(CCollision *pCollision, vec2 From, vec2 To);
+
 void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::vector<vec2> &vPath, const std::vector<std::pair<vec2, vec2>> &vHookSegs)
 {
 	if(vInputs.empty())
 		return;
+	// An imported route replaces the take, not the previously selected file.
+	UnpickFile();
+	m_aPickedMap[0] = m_aPickedDescription[0] = m_aPickedAuthor[0] = '\0';
+	m_PickedVersion = NATIVE_FILE_FORMAT_VERSION;
+	str_format(m_aPickedVersionCode, sizeof(m_aPickedVersionCode), "%d", NATIVE_FILE_VERSION);
+	m_PickedFormat = 0;
+	m_PickedUsedFlags = 0;
+	m_PickedFinishTicks = -1;
+	m_UsedFlags = 0;
+	mem_zero(m_aFinishTicks, sizeof(m_aFinishTicks));
+	m_aRecordCreated[0] = '\0';
+	str_timestamp_format(m_aPickedCreated, sizeof(m_aPickedCreated), "%H:%M | %d.%m.%Y");
 	m_HasTakePgStart = false;
+	m_TakePgPractice = m_TakePgInvincible = m_TakePgSuper = false;
+	m_TakePgPaused = m_TakePgSpec = m_TakePgTuningDirty = false;
+	for(int Zone = 0; Zone < TuneZone::NUM; ++Zone)
+		m_aTakePgTuning[Zone] = CTuningParams{};
 	m_vTakeSpawner.clear();
 	m_vTakeSpawnerEvents.clear();
+	m_vTakeTimelineEvents.clear();
+	m_TasTimelineNextOrder = 0;
 	m_vTakeChat.clear();
 	m_vTakeRcon.clear();
 	if(m_Playing)
@@ -5010,6 +5030,7 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 	m_vFileStartLoadouts.clear();
 	m_vTasRecordedDummyStarts.clear();
 	m_vSaved.clear();
+	CCollision *pCollision = GameClient()->Collision();
 	for(size_t i = 0; i < vInputs.size(); i++)
 	{
 		CTasTick Tick;
@@ -5018,6 +5039,11 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 		if(i + 1 < vPath.size())
 			Tick.Core.m_Pos = vPath[i + 1];
 		m_vSaved.push_back(std::move(Tick));
+		// Match recorded TAS metadata: elapsed inputs to the first real finish.
+		// A partial route or a painted goal need not cross a map finish tile.
+		if(m_PickedFinishTicks < 0 && i + 1 < vPath.size() &&
+			KxTasCrossedFinish(pCollision, vPath[i], vPath[i + 1]))
+			m_PickedFinishTicks = (int)i + 1;
 	}
 	size_t Cursor = 0;
 	for(const auto &Seg : vHookSegs)
@@ -5030,6 +5056,12 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 		m_vSaved[Cursor].Core.m_HookPos = Seg.second;
 		Cursor++;
 	}
+	// Preparation may restore the borrowed Pathfinder, so cancel only after
+	// copying all of its inputs and path data above.
+	CancelPreparation();
+	m_RealPlaying = false;
+	m_RealIdx = 0;
+	mem_zero(m_aRealDummyIdx, sizeof(m_aRealDummyIdx));
 	m_TakeFromFile = true;
 	m_PlayIdx = 0;
 	m_Desynced = false;

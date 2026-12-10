@@ -23,67 +23,25 @@ void CBotNet::ConAttackDists(IConsole::IResult *pResult, void *pUserData)
 void CBotNet::ConSetTargets(IConsole::IResult *pResult, void *pUserData)
 {
         CBotNet *p = (CBotNet *)pUserData;
-        for(int i = 0; i < 128; i++)
-                p->m_TargetList[i] = false;
         const char *pL = pResult->GetString(0);
-        if(!pL || !pL[0])
-                return;
-        char aB[256];
-        str_copy(aB, pL, sizeof(aB));
-        char *pC = aB;
-        while(pC)
-        {
-                int id = atoi(pC);
-                if(id >= 0 && id < 128)
-                        p->m_TargetList[id] = true;
-                pC = strchr(pC, ',');
-                if(pC)
-                        pC++;
-        }
+        str_copy(p->m_aTargetIDsStr, pL ? pL : "", sizeof(p->m_aTargetIDsStr));
+        p->SyncStrToIDs(p->m_aTargetIDsStr, p->m_TargetList);
 }
 
 void CBotNet::ConSetBots(IConsole::IResult *pResult, void *pUserData)
 {
         CBotNet *p = (CBotNet *)pUserData;
-        for(int i = 0; i < 128; i++)
-                p->m_BotsList[i] = false;
         const char *pL = pResult->GetString(0);
-        if(!pL || !pL[0])
-                return;
-        char aB[256];
-        str_copy(aB, pL, sizeof(aB));
-        char *pC = aB;
-        while(pC)
-        {
-                int id = atoi(pC);
-                if(id >= 0 && id < 128)
-                        p->m_BotsList[id] = true;
-                pC = strchr(pC, ',');
-                if(pC)
-                        pC++;
-        }
+        str_copy(p->m_aBotsIDsStr, pL ? pL : "", sizeof(p->m_aBotsIDsStr));
+        p->SyncStrToIDs(p->m_aBotsIDsStr, p->m_BotsList);
 }
 
 void CBotNet::ConRescueIds(IConsole::IResult *pResult, void *pUserData)
 {
         CBotNet *p = (CBotNet *)pUserData;
-        for(int i = 0; i < 128; i++)
-                p->m_RescueList[i] = false;
         const char *pL = pResult->GetString(0);
-        if(!pL || !pL[0])
-                return;
-        char aB[256];
-        str_copy(aB, pL, sizeof(aB));
-        char *pC = aB;
-        while(pC)
-        {
-                int id = atoi(pC);
-                if(id >= 0 && id < 128)
-                        p->m_RescueList[id] = true;
-                pC = strchr(pC, ',');
-                if(pC)
-                        pC++;
-        }
+        str_copy(p->m_aRescueIDsStr, pL ? pL : "", sizeof(p->m_aRescueIDsStr));
+        p->SyncStrToIDs(p->m_aRescueIDsStr, p->m_RescueList);
 }
 
 void CBotNet::ConSetTargetAll(IConsole::IResult *pResult, void *pUserData)

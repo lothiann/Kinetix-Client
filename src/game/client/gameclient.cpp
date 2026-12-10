@@ -823,8 +823,15 @@ bool CGameClient::DummyHammerCanHit(int DummyD, int ActiveD, vec2 *pAim)
 
 bool CGameClient::RequiresExactInputTicks() const
 {
-        return m_BotNet.m_RtPfState == 1 && m_BotNet.m_RtPfLocalID == m_Snap.m_LocalClientId &&
-               !m_Snap.m_SpecInfo.m_Active && !m_Tas.IsJoined() && !m_Tas.IsRealPlaying();
+        if(m_BotNet.m_RtPfState == 1 && m_BotNet.m_RtPfLocalID == m_Snap.m_LocalClientId &&
+                !m_Snap.m_SpecInfo.m_Active && !m_Tas.IsJoined() && !m_Tas.IsRealPlaying())
+                return true;
+        if(!g_Config.m_KxHelpers || m_Snap.m_SpecInfo.m_Active || m_Tas.IsJoined() || m_Tas.IsRealPlaying() || m_Tas.IsPreparing())
+                return false;
+        for(int Dummy = 0; Dummy < MAX_DUMMIES; ++Dummy)
+                if(Dummy != g_Config.m_ClDummy && m_aLocalIds[Dummy] >= 0 && m_BotNet.m_HelpersDummyList[Dummy])
+                        return true;
+        return false;
 }
 
 int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
@@ -879,6 +886,16 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
         {
                 mem_copy(pData, &m_aDummyInput[Conn], sizeof(m_aDummyInput[Conn]));
                 m_Controls.m_aInputData[Conn] = m_aDummyInput[Conn];
+                return sizeof(m_aDummyInput[Conn]);
+        }
+
+        if(m_BotNet.ApplyHelpersInput(Conn, &m_aDummyInput[Conn]))
+        {
+                mem_copy(pData, &m_aDummyInput[Conn], sizeof(m_aDummyInput[Conn]));
+                m_Controls.m_aInputData[Conn] = m_aDummyInput[Conn];
+                m_aDummyFire[Conn] = 0;
+                m_aHammerSession[Conn] = false;
+                m_aHammerPipelineOwnsAim[Conn] = false;
                 return sizeof(m_aDummyInput[Conn]);
         }
 
@@ -3850,6 +3867,7 @@ void CGameClient::OnPredict()
         RecordPrediction();
         if(m_BotNet.m_RtPfState == 1)
                 m_BotNet.UpdateRtPathfinder(true);
+        m_BotNet.OnHelpersPrediction();
 }
 
 void CGameClient::OnActivateEditor()

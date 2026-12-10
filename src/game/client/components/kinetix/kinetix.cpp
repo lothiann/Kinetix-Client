@@ -1,5 +1,6 @@
 #include <game/client/components/kinetix/kinetix.h>
 #include <game/client/components/kinetix/kinetix_internal.h>
+#include <game/client/components/kinetix/attack/helpers.h>
 #include <game/client/components/kinetix/rt_pathfinder/rt_pathfinder_simulation.h>
 #include <game/client/components/chat.h>
 
@@ -28,7 +29,8 @@ CBotNet::CBotNet()
         m_aBotsIDsStr[0] = '\0';
         m_aRescueIDsStr[0] = '\0';
         // "Dummy IDs" default: every dummy slot is a helper.
-        str_copy(m_aHelpersDummyIDsStr, "0,1,2,3,4,5,6,7", sizeof(m_aHelpersDummyIDsStr));
+        m_aHelpersDummyIDsStr[0] = '\0';
+        SyncStrToDummyIDs(m_aHelpersDummyIDsStr, m_HelpersDummyList);
 
         // Pathfinder tab (Kinetix→Pathfinder) — chunk-based mini TAS maker.
         m_PfState = PF_STATE_IDLE;
@@ -105,6 +107,8 @@ CBotNet::CBotNet()
 
 CBotNet::~CBotNet()
 {
+	if(m_pHelpersController)
+		m_pHelpersController->Stop();
 	PfThreadStop();
 	if(m_PfBaseWorld) { delete m_PfBaseWorld; m_PfBaseWorld = nullptr; }
 	if(m_pMapGrid) delete[] m_pMapGrid;
@@ -388,6 +392,11 @@ void CBotNet::OnConsoleInit()
 // botnet modes and resets every dummy's state machine + input buffer.
 void CBotNet::OnReset()
 {
+        if(m_pHelpersController)
+        {
+                m_pHelpersController->Stop();
+                m_pHelpersController.reset();
+        }
         if(m_RtPfState != 0)
                 RtPfStop();
         // v1.56.260: feature toggles (Helpers/CopyMoves) are no longer zeroed
@@ -430,6 +439,11 @@ void CBotNet::OnReset()
 // playback so kx_pf_paste can't replay a stale path.
 void CBotNet::OnMapLoad()
 {
+        if(m_pHelpersController)
+        {
+                m_pHelpersController->Stop();
+                m_pHelpersController.reset();
+        }
         // Force lazy grid reload on next access. LoadMapGrid() frees the old
         // buffers (including m_PfFlowField/m_PfScoreField — see map_grid.cpp)
         // and re-reads tile data from the freshly-loaded IMap.
@@ -483,7 +497,14 @@ void CBotNet::OnMapLoad()
 void CBotNet::OnUpdate()
 {
         if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
+        {
+                if(m_pHelpersController)
+                {
+                        m_pHelpersController->Stop();
+                        m_pHelpersController.reset();
+                }
                 return;
+        }
 
         // v6.7: last-active dummy sequence — stamp the slot that just became
         // the active dummy ("Last Active" sorting for Smart Copy Moves / SDS).
@@ -546,7 +567,10 @@ void CBotNet::OnUpdate()
 
         CGameClient *pGame = GameClient();
         if(!pGame->m_Snap.m_pLocalInfo)
+        {
+                UpdateHelpersController();
                 return;
+        }
 
         // v6.7: Smart Copy Moves Trigger — capture the top-N allow list exactly
         // when copy moves (or the smart gate itself) turns ON while copy moves
@@ -559,18 +583,8 @@ void CBotNet::OnUpdate()
         m_PrevClDummyCopyMoves = copyOn ? 1 : 0;
         m_PrevKxSmartCopyMoves = smartOn ? 1 : 0;
 
-        // Auto-bots: automatically add all local dummies to bots list
-        // so they don't attack each other and will rescue each other
-        if(g_Config.m_KxHelpers)
-        {
-                for(int d = 0; d < MAX_DUMMIES; d++)
-                {
-                        int id = pGame->m_aLocalIds[d];
-                        if(id >= 0 && id < 128 && pGame->m_aClients[id].m_Active)
-                                m_BotsList[id] = true;
-                }
-        }
-
+        // Main and the configured lists define allies. Local connections remain
+        // eligible attack targets unless the user excludes them.
         // v1.56.259: parse the UI ID strings into the bool lists.  SyncStrToIDs
         // existed but was never called anywhere — 'Target IDs'/'Rescue IDs'
         // never reached the selection loops, so explicit targets did nothing.
@@ -585,6 +599,8 @@ void CBotNet::OnUpdate()
                 if(ActiveID >= 0 && g_Config.m_KxMain != ActiveID)
                         g_Config.m_KxMain = ActiveID;
         }
+
+        UpdateHelpersController();
 
         // ── DDNet-compatibility gate ──────────────────────────────────────────
         // DDNet has NO ProcessDummy. Its dummy input pipeline is:
@@ -626,16 +642,59 @@ void CBotNet::OnUpdate()
         for(int D = 0; D < MAX_DUMMIES; D++)
         {
                 if(D == g_Config.m_ClDummy)
+                {
+                        m_aDummies[D].m_AledOwnsInput = false;
                         continue;
+                }
                 if(D != 0 && !Client()->DummyConnected(D))
+                {
+                        m_aDummies[D].m_AledOwnsInput = false;
                         continue;
+                }
                 int LocalID = pGame->m_aLocalIds[D];
-                if(LocalID < 0 || LocalID >= 64)
+                if(LocalID < 0 || LocalID >= MAX_CLIENTS)
+                {
+                        m_aDummies[D].m_AledOwnsInput = false;
                         continue;
+                }
                 if(!pGame->m_aClients[LocalID].m_Active)
+                {
+                        m_aDummies[D].m_AledOwnsInput = false;
                         continue;
+                }
                 ProcessDummy(D);
         }
+}
+
+void CBotNet::OnShutdown()
+{
+        if(m_pHelpersController)
+        {
+                m_pHelpersController->Stop();
+                m_pHelpersController.reset();
+        }
+}
+
+void CBotNet::UpdateHelpersController()
+{
+        if(!m_pHelpersController && g_Config.m_KxHelpers)
+                m_pHelpersController = std::make_unique<CHelpersController>();
+        if(m_pHelpersController)
+                m_pHelpersController->Update(*this, *GameClient());
+}
+
+void CBotNet::OnHelpersPrediction()
+{
+        UpdateHelpersController();
+        if(m_pHelpersController)
+                m_pHelpersController->OnPrediction(*this, *GameClient());
+}
+
+bool CBotNet::ApplyHelpersInput(int Dummy, CNetObj_PlayerInput *pInput)
+{
+        if(!pInput || !m_pHelpersController)
+                return false;
+        return m_pHelpersController->ApplyInput(*this, *GameClient(), Dummy, *pInput);
 }
 
 // =========================================================

@@ -226,6 +226,8 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 	const CNetObj_PlayerInput LastSentInput = m_RtPfLastSentInput;
 	// join any previous worker first — after this point we own all RT state
 	RtPfStop();
+	PfInfoClear(true);
+	m_RtPfInfoRunId = 0;
 	if(WasRunning)
 	{
 		m_RtPfLastSentTick = LastSentTick;
@@ -419,6 +421,8 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 		m_RtPfRebuildPending.store(true);
 		m_RtPfPlayIdx = 0;
 		++m_RtPfEpoch;
+		m_RtPfInfoRunId = PfInfoBegin(true);
+		m_RtPfAStar.Run.InfoRunId = m_RtPfInfoRunId;
 		m_RtPfStartupInputs.clear();
 		m_RtPfOutRoot = {};
 		m_RtPfStartRoot = {};
@@ -503,6 +507,12 @@ void CBotNet::RtPfStop()
 	m_RtPfAStar.Run.pCustomFinishGrid = nullptr;
 	m_RtPfAStar.Run.pGoalTiles = nullptr;
 	m_RtPfAStar.Run.pRtExternalInputs = nullptr;
+	PfInfoFinish(true, m_RtPfInfoRunId, PfInfoRetainedBytes(true));
+	if(!m_MapGridLoaded)
+	{
+		PfInfoClear(true);
+		m_RtPfInfoRunId = 0;
+	}
 }
 
 // The worker has already reserved buffer space for these playable inputs.
@@ -675,6 +685,7 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 		m_RtPfAStar.PendingIncrementalInputs = m_RtPfModelInputs;
 		m_RtPfModelContext = RtPfPredictionContext(*pGame, *Client());
 		++m_RtPfEpoch;
+		m_RtPfInfoRunId = PfInfoBegin(true);
 		m_RtPfStartupInputs.clear();
 		m_RtPfOutRoot = {};
 		m_RtPfStartRoot = {};
@@ -897,7 +908,8 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 // brake and let UpdateRtPathfinder anchor a fresh search at the live state.
 bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 {
-	if(!pInput || !GameClient()->RequiresExactInputTicks())
+	if(!pInput || m_RtPfState != 1 || m_RtPfLocalID != GameClient()->m_Snap.m_LocalClientId ||
+		!GameClient()->RequiresExactInputTicks())
 		return false;
 	CGameClient *pGame = GameClient();
 

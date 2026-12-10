@@ -18,6 +18,7 @@ void CBotNet::RtPfThreadWorker()
 	int LocalID = m_RtPfLocalID;
 	if(!pBaseWorld || LocalID < 0)
 	{
+		PfInfoFinish(true, m_RtPfAStar.Run.InfoRunId, PfInfoRetainedBytes(true), false);
 		m_RtPfThreadRunning.store(false);
 		return;
 	}
@@ -26,6 +27,7 @@ void CBotNet::RtPfThreadWorker()
 	if(!pColl)
 	{
 		dbg_msg("rtpathfinder", "worker: no collision in sim world");
+		PfInfoFinish(true, m_RtPfAStar.Run.InfoRunId, PfInfoRetainedBytes(true), false);
 		m_RtPfThreadRunning.store(false);
 		return;
 	}
@@ -34,6 +36,7 @@ void CBotNet::RtPfThreadWorker()
 	if(pFinishes->empty() && m_RtPfRunMode == 0)
 	{
 		dbg_msg("rtpathfinder", "worker: no finish tiles");
+		PfInfoFinish(true, m_RtPfAStar.Run.InfoRunId, PfInfoRetainedBytes(true), false);
 		m_RtPfThreadRunning.store(false);
 		return;
 	}
@@ -69,6 +72,7 @@ void CBotNet::RtPfThreadWorker()
 				cur = m_RtPfRebuildCore;
 				curFreeze = m_RtPfRebuildFreeze;
 				simTick = m_RtPfAnchorTick;
+				Run.InfoRunId = m_RtPfInfoRunId;
 				Run.TargetPoint = m_RtPfTargetPoint;
 				Run.TargetValid = InitialMode != 0 && m_RtPfTargetValid;
 				m_RtPfAStar.ExternalInputs = m_RtPfAStar.PendingIncrementalInputs;
@@ -88,6 +92,7 @@ void CBotNet::RtPfThreadWorker()
 			}
 			if(InitialMode != 0 && (!Run.TargetValid || distance(cur.Pos, Run.TargetPoint) <= Run.GoalRadius))
 			{
+				PfInfoFinish(true, Run.InfoRunId, PfInfoRetainedBytes(true), false);
 				fnMarkSearchDone();
 				continue;
 			}
@@ -96,6 +101,8 @@ void CBotNet::RtPfThreadWorker()
 			Run.RootJumpedTotal = cur.JumpedTotal;
 			Run.SimStartTick = simTick;
 			PfRunOrdinarySearch(Run, Plan);
+			PfInfoFinish(true, Run.InfoRunId, PfInfoRetainedBytes(true) + PfInfoResultBytes(Plan),
+				!Plan.traj.empty() && Plan.traj.size() == Plan.inputs.size() + 1);
 			if(m_RtPfThreadCancel.load(std::memory_order_relaxed))
 				break;
 			if(m_RtPfRebuildPending.load(std::memory_order_relaxed))

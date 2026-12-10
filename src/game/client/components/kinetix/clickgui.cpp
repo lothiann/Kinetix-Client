@@ -158,6 +158,8 @@ enum class ERowType
 struct KxGraphSeries
 {
         std::vector<float> vVals;
+        int Decimals = 0;
+        char aValue[64] = {};
 };
 
 // v1.56.176: Kinetix client version string (shown in Info panel).
@@ -820,32 +822,29 @@ static SRow g_DummyMgrRows[] = {
         {ERowType::Button, "Reconnect (Apply)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Reconnect the dummies to apply staged proxy changes."},
 };
-// v1.56.258: Block expandable — compact config (was 37 rows). Movement, fire,
-// hook and rescue are driven by the Block pathfinder (physical beam search);
-// Auto Aim/Fire/Hook/Hammer/Move/Stand are always on now, the rest of the old
-// toggles is gone. "All Target"/"All Rescue" turn the ID fields into exclusion
-// lists (renamed to "Untarget IDs"/"Unrescue IDs" in sync). "Dists:" is a label.
+// Helpers plans movement, hooks and hammer hits together in native physics.
+// "All Target"/"All Rescue" turn the corresponding ID list into exclusions.
 static SRow g_HelpersChildren[] = {
         {ERowType::Toggle, "Auto Main", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Automatically keep the main dummy under control."},
-        {ERowType::Input, "Main ID", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "0", "id...", nullptr, 0, 0, nullptr, 0,
-                "Dummy id treated as the main (anchor) dummy."},
+                "Use the currently controlled player's ID as Main ID."},
+        {ERowType::Input, "Main ID", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "id...", nullptr, 0, 0, nullptr, 0,
+                "Player ID to escort when no rescue or attack takes priority."},
         {ERowType::Toggle, "All Target", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Target every valid player instead of the Target IDs list."},
+                "Attack other players, including local players; Target IDs become exclusions. Main remains an ally."},
         {ERowType::Input, "Target IDs", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "1,2,3...", nullptr, 0, 0, nullptr, 0,
-                "Target id list (used when All Target is off)."},
+                "Player IDs to attack, or to exclude when All Target is on."},
         {ERowType::Toggle, "Rescue", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Rescue frozen teammates (unfreeze / hook them out)."},
         {ERowType::Toggle, "All Rescue", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Rescue every frozen teammate instead of the Rescue IDs list."},
+                "Rescue frozen players; Rescue IDs become exclusions. Main remains an ally."},
         {ERowType::Input, "Rescue IDs", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "1,2,3...", nullptr, 0, 0, nullptr, 0,
-                "Rescue id list (used when All Rescue is off)."},
-        {ERowType::Input, "Dummy IDs", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "0,1,2,3,4,5,6,7", "0,1,2...", nullptr, 0, 0, nullptr, 0,
-                "Dummy ids the bot is allowed to use."},
+                "Player IDs to rescue, or to exclude when All Rescue is on."},
+        {ERowType::Input, "Dummy IDs", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "0,1,2...", nullptr, 0, 0, nullptr, 0,
+                "Dummy slots Helpers may control. Empty means all inactive slots."},
         {ERowType::Label, "Dists:", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Distance thresholds for fire / hook / target / rescue."},
         {ERowType::Slider, "Fire Dist", nullptr, false, false, true, 32.0f, 64.0f, 1.0f, 50.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Distance (units) at which the bot fires at the target."},
+                "Maximum distance for a hammer attempt."},
         {ERowType::Slider, "Hook Dist", nullptr, false, false, true, 64.0f, 400.0f, 1.0f, 400.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Distance (units) at which the bot uses the hook."},
         {ERowType::Input, "Main Dist", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "100000", "value...", nullptr, 0, 0, nullptr, 0,
@@ -857,7 +856,7 @@ static SRow g_HelpersChildren[] = {
         {ERowType::Input, "Stand Dist", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "64", "value...", nullptr, 0, 0, nullptr, 0,
                 "Distance at which the bot stops moving."},
         {ERowType::Input, "MStand Dist", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "128", "value...", nullptr, 0, 0, nullptr, 0,
-                "Standing distance for the main dummy."},
+                "Stop following Main inside this radius; resume when outside."},
 };
 // ---------- Children shared by the Functions and Visuals panels ----------
 // "Laser unfreeze" expandable: predictive laser self-unfreeze.
@@ -1490,6 +1489,18 @@ static void KxClearGraph(KxGraphSeries &Series)
         Series.vVals.clear();
 }
 
+static void KxFormatGraphAxis(char *pBuffer, size_t BufferSize, const KxGraphSeries &Series, float Value)
+{
+        if(Series.aValue[0] && std::fabs(Value) >= 1000000000.0f)
+                str_format(pBuffer, BufferSize, "%.1fG", Value / 1000000000.0f);
+        else if(Series.aValue[0] && std::fabs(Value) >= 1000000.0f)
+                str_format(pBuffer, BufferSize, "%.1fM", Value / 1000000.0f);
+        else if(Series.aValue[0] && std::fabs(Value) >= 10000.0f)
+                str_format(pBuffer, BufferSize, "%.1fk", Value / 1000.0f);
+        else
+                str_format(pBuffer, BufferSize, "%.*f", Series.Decimals, Value);
+}
+
 static void KxRecordTestCategory(std::vector<SKxTestCategory> &vUsage, const char *pName, int64_t DurationUs)
 {
         if(!pName || !pName[0] || DurationUs <= 0)
@@ -1914,7 +1925,7 @@ static SRow g_FunctionsRows[] = {
         KX_CONTAINER_ROW("Dummy", 14, "Dummy control, copy and fly features."),
         // v1.56.282: "Dummies" expandable moved to the Dummy Manager panel.
         {ERowType::Expandable, "Helpers", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_HelpersChildren, 16,
-                "Auto bot: aim, fire, hook, hammer and rescue targets."},
+                "Plan movement, hooks and hammer hits to rescue allies, attack targets or escort Main."},
         // v6.7: Smart Copy Moves — restrict copy moves to the top-N dummies.
         {ERowType::Expandable, "Smart Copy Moves", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_SmartCopyMovesChildren, 11,
                 "Apply copy moves only to the top-N dummies (header = master toggle)."},
@@ -2251,11 +2262,57 @@ static SRow g_PfFreedomPathChildren[] = {
         {ERowType::Slider, "Ratio", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "x", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Freedom path ratio (x)."},
 };
-static char g_PfDyn_Progress[96];
-static char g_PfDyn_Eta[64];
-static char g_PfDyn_Time[96];
-static bool g_PfShowRunLabels = false;
-static bool g_PfShowStatLabels = false;
+struct SPfInfoGraphs
+{
+        enum
+        {
+                PERCENT,
+                TILES,
+                TIME,
+                RACE_TIME,
+                GENERATION_TIME,
+                NODES,
+                EXPANSIONS,
+                MEMORY,
+                COMPRESSED_MEMORY,
+                NUM_GRAPHS,
+        };
+
+        KxGraphSeries aSeries[NUM_GRAPHS];
+        SRow aProgress[2] = {};
+        SRow aTime[3] = {};
+        SRow aNodes[2] = {};
+        SRow aMemory[2] = {};
+        char aProgressLabel[16] = "Progress";
+        char aEta[64] = {};
+        char aCompressions[64] = {};
+        uint64_t RunId = 0;
+        int64_t LastSample = 0;
+        bool Running = false;
+        bool Finished = false;
+
+        SPfInfoGraphs()
+        {
+                auto Init = [&](SRow &Row, int Graph, const char *pName, const char *pToolTip, int Decimals = 0) {
+                        Row.type = ERowType::Graph;
+                        Row.pName = pName;
+                        Row.pToolTip = pToolTip;
+                        Row.pGraph = &aSeries[Graph];
+                        aSeries[Graph].Decimals = Decimals;
+                };
+                Init(aProgress[0], PERCENT, "%", "Estimated progress toward the goal.", 1);
+                Init(aProgress[1], TILES, "Tiles", "Covered and estimated total tile distance to the goal.");
+                Init(aTime[0], TIME, "Time", "Duration of the planned inputs, including the approach to Start.", 2);
+                Init(aTime[1], RACE_TIME, "RTime", "Race time since the last Start contact.", 2);
+                Init(aTime[2], GENERATION_TIME, "GTime", "Time spent generating the route.", 1);
+                Init(aNodes[0], NODES, "Nodes", "Number of search nodes.");
+                Init(aNodes[1], EXPANSIONS, "Expansions", "Number of expanded search nodes.");
+                Init(aMemory[0], MEMORY, "Memory", "Estimated search memory before compression (MB).", 1);
+                Init(aMemory[1], COMPRESSED_MEMORY, "CMemory", "Estimated current search memory, including compressed storage (MB).", 1);
+        }
+};
+static SPfInfoGraphs g_PfInfoGraphs;
+static SPfInfoGraphs g_RtPfInfoGraphs;
 
 // v1.56.283: "Settings" visual expandable - effort-based knobs in one place.
 // kx_pf_hook_angles removed entirely: the hook fan is always 36 rays.
@@ -2461,9 +2518,14 @@ static SRow g_PathfinderRows[] = {
                 g_PfForbiddenChildren, (int)(sizeof(g_PfForbiddenChildren) / sizeof(g_PfForbiddenChildren[0]))},
         {ERowType::Custom, "Editor Finish Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_PfFinishChildren, (int)(sizeof(g_PfFinishChildren) / sizeof(g_PfFinishChildren[0]))},
-        {ERowType::Label, g_PfDyn_Progress, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_PfDyn_Eta, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_PfDyn_Time, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        KX_CONTAINER_ROW("Info", 7, "Pathfinder progress, timing and search statistics."),
+        {ERowType::Label, g_PfInfoGraphs.aProgressLabel, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "PF Progress", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aProgress, 2},
+        {ERowType::Custom, "PF Time", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aTime, 3},
+        {ERowType::Label, g_PfInfoGraphs.aEta, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "PF Nodes", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aNodes, 2},
+        {ERowType::Custom, "PF Memory", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aMemory, 2},
+        {ERowType::Label, g_PfInfoGraphs.aCompressions, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 
 struct SPanel
@@ -3253,6 +3315,14 @@ static SRow g_RtPathfinderRows[] = {
                 g_RtForbiddenChildren, (int)(sizeof(g_RtForbiddenChildren) / sizeof(g_RtForbiddenChildren[0]))},
         {ERowType::Custom, "Editor Finish Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_RtFinishChildren, (int)(sizeof(g_RtFinishChildren) / sizeof(g_RtFinishChildren[0]))},
+        KX_CONTAINER_ROW("Info", 7, "RT Pathfinder progress, timing and search statistics."),
+        {ERowType::Label, g_RtPfInfoGraphs.aProgressLabel, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "RT Progress", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aProgress, 2},
+        {ERowType::Custom, "RT Time", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aTime, 3},
+        {ERowType::Label, g_RtPfInfoGraphs.aEta, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "RT Nodes", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aNodes, 2},
+        {ERowType::Custom, "RT Memory", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aMemory, 2},
+        {ERowType::Label, g_RtPfInfoGraphs.aCompressions, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 
 // ---------- Visuals panel (v1.56.260) ----------
@@ -3772,16 +3842,21 @@ static void SearchUpdateMatches()
                 }
         }
 }
+static bool PfInfoRowVisible(const SRow &Row, const SPfInfoGraphs &Info)
+{
+        if((Row.type == ERowType::Container && str_comp(Row.pName, "Info") == 0) || Row.pChildren == Info.aTime)
+                return Info.Running || Info.Finished;
+        if(Row.pName == Info.aProgressLabel || Row.pName == Info.aEta || Row.pName == Info.aCompressions ||
+                Row.pChildren == Info.aProgress || Row.pChildren == Info.aNodes || Row.pChildren == Info.aMemory)
+                return Info.Running;
+        return true;
+}
+
 static bool PfRowVisible(const SRow *pRows, int rowCount, int idx)
 {
         if(idx < 0 || idx >= rowCount)
                 return false;
-        const SRow &row = pRows[idx];
-        if(row.pName == g_PfDyn_Progress || row.pName == g_PfDyn_Eta)
-                return g_PfShowRunLabels;
-        if(row.pName == g_PfDyn_Time)
-                return g_PfShowStatLabels;
-        return true;
+        return PfInfoRowVisible(pRows[idx], g_PfInfoGraphs);
 }
 
 static bool RtPfRowVisible(const SRow *pRows, int rowCount, int idx)
@@ -3793,7 +3868,7 @@ static bool RtPfRowVisible(const SRow *pRows, int rowCount, int idx)
                 return g_Config.m_KxRtPfMode == 2;
         if(str_comp(row.pName, "Stand Radius") == 0)
                 return g_Config.m_KxRtPfMode == 2 || g_Config.m_KxRtPfMode == 3;
-        return true;
+        return PfInfoRowVisible(row, g_RtPfInfoGraphs);
 }
 
 static bool FunctionsRowVisible(const SRow *pRows, int rowCount, int idx)
@@ -3904,7 +3979,9 @@ static bool TasRowVisible(const SRow *pRows, int rowCount, int idx)
                 return g_TasInfoHasFinishTicks;
         if(row.pName == g_TasDyn_PlaygroundTicks || row.pName == g_TasDyn_Memory)
                 return g_TasInfoHasPlayground;
-        if(row.pName == g_TasDyn_TasVersion || row.pName == g_TasDyn_Dummies)
+        if(row.pName == g_TasDyn_TasVersion)
+                return true;
+        if(row.pName == g_TasDyn_Dummies)
                 return g_TasFileHasBuffer;
         // v6.17: a container whose members are ALL hidden hides itself
         // (e.g. "Play" — its only member Fake Aim is hidden in Record mode).
@@ -7018,40 +7095,96 @@ void CClickGui::UpdateInfoRows()
         }
 }
 
+static void KxUpdatePfInfoGraphs(SPfInfoGraphs &Info, const CBotNet::SPfUiStats &Stats, int64_t Now)
+{
+        const bool NewRun = Info.RunId != Stats.RunId;
+        const bool WasRunning = Info.Running;
+        if(NewRun)
+        {
+                for(KxGraphSeries &Series : Info.aSeries)
+                {
+                        KxClearGraph(Series);
+                        Series.aValue[0] = '\0';
+                }
+                Info.RunId = Stats.RunId;
+                Info.LastSample = 0;
+        }
+        Info.Running = Stats.Running;
+        Info.Finished = Stats.Finished;
+        const bool ShowRace = (Stats.Running ? Stats.Started : Stats.ReachedFinish) && Stats.RaceTime >= 0.0;
+        Info.aTime[1].pGraph = ShowRace ? &Info.aSeries[SPfInfoGraphs::RACE_TIME] : nullptr;
+        Info.aTime[1].visible = ShowRace;
+        if(!Info.Running && !Info.Finished)
+                return;
+
+        if(Stats.Eta > 0.0)
+                str_format(Info.aEta, sizeof(Info.aEta), "ETA: ~%.1fs", Stats.Eta);
+        else
+                str_copy(Info.aEta, "ETA: --", sizeof(Info.aEta));
+        str_format(Info.aCompressions, sizeof(Info.aCompressions), "Compressions: %llu", (unsigned long long)Stats.Compressions);
+
+        const float aValues[SPfInfoGraphs::NUM_GRAPHS] = {
+                std::clamp(Stats.Percent, 0.0f, 100.0f),
+                (float)Stats.DoneTiles,
+                (float)Stats.Time,
+                (float)std::max(0.0, Stats.RaceTime),
+                (float)Stats.GenerationTime,
+                (float)Stats.Nodes,
+                (float)Stats.Expansions,
+                (float)((double)Stats.RawMemoryBytes / (1024.0 * 1024.0)),
+                (float)((double)Stats.MemoryBytes / (1024.0 * 1024.0)),
+        };
+        for(int i = 0; i < SPfInfoGraphs::NUM_GRAPHS; ++i)
+        {
+                KxGraphSeries &Series = Info.aSeries[i];
+                if(i == SPfInfoGraphs::TILES && Stats.TotalTiles > 0)
+                        str_format(Series.aValue, sizeof(Series.aValue), "%d / ~%d", Stats.DoneTiles, Stats.TotalTiles);
+                else if(i == SPfInfoGraphs::NODES || i == SPfInfoGraphs::EXPANSIONS)
+                        str_format(Series.aValue, sizeof(Series.aValue), "%llu", (unsigned long long)(i == SPfInfoGraphs::NODES ? Stats.Nodes : Stats.Expansions));
+                else
+                {
+                        const char *pUnit = i == SPfInfoGraphs::PERCENT                                     ? "%" :
+                                            i >= SPfInfoGraphs::MEMORY                                      ? "MB" :
+                                            i >= SPfInfoGraphs::TIME && i <= SPfInfoGraphs::GENERATION_TIME ? "s" :
+                                                                                                              "";
+                        str_format(Series.aValue, sizeof(Series.aValue), "%.*f%s", Series.Decimals, aValues[i], pUnit);
+                }
+        }
+
+        const bool Empty = Info.aSeries[SPfInfoGraphs::TIME].vVals.empty();
+        if(!NewRun && !Empty && !(WasRunning && !Info.Running) &&
+                (!Info.Running || Now - Info.LastSample < time_freq() / 4))
+                return;
+        Info.LastSample = Now;
+        for(int i = 0; i < SPfInfoGraphs::NUM_GRAPHS; ++i)
+        {
+                if(i == SPfInfoGraphs::RACE_TIME && !ShowRace)
+                        continue;
+                KxGraphSeries &Series = Info.aSeries[i];
+                // A fresh run is visible immediately, including searches that
+                // complete before the ClickGUI is opened.
+                if(Series.vVals.empty())
+                        KxPushGraphSample(Series, aValues[i]);
+                KxPushGraphSample(Series, aValues[i]);
+        }
+}
+
 void CClickGui::UpdatePathfinderLabels()
 {
         CBotNet &BN = GameClient()->m_BotNet;
-        bool running = false;
-        bool finished = false;
-        float pct = 0.0f;
-        int doneTiles = 0;
-        int totalTiles = 0;
-        double elapsedSec = 0.0;
-        double etaSec = -1.0;
-        double pathTimeSec = 0.0;
-        double genTimeSec = 0.0;
-        BN.PfGetUiStats(running, finished, pct, doneTiles, totalTiles, elapsedSec, etaSec, pathTimeSec, genTimeSec);
-        g_PfShowRunLabels = running;
-        g_PfShowStatLabels = finished;
-        if(running)
-        {
-                if(totalTiles > 0)
-                        str_format(g_PfDyn_Progress, sizeof(g_PfDyn_Progress),
-                                "Progress: ~%d%% / 100%% | %d / ~%d", (int)(pct + 0.5f), doneTiles, totalTiles);
-                else if(pct >= 0.5f)
-                        str_format(g_PfDyn_Progress, sizeof(g_PfDyn_Progress),
-                                "Progress: ~%d%% / 100%%", (int)(pct + 0.5f));
-                else
-                        str_copy(g_PfDyn_Progress, "Progress: --", sizeof(g_PfDyn_Progress));
-                if(etaSec > 0.0)
-                        str_format(g_PfDyn_Eta, sizeof(g_PfDyn_Eta), "ETA: ~%.1fs", etaSec);
-                else
-                        str_copy(g_PfDyn_Eta, "ETA: --", sizeof(g_PfDyn_Eta));
-        }
-        else if(finished)
-        {
-                str_format(g_PfDyn_Time, sizeof(g_PfDyn_Time), "Time: %.1fs | GTime: %.1fs", pathTimeSec, genTimeSec);
-        }
+        CBotNet::SPfUiStats Stats;
+        const int64_t Now = time_get();
+        BN.PfGetInfoStats(false, Stats);
+        KxUpdatePfInfoGraphs(g_PfInfoGraphs, Stats, Now);
+        BN.PfGetInfoStats(true, Stats);
+        KxUpdatePfInfoGraphs(g_RtPfInfoGraphs, Stats, Now);
+        auto UpdateContainer = [](SRow *pRows, int Count, const SPfInfoGraphs &Info) {
+                for(int i = 0; i < Count; ++i)
+                        if(pRows[i].type == ERowType::Container && str_comp(pRows[i].pName, "Info") == 0)
+                                pRows[i].ContainerRows = Info.Running ? 7 : 3;
+        };
+        UpdateContainer(g_PathfinderRows, (int)(sizeof(g_PathfinderRows) / sizeof(g_PathfinderRows[0])), g_PfInfoGraphs);
+        UpdateContainer(g_RtPathfinderRows, (int)(sizeof(g_RtPathfinderRows) / sizeof(g_RtPathfinderRows[0])), g_RtPfInfoGraphs);
 }
 
 void CClickGui::UpdateCodeExecRows()
@@ -13294,7 +13427,24 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Paste") == 0)
                                         {
+                                                const bool CanPaste = BN.m_PfAPathReady && !BN.m_PfFullInputs.empty();
                                                 BN.PfPasteToTas();
+                                                if(CanPaste)
+                                                        for(SRow &R : g_TasRows)
+                                                        {
+                                                                const char *pValue = nullptr;
+                                                                if(str_comp(R.pName, "Map") == 0)
+                                                                        pValue = Client()->ServerInfo().m_aMap;
+                                                                else if(str_comp(R.pName, "Description") == 0)
+                                                                        pValue = "";
+                                                                else if(str_comp(R.pName, "Author") == 0)
+                                                                        pValue = g_Config.m_PlayerName;
+                                                                if(pValue)
+                                                                {
+                                                                        str_copy(R.m_aInputBuf, pValue, sizeof(R.m_aInputBuf));
+                                                                        R.m_InputInitialized = true;
+                                                                }
+                                                        }
                                         }
                                         else if(str_comp(pTarget->pName, "Spectate") == 0)
                                         {
@@ -17876,12 +18026,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 const float GraphH = 20.0f; // graph height (name takes the rest)
                 auto DrawGraph = [&](float x, float y, float w, KxGraphSeries *pSeries, const char *pName) {
                         const ColorRGBA GraphTextCol = Colors.Text(0xffb8b8c8, true).WithAlpha(alpha);
-                        const float GutterW = 20.0f; // Y-labels gutter on the left
-                        const float Gx = x + 4.0f + GutterW;
-                        const float Gw = w - 8.0f - GutterW;
-                        const float Gy = y + 2.0f;
-                        const float Gh = GraphH;
-                        if(pSeries && pSeries->vVals.size() >= 2 && Gw > 4.0f)
+                        if(pSeries && pSeries->vVals.size() >= 2 && w > 28.0f)
                         {
                                 const size_t Total = pSeries->vVals.size();
                                 const size_t Start = Total > GraphWantPts ? Total - GraphWantPts : 0;
@@ -17899,7 +18044,22 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         Min -= 0.5f;
                                         Max += 0.5f;
                                 }
+                                if(pSeries->aValue[0])
+                                        Min = std::max(0.0f, Min);
                                 const float Range = Max - Min;
+                                char aaYBuf[3][24];
+                                KxFormatGraphAxis(aaYBuf[0], sizeof(aaYBuf[0]), *pSeries, Max);
+                                KxFormatGraphAxis(aaYBuf[1], sizeof(aaYBuf[1]), *pSeries, Min + Range * 0.5f);
+                                KxFormatGraphAxis(aaYBuf[2], sizeof(aaYBuf[2]), *pSeries, Min);
+                                const bool ShowAxis = !pSeries->aValue[0] || w >= 70.0f;
+                                float GutterW = ShowAxis ? 20.0f : 0.0f;
+                                if(ShowAxis && pSeries->aValue[0])
+                                        for(const auto &aLabel : aaYBuf)
+                                                GutterW = std::max(GutterW, TextRender()->TextWidth(11.0f, aLabel) + 5.0f);
+                                const float Gx = x + 4.0f + GutterW;
+                                const float Gw = std::max(1.0f, w - 8.0f - GutterW);
+                                const float Gy = y + 2.0f;
+                                const float Gh = GraphH;
                                 auto MapY = [&](float v) { return Gy + Gh - (v - Min) / Range * Gh; };
 
                                 // grid: 3 horizontal lines (top / mid / bottom)
@@ -17909,13 +18069,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 IGraphics::CORNER_NONE, GridCol);
 
                                 // Y labels: max / mid / min, right-aligned in the gutter
-                                char aYBuf[16];
-                                str_format(aYBuf, sizeof(aYBuf), "%.0f", Max);
-                                DrawText(Gx - 5.0f, Gy - 5.0f, 11.0f, aYBuf, GraphTextCol, TEXTALIGN_RIGHT);
-                                str_format(aYBuf, sizeof(aYBuf), "%.0f", Min + Range * 0.5f);
-                                DrawText(Gx - 5.0f, Gy + Gh * 0.5f - 5.0f, 11.0f, aYBuf, GraphTextCol, TEXTALIGN_RIGHT);
-                                str_format(aYBuf, sizeof(aYBuf), "%.0f", Min);
-                                DrawText(Gx - 5.0f, Gy + Gh - 6.0f, 11.0f, aYBuf, GraphTextCol, TEXTALIGN_RIGHT);
+                                if(ShowAxis)
+                                {
+                                        DrawText(Gx - 5.0f, Gy - 5.0f, 11.0f, aaYBuf[0], GraphTextCol, TEXTALIGN_RIGHT);
+                                        DrawText(Gx - 5.0f, Gy + Gh * 0.5f - 5.0f, 11.0f, aaYBuf[1], GraphTextCol, TEXTALIGN_RIGHT);
+                                        DrawText(Gx - 5.0f, Gy + Gh - 6.0f, 11.0f, aaYBuf[2], GraphTextCol, TEXTALIGN_RIGHT);
+                                }
 
                                 const ColorRGBA LineCol = KxColorWithAlpha(m_AccentColorRGBA, alpha);
                                 const ColorRGBA AreaCol = KxColorWithAlpha(m_AccentColorRGBA, alpha * 0.18f);
@@ -17964,8 +18123,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         }
 
                         // name centered below the graph (mid anchor)
-                        const float Nw = TextRender()->TextWidth(16.0f, pName);
-                        DrawText(x + (w - Nw) * 0.5f, y + 25.0f, 16.0f, pName, GraphTextCol);
+                        float FontSize = 16.0f;
+                        if(pSeries && pSeries->aValue[0])
+                                while(FontSize > 9.0f && TextRender()->TextWidth(FontSize, pName) > w - 4.0f)
+                                        FontSize -= 1.0f;
+                        const float Nw = TextRender()->TextWidth(FontSize, pName);
+                        DrawText(x + (w - Nw) * 0.5f, y + 25.0f, FontSize, pName, GraphTextCol);
                 };
 
                 // v6.17: THE renderer for child-bearing Custom rows. Children are

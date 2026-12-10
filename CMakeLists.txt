@@ -2747,6 +2747,7 @@ if(CLIENT)
     components/kinetix/avoid_freeze.h
     components/kinetix/attack/attack.cpp
     components/kinetix/attack/attack_commands.cpp
+    components/kinetix/attack/helpers.h
     components/kinetix/bot_control.cpp
     components/kinetix/bot_control.h
     components/kinetix/array.cpp

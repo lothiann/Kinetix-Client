@@ -1,5 +1,6 @@
 #include <game/client/components/kinetix/kinetix.h>
 #include <game/client/components/kinetix/kinetix_internal.h>
+#include <game/client/components/kinetix/attack/helpers.h>
 #include <engine/external/lz4/lz4.h>
 #include <algorithm>
 #include <array>
@@ -2024,6 +2025,7 @@ namespace PfOrdinary
 		int m_Tick = 0;
 		int m_Start = -1;
 		int m_Finish = -1;
+		int m_RaceFinish = -1; // telemetry: real TILE_FINISH, independent of a painted/point goal
 	};
 
 	struct SAction
@@ -2049,6 +2051,28 @@ namespace PfOrdinary
 
 	static vec2 Position(const SMotion &State) { return vec2(State.m_Net.m_X, State.m_Net.m_Y); }
 	static vec2 Velocity(const SMotion &State) { return vec2(State.m_Net.m_VelX / 256.0f, State.m_Net.m_VelY / 256.0f); }
+
+	static void RouteInfo(CBotNet::SPfUiStats &Stats, const SMotion &End, bool HasEndpoint, bool Found, float RootDistance, float Remaining)
+	{
+		if(!HasEndpoint)
+			return;
+		Stats.Time = End.m_Tick / 50.0;
+		Stats.Started = End.m_Start >= 0;
+		Stats.ReachedFinish = End.m_RaceFinish >= 0;
+		if(Stats.Started)
+			Stats.RaceTime = ((Stats.ReachedFinish ? End.m_RaceFinish : End.m_Tick + 1) - End.m_Start) / 50.0;
+		if(std::isfinite(RootDistance) && RootDistance > 0.001f && RootDistance < 1e19f && Remaining < 1e19f)
+		{
+			Stats.TotalTiles = (int)std::min(std::ceil(RootDistance / 32.0), (double)std::numeric_limits<int>::max());
+			Stats.Percent = (float)(100.0 * std::clamp(1.0 - Remaining / RootDistance, 0.0, 1.0));
+			Stats.DoneTiles = (int)std::clamp(std::round((RootDistance - Remaining) / 32.0), 0.0, (double)Stats.TotalTiles);
+		}
+		if(Found)
+		{
+			Stats.Percent = 100.0f;
+			Stats.DoneTiles = Stats.TotalTiles;
+		}
+	}
 
 	static bool Cancelled(const CBotNet::PfAStarRunContext &Context)
 	{
@@ -2137,6 +2161,10 @@ namespace PfOrdinary
 			}
 			Start |= Valid && Corners(Pos, TILE_START);
 			Finish |= Valid && Corners(Pos, TILE_FINISH);
+			if(Start)
+				State.m_RaceFinish = -1;
+			if(Finish && State.m_RaceFinish < 0)
+				State.m_RaceFinish = State.m_Tick + 1;
 			// Painted masks also apply in plain air, where GetMapIndex returns -1.
 			if(m_pFinish)
 				Finish = PfLineTouchesForbidden(m_pFinish, Width, Height, State.m_Prev, Pos);
@@ -2203,6 +2231,7 @@ namespace PfOrdinary
 						   m_World.CopyWorldForSimulation(Parent);
 		}
 		CGameWorld &World() { return m_World; }
+		const CGameWorld &World() const { return m_World; }
 
 		bool Step(SMotion &State, const CNetObj_PlayerInput &Input)
 		{
@@ -2298,7 +2327,7 @@ namespace PfOrdinary
 		}
 
 	public:
-		CGuide(const CCollision &Collision, const CBotNet::PfAStarRunContext &Context) :
+		CGuide(const CCollision &Collision, const CBotNet::PfAStarRunContext &Context, bool TraverseFreeze = false) :
 			m_Width(Collision.GetWidth()), m_Height(Collision.GetHeight()), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint), m_GoalRadius(Context.GoalRadius)
 		{
 			m_vDistance.assign((size_t)m_Width * m_Height, 1e20f);
@@ -2310,9 +2339,9 @@ namespace PfOrdinary
 				{
 					const int Index = y * m_Width + x;
 					const int Game = Collision.GetTileIndex(Index), Front = Collision.GetFrontTileIndex(Index);
-					const auto Block = [](int Tile) {
-						return Tile == TILE_SOLID || Tile == TILE_NOHOOK || Tile == TILE_FREEZE ||
-						       Tile == TILE_DFREEZE || Tile == TILE_LFREEZE || Tile == TILE_DEATH;
+					const auto Block = [TraverseFreeze](int Tile) {
+						return Tile == TILE_SOLID || Tile == TILE_NOHOOK || Tile == TILE_DEATH ||
+						       (!TraverseFreeze && (Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE));
 					};
 					m_vOpen[Index] = !Block(Game) && !Block(Front) &&
 							 (!Context.pForbiddenGrid || !Context.pForbiddenGrid[Index]);
@@ -2355,6 +2384,10 @@ namespace PfOrdinary
 		}
 
 		bool HasGoal() const { return m_HasGoal; }
+		uint64_t MemoryUsage() const
+		{
+			return sizeof(*this) + (uint64_t)m_vDistance.capacity() * sizeof(float) + m_vOpen.capacity();
+		}
 
 		float Distance(vec2 Pos) const
 		{
@@ -2654,6 +2687,21 @@ namespace PfOrdinary
 		}
 
 		SChild &Result(size_t Index) { return m_vResults[Index]; }
+
+		// Coordinator only, after Run's barrier: workers are waiting and every
+		// scratch/result world is stable. No extra synchronization in physics.
+		template<typename F>
+		uint64_t MemoryUsage(F &&WorldBytes) const
+		{
+			uint64_t Bytes = sizeof(*this) + m_vWorkers.capacity() * sizeof(m_vWorkers[0]) +
+					 m_vThreads.capacity() * sizeof(std::thread) + m_vResults.capacity() * sizeof(SChild);
+			for(const auto &pWorker : m_vWorkers)
+				Bytes += sizeof(CNativeSimulation) - sizeof(CGameWorld) + WorldBytes(pWorker->World());
+			for(const SChild &Child : m_vResults)
+				if(Child.m_pWorld)
+					Bytes += WorldBytes(*Child.m_pWorld);
+			return Bytes;
+		}
 	};
 
 	static bool BuildChain(const std::vector<SRecord> &History, int Endpoint, std::vector<int> &Chain)
@@ -2958,6 +3006,44 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 	};
 	std::vector<CNetObj_PlayerInput> RequiredPrefix;
 	std::vector<int> PrefixChain;
+	const float InfoRootDistance = Guide.Distance(Position(Root));
+	auto InfoNext = TClock::now();
+	auto PublishInfo = [&](const CNativePool *pPool = nullptr, const CGameWorld *pParent = nullptr, uint64_t ActionBytes = 0) {
+		if(Context.InfoRunId == 0)
+			return;
+		SPfUiStats Stats;
+		Stats.RunId = Context.InfoRunId;
+		Stats.Running = true;
+		Stats.Nodes = History.size();
+		Stats.Expansions = Expanded;
+		RouteInfo(Stats, End, Endpoint >= 0, Found, InfoRootDistance, Guide.Distance(Position(End)));
+		uint64_t Bytes = PfInfoRetainedBytes(Context.LivePrefix) + sizeof(History) + History.capacity() * sizeof(SRecord) +
+				 Guide.MemoryUsage() + sizeof(Best) + Best.bucket_count() * 2 * sizeof(void *) +
+				 Best.size() * (sizeof(decltype(Best)::value_type) + 2 * sizeof(void *)) +
+				 sizeof(Frontier) + Frontier.size() * (sizeof(SFront) + 4 * sizeof(void *)) +
+				 RequiredPrefix.capacity() * sizeof(CNetObj_PlayerInput) + PrefixChain.capacity() * sizeof(int) + ActionBytes;
+		// Charge shared collision/tuning once in the captured model, then only
+		// each world's owned storage. Deduplicate endpoint/root/frontier/results.
+		std::set<const CGameWorld *> Worlds{Context.pBaseWorld};
+		auto WorldBytes = [&](const CGameWorld &World) -> uint64_t {
+			if(!Worlds.insert(&World).second)
+				return 0;
+			// Native container nodes and shared_ptr bookkeeping are portable
+			// estimates; vector capacities and entity object sizes are measured.
+			return World.SimulationMemoryUsageComparedTo(*Context.pBaseWorld) + 2 * sizeof(void *);
+		};
+		Bytes += WorldBytes(*pRootWorld) + WorldBytes(*pEndWorld);
+		for(const SFront &Front : Frontier)
+			Bytes += WorldBytes(*Front.m_pWorld);
+		if(pParent)
+			Bytes += WorldBytes(*pParent);
+		if(pPool)
+			Bytes += pPool->MemoryUsage(WorldBytes);
+		Stats.MemoryBytes = Bytes;
+		Stats.RawMemoryBytes = Bytes; // This native kernel owns no compressed blocks.
+		PfInfoPublish(Context.LivePrefix, Stats);
+		InfoNext = TClock::now() + std::chrono::milliseconds(250);
+	};
 	bool PrefixInitialized = false;
 	auto RtAbort = [&]() {
 		RtFailed = true;
@@ -3095,6 +3181,7 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 		return false;
 	if(!PrefixInitialized)
 		Preview();
+	PublishInfo();
 	// Join helpers before verifying or exposing the final package. Checkpoints
 	// outside the bounded frontier are retained only for the current endpoint.
 	if(!Found)
@@ -3192,6 +3279,8 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 				Complete = false;
 			if(Expanded <= 8 || (Expanded & 255) == 0 || Complete)
 				Preview();
+			if(Context.InfoRunId && (Complete || TClock::now() >= InfoNext))
+				PublishInfo(&Pool, Parent.m_pWorld.get(), CandidateActions.capacity() * sizeof(SAction));
 			if(Complete || !BatchComplete)
 				break;
 			if(Performance < 100)
@@ -3250,11 +3339,852 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 		Refined = PfChunkResult{};
 		return false;
 	}
+	PublishInfo();
 	dbg_msg("pathfinder", "ordinary search: %d threads, %llu expansions, %zu inputs, finish=%d, race=%.2f, generation=%.3f",
 		pf_clamp(Context.Threads, 1, 32), (unsigned long long)Expanded, Refined.inputs.size(), Refined.reachedFinish,
 		End.m_Start >= 0 && End.m_Finish >= 0 ? (End.m_Finish - End.m_Start) / 50.0 : -1.0,
 		std::chrono::duration<double>(TClock::now() - Began).count());
 	return Refined.reachedFinish;
+}
+
+namespace PfHelpers
+{
+	using TClock = std::chrono::steady_clock;
+
+	static bool SameInput(const CNetObj_PlayerInput &A, const CNetObj_PlayerInput &B)
+	{
+		return A.m_Direction == B.m_Direction && A.m_TargetX == B.m_TargetX && A.m_TargetY == B.m_TargetY &&
+		       A.m_Jump == B.m_Jump && A.m_Fire == B.m_Fire && A.m_Hook == B.m_Hook &&
+		       A.m_PlayerFlags == B.m_PlayerFlags && A.m_WantedWeapon == B.m_WantedWeapon &&
+		       A.m_NextWeapon == B.m_NextWeapon && A.m_PrevWeapon == B.m_PrevWeapon;
+	}
+
+	static bool SameCharacter(const CHelpersCharacterState &A, const CHelpersCharacterState &B)
+	{
+		if(A.m_Present != B.m_Present)
+			return false;
+		if(!A.m_Present)
+			return true;
+		const auto &X = A.m_Character;
+		const auto &Y = B.m_Character;
+		return A.m_Pos == B.m_Pos && A.m_Vel == B.m_Vel && A.m_HookPos == B.m_HookPos && A.m_HookDir == B.m_HookDir &&
+		       A.m_HookState == B.m_HookState && A.m_HookTick == B.m_HookTick && A.m_HookedPlayer == B.m_HookedPlayer &&
+		       A.m_Jumped == B.m_Jumped && A.m_JumpedTotal == B.m_JumpedTotal && A.m_Weapon == B.m_Weapon && A.m_CoreContext == B.m_CoreContext &&
+		       SameInput(X.m_LatestPrevInput, Y.m_LatestPrevInput) && SameInput(X.m_LatestInput, Y.m_LatestInput) &&
+		       SameInput(X.m_PrevInput, Y.m_PrevInput) && SameInput(X.m_Input, Y.m_Input) && SameInput(X.m_SavedInput, Y.m_SavedInput) &&
+		       X.m_NumObjectsHit == Y.m_NumObjectsHit && X.m_NumObjectsHit >= 0 && X.m_NumObjectsHit <= MAX_CLIENTS &&
+		       std::equal(std::begin(X.m_aHitObjects), std::begin(X.m_aHitObjects) + X.m_NumObjectsHit, std::begin(Y.m_aHitObjects)) &&
+		       X.m_LastWeapon == Y.m_LastWeapon && X.m_QueuedWeapon == Y.m_QueuedWeapon &&
+		       X.m_ReloadTimer == Y.m_ReloadTimer && X.m_AttackTick == Y.m_AttackTick &&
+		       X.m_MoveRestrictions == Y.m_MoveRestrictions && X.m_NumInputs == Y.m_NumInputs &&
+		       X.m_TuneZone == Y.m_TuneZone && X.m_TuneZoneOverride == Y.m_TuneZoneOverride &&
+		       X.m_StrongWeakId == Y.m_StrongWeakId && X.m_LastWeaponSwitchTick == Y.m_LastWeaponSwitchTick &&
+		       X.m_LastTuneZoneTick == Y.m_LastTuneZoneTick && X.m_GameTeam == Y.m_GameTeam && X.m_LastSnapWeapon == Y.m_LastSnapWeapon &&
+		       X.m_TeleCheckpoint == Y.m_TeleCheckpoint && X.m_FreezeTime == Y.m_FreezeTime &&
+		       X.m_Interfering == Y.m_Interfering && X.m_NinjaJetpack == Y.m_NinjaJetpack &&
+		       X.m_FrozenLastTick == Y.m_FrozenLastTick && X.m_LastRefillJumps == Y.m_LastRefillJumps &&
+		       X.m_CanMoveInFreeze == Y.m_CanMoveInFreeze && X.m_KeepHooked == Y.m_KeepHooked &&
+		       X.m_PrevPos == Y.m_PrevPos && X.m_PrevPrevPos == Y.m_PrevPrevPos;
+	}
+
+	static uint64_t CoreContext(const CCharacterCore &Core)
+	{
+		uint64_t Hash = 0xcbf29ce484222325ull;
+		auto Mix = [&](uint32_t Value) {
+			Hash ^= Value;
+			Hash *= 0x100000001b3ull;
+		};
+		auto MixFloat = [&](float Value) {
+			uint32_t Bits;
+			mem_copy(&Bits, &Value, sizeof(Bits));
+			Mix(Bits);
+		};
+		for(int Value : {Core.m_Jumps, Core.m_Id, Core.m_FreezeStart, Core.m_FreezeEnd})
+			Mix(Value);
+		for(bool Value : {Core.m_NewHook, Core.m_LeftWall, Core.m_Solo, Core.m_Jetpack, Core.m_CollisionDisabled,
+			    Core.m_EndlessHook, Core.m_EndlessJump, Core.m_HammerHitDisabled, Core.m_GrenadeHitDisabled, Core.m_LaserHitDisabled,
+			    Core.m_ShotgunHitDisabled, Core.m_HookHitDisabled, Core.m_Super, Core.m_Invincible, Core.m_HasTelegunGun,
+			    Core.m_HasTelegunGrenade, Core.m_HasTelegunLaser, Core.m_IsInFreeze, Core.m_DeepFrozen, Core.m_LiveFrozen})
+			Mix(Value);
+		MixFloat(Core.m_HookTeleBase.x);
+		MixFloat(Core.m_HookTeleBase.y);
+		for(const auto &Weapon : Core.m_aWeapons)
+		{
+			Mix(Weapon.m_Ammo);
+			Mix(Weapon.m_Got);
+		}
+		MixFloat(Core.m_Ninja.m_ActivationDir.x);
+		MixFloat(Core.m_Ninja.m_ActivationDir.y);
+		Mix(Core.m_Ninja.m_ActivationTick);
+		Mix(Core.m_Ninja.m_CurrentMoveTime);
+		Mix(Core.m_Ninja.m_OldVelAmount);
+		for(int Id : Core.m_AttachedPlayers)
+			Mix(Id);
+		Mix((uint32_t)Core.m_AttachedPlayers.size());
+		for(int i = 0; i < CTuningParams::Num(); ++i)
+			Mix(Core.m_Tuning.NetworkArray()[i]);
+		return Hash;
+	}
+
+	static bool FreezeTile(int Tile)
+	{
+		return Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE;
+	}
+
+	static bool Hazard(const CCollision &Collision, vec2 Pos)
+	{
+		constexpr float Delta = CCharacterCore::PhysicalSize() / 3.0f;
+		for(float x : {-Delta, 0.0f, Delta})
+			for(float y : {-Delta, 0.0f, Delta})
+			{
+				const int Index = Collision.GetPureMapIndex(Pos + vec2(x, y));
+				for(int Tile : {Collision.GetTileIndex(Index), Collision.GetFrontTileIndex(Index)})
+					if(FreezeTile(Tile) || Tile == TILE_DEATH)
+						return true;
+			}
+		return false;
+	}
+
+	static bool Frozen(const CCharacter &Character)
+	{
+		return Character.m_FreezeTime || Character.Core()->m_DeepFrozen || Character.Core()->m_LiveFrozen;
+	}
+
+	static bool Survives(CGameWorld &World, int ActorId)
+	{
+		CCharacter *pActor = World.GetCharacterById(ActorId);
+		if(!pActor || !World.Collision())
+			return false;
+		const auto &Core = *pActor->Core();
+		const vec2 Pos = Core.m_Pos;
+		if(!std::isfinite(Pos.x) || !std::isfinite(Pos.y) || !std::isfinite(Core.m_Vel.x) || !std::isfinite(Core.m_Vel.y) ||
+			std::abs(Pos.x) > 1e7f || std::abs(Pos.y) > 1e7f ||
+			std::abs(Core.m_Vel.x) > 100000 || std::abs(Core.m_Vel.y) > 100000)
+			return false;
+		constexpr float Delta = CCharacterCore::PhysicalSize() / 3.0f;
+		for(float x : {-Delta, 0.0f, Delta})
+			for(float y : {-Delta, 0.0f, Delta})
+			{
+				const int Index = World.Collision()->GetPureMapIndex(Pos + vec2(x, y));
+				if(World.Collision()->GetTileIndex(Index) == TILE_DEATH || World.Collision()->GetFrontTileIndex(Index) == TILE_DEATH)
+					return false;
+			}
+		const auto Indices = World.Collision()->GetMapIndices(pActor->m_PrevPos, Pos);
+		for(int Index : Indices)
+			for(int Tile : {World.Collision()->GetTileIndex(Index), World.Collision()->GetFrontTileIndex(Index)})
+				if(Tile == TILE_DEATH)
+					return false;
+		return true;
+	}
+
+	static bool SafeEndpoint(CGameWorld &World, int ActorId)
+	{
+		const CCharacter *pActor = World.GetCharacterById(ActorId);
+		return pActor && !Frozen(*pActor) && !Hazard(*World.Collision(), pActor->Core()->m_Pos);
+	}
+
+	static bool PlayerHookAllowed(const CHelpersRequest &Request, int HookedId)
+	{
+		if(HookedId < 0)
+			return true;
+		return HookedId == Request.m_TargetId &&
+		       (Request.m_Task == EHelpersTask::RESCUE || Request.m_Task == EHelpersTask::ATTACK);
+	}
+
+	static bool HookReaches(CGameWorld &World, int ActorId, const CNetObj_PlayerInput &Input, int ExpectedPlayer)
+	{
+		const CCharacterCore &Actor = *World.GetCharacterById(ActorId)->Core();
+		if(Actor.m_HookState == HOOK_GRABBED)
+			return Actor.HookedPlayer() == ExpectedPlayer;
+		if(Actor.m_HookState == HOOK_FLYING)
+			return true; // The native step checks who the flying hook actually hits.
+		const vec2 Aim(Input.m_TargetX, Input.m_TargetY);
+		if(length(Aim) < 0.001f)
+			return false;
+		const vec2 Direction = normalize(Aim);
+		const vec2 Start = Actor.m_Pos + Direction * CCharacterCore::PhysicalSize() * 1.5f;
+		vec2 End = Actor.m_Pos + Direction * (float)Actor.m_Tuning.m_HookLength;
+		const int Tile = World.Collision()->IntersectLineTeleHook(Start, End, &End, nullptr);
+		int FirstPlayer = -1;
+		float FirstDistance = std::numeric_limits<float>::max();
+		if(!Actor.m_HookHitDisabled && Actor.m_Tuning.m_PlayerHooking)
+			for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+			{
+				const CCharacter *pOther = World.GetCharacterById(Id);
+				if(!pOther || Id == ActorId)
+					continue;
+				const CCharacterCore &Other = *pOther->Core();
+				if(!(Actor.m_Super || Other.m_Super) &&
+					(Actor.m_Solo || Other.m_Solo || !World.m_Teams.CanCollide(Id, ActorId)))
+					continue;
+				vec2 Closest;
+				if(closest_point_on_line(Start, End, Other.m_Pos, Closest) &&
+					distance(Other.m_Pos, Closest) < CCharacterCore::PhysicalSize() + 2.0f &&
+					distance(Start, Other.m_Pos) < FirstDistance)
+				{
+					FirstDistance = distance(Start, Other.m_Pos);
+					FirstPlayer = Id;
+				}
+			}
+		return FirstPlayer == ExpectedPlayer &&
+		       (ExpectedPlayer >= 0 || (Tile != 0 && Tile != TILE_NOHOOK && Tile != TILE_TELEINHOOK));
+	}
+
+	static CNetObj_PlayerInput Released(const CNetObj_PlayerInput &Previous)
+	{
+		CNetObj_PlayerInput Input{};
+		Input.m_Fire = ((Previous.m_Fire & 0x3f) + (Previous.m_Fire & 1)) & 0x3f;
+		Input.m_NextWeapon = Previous.m_NextWeapon & 0x3f;
+		Input.m_PrevWeapon = Previous.m_PrevWeapon & 0x3f;
+		Input.m_TargetY = -1000;
+		Input.m_PlayerFlags = PLAYERFLAG_PLAYING;
+		return Input;
+	}
+
+	static bool Tick(CGameWorld &World, const CHelpersRequest &Request, const CNetObj_PlayerInput &Input)
+	{
+		CCharacter *pActor = World.GetCharacterById(Request.m_ActorId);
+		if(!pActor || World.GameTick() >= std::numeric_limits<int>::max() - 1)
+			return false;
+		const auto &Core = *pActor->Core();
+		if((Input.m_Hook && Core.m_HookTick == std::numeric_limits<int>::max()) ||
+			(Input.m_Jump && Core.m_JumpedTotal == std::numeric_limits<int>::max()))
+			return false;
+		// Prediction applies held local inputs in client-id order, then the
+		// remote preinputs known for this exact tick. Unknown remote input
+		// remains in the native character; do not synthesize DirectInput calls.
+		const int InputTick = World.GameTick() + 1;
+		std::array<const CNetObj_PlayerInput *, MAX_CLIENTS> apHeld{}, apRemote{};
+		for(const auto &Entry : Request.m_vExternalInputs)
+			if(Entry.m_Tick == -1)
+				apHeld[Entry.m_ClientId] = &Entry.m_Input;
+			else if(Entry.m_Tick == InputTick)
+				apRemote[Entry.m_ClientId] = &Entry.m_Input;
+		apHeld[Request.m_ActorId] = &Input;
+		auto Dispatch = [&](bool Direct) {
+			auto Apply = [&](int Id, const CNetObj_PlayerInput &Value) {
+				if(CCharacter *pCharacter = World.GetCharacterById(Id))
+				{
+					if(Direct)
+						pCharacter->OnDirectInput(&Value);
+					else
+						pCharacter->OnPredictedInput(&Value);
+				}
+			};
+			for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+				if(apHeld[Id])
+					Apply(Id, *apHeld[Id]);
+			for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+				if(apRemote[Id])
+					Apply(Id, *apRemote[Id]);
+		};
+		Dispatch(true);
+		++World.m_GameTick;
+		Dispatch(false);
+		World.Tick();
+		return Survives(World, Request.m_ActorId);
+	}
+
+	static CHelpersSample Sample(const CGameWorld &World, const CHelpersRequest &Request)
+	{
+		return {CHelpersCharacterState::Capture(World, Request.m_ActorId),
+			CHelpersCharacterState::Capture(World, Request.m_TargetId)};
+	}
+
+	struct CRecord
+	{
+		int m_Parent = -1;
+		int m_Tick = 0;
+		int m_Stable = 0;
+		std::vector<CNetObj_PlayerInput> m_vInputs;
+		CHelpersSample m_End;
+	};
+
+	static bool Chain(const std::vector<CRecord> &History, int Endpoint, std::vector<int> &vChain)
+	{
+		vChain.clear();
+		for(int Index = Endpoint; Index > 0; Index = History[Index].m_Parent)
+		{
+			if(Index >= (int)History.size() || History[Index].m_Parent < 0 || History[Index].m_Parent >= Index)
+				return false;
+			vChain.push_back(Index);
+		}
+		std::reverse(vChain.begin(), vChain.end());
+		return Endpoint >= 0;
+	}
+
+	static bool Compatible(const std::vector<CRecord> &History, int Endpoint, const std::vector<CNetObj_PlayerInput> &Prefix)
+	{
+		if(Endpoint < 0 || History[Endpoint].m_Tick < (int)Prefix.size())
+			return false;
+		std::vector<int> vChain;
+		if(!Chain(History, Endpoint, vChain))
+			return false;
+		size_t Offset = 0;
+		for(int Index : vChain)
+			for(const auto &Input : History[Index].m_vInputs)
+			{
+				if(Offset == Prefix.size())
+					break;
+				if(!SameInput(Input, Prefix[Offset++]))
+					return false;
+			}
+		return Offset == Prefix.size();
+	}
+
+	struct CFront
+	{
+		float m_Rank = 0.0f;
+		int m_Record = 0;
+		std::shared_ptr<CGameWorld> m_pWorld;
+	};
+
+	struct CCompare
+	{
+		bool operator()(const CFront &A, const CFront &B) const
+		{
+			return A.m_Rank != B.m_Rank ? A.m_Rank < B.m_Rank : A.m_Record < B.m_Record;
+		}
+	};
+
+	static std::unique_ptr<PfOrdinary::CGuide> TargetGuide(CGameWorld &World, const CHelpersRequest &Request, const std::atomic<bool> &Cancel)
+	{
+		if(Request.m_Task != EHelpersTask::RESCUE && Request.m_Task != EHelpersTask::ATTACK)
+			return nullptr;
+		const CCharacter *pTarget = World.GetCharacterById(Request.m_TargetId);
+		if(!pTarget)
+			return nullptr;
+		CCollision &Collision = *World.Collision();
+		std::vector<uint8_t> Goals((size_t)Collision.GetWidth() * Collision.GetHeight(), 0);
+		const vec2 Target = pTarget->Core()->m_Pos;
+		const bool Rescue = Request.m_Task == EHelpersTask::RESCUE;
+		const int Radius = std::clamp((int)std::ceil(std::min(Request.m_HookDistance, 1024.0f) / 32.0f), 1, 32);
+		const int tx = (int)(Target.x / 32), ty = (int)(Target.y / 32);
+		const int MinX = Rescue ? std::max(0, tx - Radius) : 0;
+		const int MaxX = Rescue ? std::min(Collision.GetWidth() - 1, tx + Radius) : Collision.GetWidth() - 1;
+		const int MinY = Rescue ? std::max(0, ty - Radius) : 0;
+		const int MaxY = Rescue ? std::min(Collision.GetHeight() - 1, ty + Radius) : Collision.GetHeight() - 1;
+		for(int y = MinY; y <= MaxY && !Cancel.load(std::memory_order_relaxed); ++y)
+			for(int x = MinX; x <= MaxX; ++x)
+			{
+				const int Index = y * Collision.GetWidth() + x;
+				const vec2 Pos(x * 32.0f + 16, y * 32.0f + 16);
+				Goals[Index] = Rescue ? !Hazard(Collision, Pos) && !Collision.TestBox(Pos, vec2(28, 28)) :
+							FreezeTile(Collision.GetTileIndex(Index)) || FreezeTile(Collision.GetFrontTileIndex(Index));
+			}
+		CBotNet::PfAStarRunContext Context;
+		Context.pCustomFinishGrid = Goals.data();
+		Context.pCancel = const_cast<std::atomic<bool> *>(&Cancel);
+		// The target's field measures movement to an exit/freeze, independently
+		// of the actor's approach. Native ticks decide whether either is possible.
+		return std::make_unique<PfOrdinary::CGuide>(Collision, Context, true);
+	}
+
+	static vec2 TargetFlow(const PfOrdinary::CGuide *pGuide, const CCollision &Collision, EHelpersTask Task, vec2 Pos)
+	{
+		if(Task == EHelpersTask::RESCUE && !Hazard(Collision, Pos))
+			return vec2(0, 0);
+		return pGuide && pGuide->HasGoal() && pGuide->Distance(Pos) > 0.01f && pGuide->Distance(Pos) < 1e19f ?
+			       pGuide->Flow(Pos) :
+			       vec2(0, 0);
+	}
+
+	static vec2 GoalPoint(CGameWorld &World, const CHelpersRequest &Request, const PfOrdinary::CGuide *pTargetGuide)
+	{
+		const CCharacter *pActor = World.GetCharacterById(Request.m_ActorId);
+		const vec2 Actor = pActor->Core()->m_Pos;
+		const CCharacter *pTarget = World.GetCharacterById(Request.m_TargetId);
+		if(!pTarget)
+			return Actor;
+		const vec2 Target = pTarget->Core()->m_Pos;
+		const vec2 Flow = TargetFlow(pTargetGuide, *World.Collision(), Request.m_Task, Target);
+		if(length(Flow) < 0.01f)
+			return Target;
+		CCollision &Collision = *World.Collision();
+		vec2 Best = Target;
+		float BestScore = 1e20f;
+		const bool CanHammer = pActor->Core()->m_aWeapons[WEAPON_HAMMER].m_Got && !pActor->HammerHitDisabled() && Request.m_FireDistance > 0;
+		const bool CanHook = !pActor->Core()->m_HookHitDisabled && pActor->Core()->m_Tuning.m_PlayerHooking && Request.m_HookDistance > 0;
+		const auto Consider = [&](vec2 Pos) {
+			if(Hazard(Collision, Pos) || Collision.TestBox(Pos, vec2(28, 28)) ||
+				Collision.IntersectLine(Pos, Target, nullptr, nullptr))
+				return;
+			const vec2 Delta = Pos - Target;
+			const float Distance = length(Delta);
+			const float Alignment = Distance > 0.01f ? dot(Delta / Distance, Flow) : 0;
+			const bool Push = CanHammer && Distance <= Request.m_FireDistance && Alignment < -0.25f;
+			const bool Pull = CanHook && Distance >= 46 && Distance <= Request.m_HookDistance && Alignment > 0.25f;
+			if(Push || Pull)
+			{
+				const float Score = distance(Pos, Actor) + (1.0f - std::abs(Alignment)) * 96.0f;
+				if(Score < BestScore)
+				{
+					BestScore = Score;
+					Best = Pos;
+				}
+			}
+		};
+		// Staying on a useful bank is a valid pulling position. There is no
+		// reward for approaching the frozen tee once a good tether is possible.
+		Consider(Actor);
+		Consider(Target - Flow * std::min(42.0f, Request.m_FireDistance));
+		const int Radius = std::clamp((int)std::ceil(std::min(Request.m_HookDistance, 512.0f) / 32.0f), 1, 16);
+		const int tx = (int)(Target.x / 32), ty = (int)(Target.y / 32);
+		for(int y = std::max(0, ty - Radius); y <= std::min(Collision.GetHeight() - 1, ty + Radius); ++y)
+			for(int x = std::max(0, tx - Radius); x <= std::min(Collision.GetWidth() - 1, tx + Radius); ++x)
+				Consider(vec2(x * 32.0f + 16, y * 32.0f + 16));
+		return Best;
+	}
+
+	struct CAction
+	{
+		CNetObj_PlayerInput m_Input;
+		int m_HookTarget = -1;
+	};
+
+	static bool EscortStanding(CGameWorld &World, const CHelpersRequest &Request)
+	{
+		if(Request.m_Task != EHelpersTask::ESCORT)
+			return false;
+		const CCharacter *pActor = World.GetCharacterById(Request.m_ActorId);
+		const CCharacter *pTarget = World.GetCharacterById(Request.m_TargetId);
+		return pActor && pTarget && distance(pActor->Core()->m_Pos, pTarget->Core()->m_Pos) <= Request.m_StandDistance;
+	}
+
+	static bool Goal(CGameWorld &World, const CHelpersRequest &Request)
+	{
+		CCharacter *pActor = World.GetCharacterById(Request.m_ActorId);
+		CCharacter *pTarget = World.GetCharacterById(Request.m_TargetId);
+		if(!pActor || !SafeEndpoint(World, Request.m_ActorId))
+			return false;
+		if(Request.m_Task == EHelpersTask::IDLE)
+			return World.Collision()->IsOnGround(pActor->Core()->m_Pos, 28) && length(pActor->Core()->m_Vel) < 1.0f;
+		if(!pTarget)
+			return Request.m_Task == EHelpersTask::ATTACK;
+		const bool Frozen = pTarget->m_FreezeTime || pTarget->Core()->m_DeepFrozen || pTarget->Core()->m_LiveFrozen;
+		if(Request.m_Task == EHelpersTask::RESCUE)
+			return !Frozen && !Hazard(*World.Collision(), pTarget->Core()->m_Pos);
+		if(Request.m_Task == EHelpersTask::ATTACK)
+			return Frozen;
+		return EscortStanding(World, Request);
+	}
+
+	static std::vector<CAction> Actions(CGameWorld &World, const CHelpersRequest &Request, vec2 Approach, const PfOrdinary::CGuide *pTargetGuide)
+	{
+		const CHelpersCharacterState Actor = CHelpersCharacterState::Capture(World, Request.m_ActorId);
+		PfOrdinary::SMotion Motion;
+		World.GetCharacterById(Request.m_ActorId)->Core()->Write(&Motion.m_Net);
+		Motion.m_JumpedTotal = Actor.m_JumpedTotal;
+		std::vector<CAction> vInputs;
+		const auto Counters = Released(Actor.m_Character.m_LatestInput);
+		vInputs.push_back({Counters});
+		if(Actor.m_Character.m_FreezeTime > 0 && !Actor.m_Character.m_CanMoveInFreeze)
+			return vInputs; // All controls are suppressed during ordinary freeze.
+		if(EscortStanding(World, Request))
+			return vInputs;
+		const auto Add = [&](const CNetObj_PlayerInput &Input, int HookTarget = -1) {
+			if(Input.m_Hook && (!PlayerHookAllowed(Request, HookTarget) || !HookReaches(World, Request.m_ActorId, Input, HookTarget)))
+				return;
+			if(std::none_of(vInputs.begin(), vInputs.end(), [&](const auto &Entry) {
+				   return SameInput(Entry.m_Input, Input) && Entry.m_HookTarget == HookTarget;
+			   }))
+				vInputs.push_back({Input, HookTarget});
+		};
+		const auto Movement = PfOrdinary::Actions(Motion, *World.Collision());
+		const bool Standing = Request.m_Task == EHelpersTask::IDLE;
+		int Preferred = 0;
+		if(!Standing && std::abs(Approach.x - Actor.m_Pos.x) > 1)
+			Preferred = Approach.x > Actor.m_Pos.x ? 1 : -1;
+		else if(std::abs(Actor.m_Vel.x) > 1)
+			Preferred = Actor.m_Vel.x > 0 ? -1 : 1;
+		const std::array<int, 3> Directions = Preferred == 0 ? std::array<int, 3>{0, -1, 1} : std::array<int, 3>{Preferred, 0, -Preferred};
+		// Try plain movement before the much larger set of wall-hook angles.
+		for(int Direction : Directions)
+			for(const auto &Action : Movement)
+				if(!Action.m_Hook && !Action.m_Jump && Action.m_Direction == Direction)
+					Add(Action.Input(Counters));
+		CCharacter *pTarget = World.GetCharacterById(Request.m_TargetId);
+		if(pTarget && (Request.m_Task == EHelpersTask::RESCUE || (Request.m_Task == EHelpersTask::ATTACK && !Frozen(*pTarget))))
+		{
+			const vec2 Delta = pTarget->Core()->m_Pos - Actor.m_Pos;
+			const float Distance = length(Delta);
+			const bool Hammer = Distance <= Request.m_FireDistance && !Actor.m_Character.m_ReloadTimer &&
+					    !World.GetCharacterById(Request.m_ActorId)->Core()->m_HammerHitDisabled &&
+					    World.GetCharacterById(Request.m_ActorId)->Core()->m_aWeapons[WEAPON_HAMMER].m_Got;
+			const vec2 Flow = TargetFlow(pTargetGuide, *World.Collision(), Request.m_Task, pTarget->Core()->m_Pos);
+			const bool PreferHammer = Hammer && (length(Flow) < 0.01f || dot(Delta, Flow) > 0);
+			const bool JumpPossible = !(Motion.m_Net.m_Jumped & 1) &&
+						  (!(Motion.m_Net.m_Jumped & 2) || World.Collision()->IsOnGround(Actor.m_Pos, CCharacterCore::PhysicalSize()));
+			for(int Direction : Directions)
+				for(int Jump = 0; Jump <= (JumpPossible ? 1 : 0); ++Jump)
+					for(int Fire : {PreferHammer ? 1 : 0, PreferHammer ? 0 : 1})
+						for(int Hook : {1, 0})
+						{
+							if((Fire && !Hammer) || (Hook && Distance > Request.m_HookDistance))
+								continue;
+							auto Input = Counters;
+							Input.m_Direction = Direction;
+							Input.m_Jump = Jump;
+							Input.m_Hook = Hook;
+							Input.m_TargetX = round_to_int(Delta.x * 1000.0f / std::max(Distance, 1.0f));
+							Input.m_TargetY = round_to_int(Delta.y * 1000.0f / std::max(Distance, 1.0f));
+							if(!Input.m_TargetX && !Input.m_TargetY)
+								Input.m_TargetY = -1000;
+							if(Fire)
+							{
+								Input.m_Fire = (Input.m_Fire + 1) & 0x3f;
+								Input.m_WantedWeapon = WEAPON_HAMMER + 1;
+							}
+							Add(Input, Hook ? Request.m_TargetId : -1);
+						}
+		}
+		for(bool Hook : {false, true})
+			for(int Direction : Directions)
+				for(const auto &Action : Movement)
+					if((Action.m_Hook != 0) == Hook && Action.m_Direction == Direction)
+						Add(Action.Input(Counters));
+		return vInputs;
+	}
+} // namespace PfHelpers
+
+CHelpersCharacterState CHelpersCharacterState::Capture(const CGameWorld &World, int ClientId)
+{
+	CHelpersCharacterState State;
+	// The native lookup has no const overload; it only reads the lookup table.
+	const CCharacter *pCharacter = const_cast<CGameWorld &>(World).GetCharacterById(ClientId);
+	if(!pCharacter)
+		return State;
+	const CCharacterCore &Core = *pCharacter->Core();
+	State.m_Present = true;
+	State.m_Pos = Core.m_Pos;
+	State.m_Vel = Core.m_Vel;
+	State.m_HookPos = Core.m_HookPos;
+	State.m_HookDir = Core.m_HookDir;
+	State.m_HookState = Core.m_HookState;
+	State.m_HookTick = Core.m_HookTick;
+	State.m_HookedPlayer = Core.HookedPlayer();
+	State.m_Jumped = Core.m_Jumped;
+	State.m_JumpedTotal = Core.m_JumpedTotal;
+	State.m_Weapon = Core.m_ActiveWeapon;
+	State.m_CoreContext = PfHelpers::CoreContext(Core);
+	pCharacter->SaveFullState(&State.m_Character);
+	return State;
+}
+
+bool CHelpersCharacterState::Matches(const CGameWorld &World, int ClientId) const
+{
+	return PfHelpers::SameCharacter(*this, Capture(World, ClientId));
+}
+
+bool PfRunHelpersSearch(const CHelpersRequest &Request, const std::atomic<bool> &Cancel, CHelpersResult &Result)
+{
+	using namespace PfHelpers;
+	Result = {};
+	if(Cancel.load(std::memory_order_relaxed) || !Request.m_pWorld ||
+		Request.m_ActorId < 0 || Request.m_ActorId >= MAX_CLIENTS ||
+		Request.m_TargetId == Request.m_ActorId ||
+		(Request.m_Task != EHelpersTask::IDLE && (Request.m_TargetId < 0 || Request.m_TargetId >= MAX_CLIENTS)) ||
+		Request.m_MaxTicks <= 0 || Request.m_MaxTicks > 1024 || Request.m_MaxExpansions <= 0 ||
+		Request.m_BudgetMs <= 0 || !std::isfinite(Request.m_FireDistance) || !std::isfinite(Request.m_HookDistance) ||
+		!std::isfinite(Request.m_StandDistance) || Request.m_FireDistance < 0 || Request.m_HookDistance < 0 || Request.m_StandDistance < 0)
+		return false;
+	std::array<bool, MAX_CLIENTS> aHeld{};
+	std::unordered_map<uint64_t, bool> External;
+	for(const auto &Entry : Request.m_vExternalInputs)
+	{
+		if(Entry.m_ClientId < 0 || Entry.m_ClientId >= MAX_CLIENTS || Entry.m_ClientId == Request.m_ActorId || Entry.m_Tick < -1)
+			return false;
+		const uint64_t Key = (uint64_t)(uint32_t)Entry.m_Tick * MAX_CLIENTS + Entry.m_ClientId;
+		if(!External.emplace(Key, true).second)
+			return false;
+		if(Entry.m_Tick == -1)
+			aHeld[Entry.m_ClientId] = true;
+	}
+	for(const auto &Entry : Request.m_vExternalInputs)
+		if(Entry.m_Tick != -1 && (aHeld[Entry.m_ClientId] || Entry.m_Tick <= Request.m_pWorld->GameTick()))
+			return false;
+	auto pRoot = std::make_shared<CGameWorld>();
+	if(!pRoot->CopyWorldForSimulation(*Request.m_pWorld) || !Survives(*pRoot, Request.m_ActorId) ||
+		(Request.m_Task != EHelpersTask::IDLE && !pRoot->GetCharacterById(Request.m_TargetId)))
+		return false;
+	const int RootTick = pRoot->GameTick();
+	const auto Began = TClock::now();
+	const auto pTargetGuide = TargetGuide(*pRoot, Request, Cancel);
+	CBotNet::PfAStarRunContext GuideContext;
+	GuideContext.TargetValid = true;
+	GuideContext.TargetPoint = GoalPoint(*pRoot, Request, pTargetGuide.get());
+	GuideContext.GoalRadius = Request.m_Task == EHelpersTask::ESCORT ? Request.m_StandDistance : 16.0f;
+	GuideContext.pCancel = const_cast<std::atomic<bool> *>(&Cancel);
+	PfOrdinary::CGuide Guide(*pRoot->Collision(), GuideContext, true);
+	if(Cancel.load(std::memory_order_relaxed))
+		return false;
+	const CCharacter *pInitialActor = pRoot->GetCharacterById(Request.m_ActorId);
+	const bool CanHammer = !pInitialActor->HammerHitDisabled() && pInitialActor->Core()->m_aWeapons[WEAPON_HAMMER].m_Got && Request.m_FireDistance > 0;
+	const bool CanHook = !pInitialActor->Core()->m_HookHitDisabled && pInitialActor->Core()->m_Tuning.m_PlayerHooking && Request.m_HookDistance > 0;
+	const auto Score = [&](const CHelpersSample &State, int Stable) {
+		const auto &Actor = State.m_Actor;
+		const auto &Target = State.m_Target;
+		const float Approach = Guide.HasGoal() ? std::min(Guide.Distance(Actor.m_Pos), 1e6f) : distance(Actor.m_Pos, GuideContext.TargetPoint);
+		float Value = Approach;
+		if(Request.m_Task == EHelpersTask::ESCORT && Target.m_Present)
+		{
+			const float Outside = std::max(0.0f, distance(Actor.m_Pos, Target.m_Pos) - Request.m_StandDistance);
+			const float Braking = std::clamp(1.0f - Outside / 96.0f, 0.0f, 1.0f);
+			Value = Outside > 0 ? std::max(Outside, Approach) : 0;
+			Value += 16.0f * Braking * length(Actor.m_Vel);
+			Value -= 12.0f * (1.0f - Braking) * std::clamp(dot(Actor.m_Vel, Guide.Flow(Actor.m_Pos)), -24.0f, 24.0f);
+		}
+		else if((Request.m_Task == EHelpersTask::RESCUE || Request.m_Task == EHelpersTask::ATTACK) && Target.m_Present)
+		{
+			const vec2 Flow = TargetFlow(pTargetGuide.get(), *pRoot->Collision(), Request.m_Task, Target.m_Pos);
+			const vec2 Delta = Actor.m_Pos - Target.m_Pos;
+			const float Distance = length(Delta);
+			Value = 0.25f * Approach;
+			if(length(Flow) > 0.01f && (CanHammer || CanHook))
+			{
+				const float Alignment = Distance > 0.01f ? dot(Delta / Distance, Flow) : 0;
+				const float HammerPosition = CanHammer ? distance(Actor.m_Pos, Target.m_Pos - Flow * std::min(42.0f, Request.m_FireDistance)) : 1e6f;
+				const float HookPosition = CanHook ? (1.0f - Alignment) * 96.0f + std::max(0.0f, Distance - Request.m_HookDistance) + std::max(0.0f, 46.0f - Distance) : 1e6f;
+				Value += std::min(HammerPosition, HookPosition);
+				Value += 4.0f * std::min(pTargetGuide->Distance(Target.m_Pos), 1e6f);
+				Value -= 12.0f * std::clamp(dot(Target.m_Vel, Flow), -24.0f, 24.0f);
+			}
+			else
+				Value += std::max(0.0f, Distance - Request.m_FireDistance);
+			if(Request.m_Task == EHelpersTask::RESCUE && Target.m_Character.m_FreezeTime)
+				Value += 96;
+		}
+		else if(Request.m_Task == EHelpersTask::IDLE)
+			Value = 16.0f * length(Actor.m_Vel);
+		Value += 4.0f * Actor.m_Character.m_Input.m_Jump + 2.0f * Actor.m_Character.m_Input.m_Hook;
+		Value -= Stable * 256.0f;
+		return Value;
+	};
+	std::vector<CRecord> History(1);
+	History[0].m_End = Sample(*pRoot, Request);
+	History.reserve(4096);
+	std::multiset<CFront, CCompare> Frontier;
+	Frontier.insert({Score(History[0].m_End, 0) / 15.0f, 0, pRoot});
+	int Endpoint = -1;
+	float BestScore = 1e20f;
+	std::shared_ptr<CGameWorld> pEndWorld;
+	bool Found = false;
+	int Expanded = 0;
+	std::vector<CNetObj_PlayerInput> Required;
+	std::vector<int> vChain;
+	CGameWorld Scratch;
+	const auto Cancelled = [&]() { return Cancel.load(std::memory_order_relaxed); };
+	const auto FetchPrefix = [&](std::vector<CNetObj_PlayerInput> &Prefix) {
+		Prefix.clear();
+		return !Cancelled() && (!Request.m_GetRequiredPrefix || Request.m_GetRequiredPrefix(Prefix)) &&
+		       Prefix.size() <= (size_t)Request.m_MaxTicks;
+	};
+	const auto AddPrefix = [&]() {
+		if(!Scratch.RestoreWorldForSimulation(*pRoot))
+			return false;
+		int Parent = 0;
+		int Stable = 0;
+		for(const auto &Input : Required)
+		{
+			if(Cancelled() || !Tick(Scratch, Request, Input))
+				return false;
+			Stable = Goal(Scratch, Request) ? Stable + 1 : 0;
+			CRecord Record;
+			Record.m_Parent = Parent;
+			Record.m_Tick = History[Parent].m_Tick + 1;
+			Record.m_Stable = Stable;
+			Record.m_vInputs.push_back(Input);
+			Record.m_End = Sample(Scratch, Request);
+			History.push_back(std::move(Record));
+			Parent = (int)History.size() - 1;
+		}
+		auto pWorld = std::make_shared<CGameWorld>();
+		if(!pWorld->CopyWorldForSimulation(Scratch))
+			return false;
+		const float Value = Score(History[Parent].m_End, Stable);
+		Frontier.insert({History[Parent].m_Tick + Value / 15.0f, Parent, pWorld});
+		const bool Publishable = !Required.empty() && SafeEndpoint(Scratch, Request.m_ActorId);
+		Endpoint = Publishable ? Parent : -1;
+		BestScore = Publishable ? Value : 1e20f;
+		pEndWorld = Publishable ? std::move(pWorld) : nullptr;
+		Found = Publishable && Stable >= 3;
+		return true;
+	};
+	const auto SyncPrefix = [&]() {
+		std::vector<CNetObj_PlayerInput> Prefix;
+		if(!FetchPrefix(Prefix) || Prefix.size() < Required.size() ||
+			!std::equal(Required.begin(), Required.end(), Prefix.begin(), SameInput))
+			return false;
+		if(Prefix.size() == Required.size())
+			return true;
+		Required = std::move(Prefix);
+		for(auto It = Frontier.begin(); It != Frontier.end();)
+			if(!Compatible(History, It->m_Record, Required))
+				It = Frontier.erase(It);
+			else
+				++It;
+		if(Endpoint >= 0 && !Compatible(History, Endpoint, Required))
+		{
+			Endpoint = -1;
+			BestScore = 1e20f;
+			Found = false;
+			pEndWorld.reset();
+		}
+		if(Endpoint < 0)
+			for(const auto &Entry : Frontier)
+			{
+				const CRecord &Record = History[Entry.m_Record];
+				if(Record.m_Tick <= 0 || !SafeEndpoint(*Entry.m_pWorld, Request.m_ActorId))
+					continue;
+				const bool Reached = Record.m_Stable >= 3;
+				const float Value = Score(Record.m_End, Record.m_Stable);
+				if((!Found && Value < BestScore) || (Reached && (!Found || Record.m_Tick < History[Endpoint].m_Tick)))
+				{
+					Endpoint = Entry.m_Record;
+					BestScore = Value;
+					pEndWorld = Entry.m_pWorld;
+					Found = Reached;
+				}
+			}
+		return !Frontier.empty() || AddPrefix();
+	};
+	if(!SyncPrefix())
+		return false;
+	while(!Frontier.empty() && Expanded < Request.m_MaxExpansions && !Cancelled())
+	{
+		if(!SyncPrefix())
+			return false;
+		// Always evaluate a braking successor, then respect the deadline between
+		// candidates. Freeze traversal can require many native ticks per edge.
+		if(Expanded && std::chrono::duration<double, std::milli>(TClock::now() - Began).count() >= Request.m_BudgetMs)
+			break;
+		CFront Parent = *Frontier.begin();
+		Frontier.erase(Frontier.begin());
+		const CRecord ParentRecord = History[Parent.m_Record];
+		if(ParentRecord.m_Tick >= Request.m_MaxTicks)
+			continue;
+		++Expanded;
+		int TriedCandidates = 0;
+		for(const auto &Candidate : Actions(*Parent.m_pWorld, Request, GuideContext.TargetPoint, pTargetGuide.get()))
+		{
+			if(Cancelled() || History.size() >= 65536 ||
+				(TriedCandidates >= (Expanded == 1 ? 12 : 1) &&
+					std::chrono::duration<double, std::milli>(TClock::now() - Began).count() >= Request.m_BudgetMs))
+				break;
+			++TriedCandidates;
+			if(!Scratch.RestoreWorldForSimulation(*Parent.m_pWorld))
+				continue;
+			CRecord Child;
+			Child.m_Parent = Parent.m_Record;
+			Child.m_Tick = ParentRecord.m_Tick;
+			Child.m_Stable = ParentRecord.m_Stable;
+			bool Valid = true;
+			for(int i = 0; Child.m_Tick < Request.m_MaxTicks; ++i)
+			{
+				const auto Before = CHelpersCharacterState::Capture(Scratch, Request.m_ActorId);
+				const bool Waiting = Before.m_Character.m_FreezeTime > 0 && !Before.m_Character.m_CanMoveInFreeze &&
+						     !Scratch.GetCharacterById(Request.m_ActorId)->Core()->m_DeepFrozen;
+				if(i >= 5 && !Waiting)
+					break;
+				const auto HammerReady = [&]() {
+					const CCharacter *pActor = Scratch.GetCharacterById(Request.m_ActorId);
+					const CCharacter *pTarget = Scratch.GetCharacterById(Request.m_TargetId);
+					return pActor && pTarget && !pActor->GetReloadTimer() && !pActor->Core()->m_HammerHitDisabled &&
+					       pActor->Core()->m_aWeapons[WEAPON_HAMMER].m_Got &&
+					       distance(pActor->Core()->m_Pos, pTarget->Core()->m_Pos) <= Request.m_FireDistance;
+				};
+				const bool CouldHammer = HammerReady();
+				const bool WasAtGoal = Goal(Scratch, Request);
+				const bool Standing = EscortStanding(Scratch, Request);
+				CNetObj_PlayerInput Input = Waiting || Standing ? Released(Before.m_Character.m_LatestInput) : Candidate.m_Input;
+				if(i > 0 && !Waiting && !Standing)
+				{
+					Input.m_Fire = ((Candidate.m_Input.m_Fire & 0x3f) + (Candidate.m_Input.m_Fire & 1)) & 0x3f;
+					Input.m_WantedWeapon = 0;
+				}
+				if(Cancelled() || !Tick(Scratch, Request, Input))
+				{
+					Valid = false;
+					break;
+				}
+				Child.m_vInputs.push_back(Input);
+				++Child.m_Tick;
+				const bool AtGoal = Goal(Scratch, Request);
+				Child.m_Stable = AtGoal ? Child.m_Stable + 1 : 0;
+				const auto After = CHelpersCharacterState::Capture(Scratch, Request.m_ActorId);
+				if(Input.m_Hook && After.m_HookState == HOOK_GRABBED &&
+					(After.m_HookedPlayer != Candidate.m_HookTarget || !PlayerHookAllowed(Request, After.m_HookedPlayer)))
+				{
+					Valid = false;
+					break;
+				}
+				const bool Event = Before.m_HookState != After.m_HookState || Before.m_HookedPlayer != After.m_HookedPlayer ||
+						   Before.m_Jumped != After.m_Jumped || Before.m_Character.m_AttackTick != After.m_Character.m_AttackTick ||
+						   CouldHammer != HammerReady() || WasAtGoal != AtGoal;
+				if((Child.m_Stable >= 3 || Event) && SafeEndpoint(Scratch, Request.m_ActorId))
+					break;
+			}
+			if(!Valid || Child.m_vInputs.empty())
+				continue;
+			Child.m_End = Sample(Scratch, Request);
+			const float Value = Score(Child.m_End, Child.m_Stable);
+			const float Rank = Child.m_Tick + 1.5f * Value / 15.0f;
+			if(Frontier.size() >= 512 && Rank >= Frontier.rbegin()->m_Rank && Value >= BestScore)
+				continue;
+			auto pWorld = std::make_shared<CGameWorld>();
+			if(!pWorld->CopyWorldForSimulation(Scratch))
+				continue;
+			History.push_back(std::move(Child));
+			const int Index = (int)History.size() - 1;
+			const bool Reached = History[Index].m_Stable >= 3;
+			if(SafeEndpoint(Scratch, Request.m_ActorId) &&
+				((!Found && Value < BestScore) || (Reached && (!Found || History[Index].m_Tick < History[Endpoint].m_Tick))))
+			{
+				Endpoint = Index;
+				BestScore = Value;
+				pEndWorld = pWorld;
+				Found = Reached;
+			}
+			Frontier.insert({Rank, Index, std::move(pWorld)});
+			if(Frontier.size() > 512)
+				Frontier.erase(std::prev(Frontier.end()));
+		}
+		if(Found)
+			break;
+	}
+	if(Cancelled() || !SyncPrefix() || Endpoint <= 0 || !pEndWorld || !Chain(History, Endpoint, vChain))
+		return false;
+	CHelpersResult Verified;
+	Verified.m_RootTick = RootTick;
+	Verified.m_Expansions = Expanded;
+	Verified.m_ReachedGoal = Found;
+	CGameWorld Replay;
+	if(!Replay.CopyWorldForSimulation(*pRoot))
+		return false;
+	Verified.m_vSamples.push_back(Sample(Replay, Request));
+	Verified.m_vPath.push_back(Verified.m_vSamples.back().m_Actor.m_Pos);
+	for(int Index : vChain)
+	{
+		const CRecord &Record = History[Index];
+		for(const auto &Input : Record.m_vInputs)
+		{
+			if(Cancelled() || !Tick(Replay, Request, Input))
+				return false;
+			Verified.m_vInputs.push_back(Input);
+			Verified.m_vSamples.push_back(Sample(Replay, Request));
+			Verified.m_vPath.push_back(Verified.m_vSamples.back().m_Actor.m_Pos);
+		}
+		const auto &Actual = Verified.m_vSamples.back();
+		if(!SameCharacter(Actual.m_Actor, Record.m_End.m_Actor) || !SameCharacter(Actual.m_Target, Record.m_End.m_Target))
+			return false;
+	}
+	std::vector<CNetObj_PlayerInput> FinalPrefix;
+	if(!FetchPrefix(FinalPrefix) || FinalPrefix.size() > Verified.m_vInputs.size() ||
+		!std::equal(FinalPrefix.begin(), FinalPrefix.end(), Verified.m_vInputs.begin(), SameInput) ||
+		Replay.GameTick() != pEndWorld->GameTick() || !PfOrdinary::SamePrng(Replay, *pEndWorld) || !SafeEndpoint(Replay, Request.m_ActorId))
+		return false;
+	Result = std::move(Verified);
+	return true;
 }
 
 bool CBotNet::PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined)
@@ -3431,6 +4361,8 @@ void CBotNet::PfThreadWorker(PfAStarRunContext Context)
 		m_PfARefinedPath.clear();
 		m_PfARefinedSegs.clear();
 	}
+	if(Ordinary)
+		PfInfoFinish(false, Context.InfoRunId, PfInfoRetainedBytes(false), m_PfARefined);
 	m_PfThreadResult.store(Found ? 1 : -1);
 	m_PfThreadRunning.store(false);
 }
@@ -4182,6 +5114,8 @@ void CBotNet::PfThreadStart()
 	m_PfThreadCancel.store(false);
 	m_PfThreadRunning.store(true);
 	PfAStarRunContext Context = PfMakeAStarRunContext();
+	if(!Context.ExactGoal)
+		Context.InfoRunId = m_PfInfoRunId ? m_PfInfoRunId : PfInfoBegin(false);
 	m_PfRunFreezeSupport = Context.FreezeSupport != 0;
 	m_PfThread = std::thread(&CBotNet::PfThreadWorker, this, Context);
 }

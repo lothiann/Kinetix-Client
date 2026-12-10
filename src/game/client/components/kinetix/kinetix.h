@@ -24,13 +24,11 @@
 
 class CCharacter;
 class CGameWorld;
+class CHelpersController;
 class CRtPfSimulationSnapshot;
 
 // Pathfinder constants
 static const int PF_MAX_MAP_SIZE = 2048;
-
-// Helpers plan constants
-static const int HELPERS_MAX_TICKS = 1024; // max ticks in one helpers plan
 
 // =========================================================
 // Pathfinder tab (Kinetix→Pathfinder) — offline input search
@@ -149,18 +147,14 @@ struct PfBacktrackEntry
 };
 
 // =========================================================
-// Helpers plan — cached physics input package per dummy
-// (ComputeHelpersPath builds it, ApplyHelpersPlan replays it)
+// Helpers preview. The controller owns the verified inputs and absolute clock.
 // =========================================================
 struct CHelpersPlan
 {
-        CNetObj_PlayerInput aInputs[HELPERS_MAX_TICKS]; // the winning input package
-        int NumTicks;           // how many ticks in the package
-        int CurrentTick;        // which tick of the package we're currently applying
-        int ComputeTick;        // game tick when this was computed
-        int TargetTX, TargetTY; // target tile at compute time (for invalidation)
-        vec2 BotPos;            // bot position at compute time (for invalidation)
-        std::vector<vec2> vPath; // predicted positions for rendering
+        int NumTicks;
+        int CurrentTick;
+        int ComputeTick;
+        std::vector<vec2> vPath;
 
         CHelpersPlan() { Reset(); }
 
@@ -169,14 +163,10 @@ struct CHelpersPlan
                 NumTicks = 0;
                 CurrentTick = 0;
                 ComputeTick = 0;
-                TargetTX = -1;
-                TargetTY = -1;
-                BotPos = vec2(0, 0);
                 vPath.clear();
         }
 
         bool IsValid() const { return NumTicks > 0; }
-        bool IsExpired(int CacheTicks) const { return CurrentTick >= NumTicks || CurrentTick >= CacheTicks; }
 };
 
 // =========================================================
@@ -209,8 +199,9 @@ struct CBotNetDummy
 
         // Random aim timing
 
-        // Helpers plan (physics movement cache)
+        // Helpers preview (input playback belongs to CHelpersController).
         CHelpersPlan m_HelpersPlan;
+        bool m_AledOwnsInput;
 
         // Copy moves
         int m_LastTargetAttackTick;
@@ -251,6 +242,8 @@ struct CBotNetDummy
                 m_StuckTicks = 0;
                 m_PathfinderGoActive = false;
                 m_PathfinderGoPos = vec2(0, 0);
+                m_HelpersPlan.Reset();
+                m_AledOwnsInput = false;
                 m_LastTargetAttackTick = -1;
                 m_MacroRecording = false;
                 m_MacroPlaying = false;
@@ -414,6 +407,7 @@ public:
         char m_aBotsIDsStr[256];
         char m_aRescueIDsStr[256];
         char m_aHelpersDummyIDsStr[256];
+        std::unique_ptr<CHelpersController> m_pHelpersController;
 
         // Pathfinder tab (Kinetix→Pathfinder) — chunk-based mini TAS maker.
         // State machine driven by m_PfState; trajectory in m_PfVPath.
@@ -542,6 +536,26 @@ public:
                 KxPfGMap m_GreedyG;
         };
         PfAStarSearchState m_PfSearch;
+        struct SPfUiStats
+        {
+                bool Running = false;
+                bool Finished = false;
+                bool Started = false;
+                bool ReachedFinish = false;
+                float Percent = 0.0f;
+                int DoneTiles = 0;
+                int TotalTiles = 0;
+                double Time = 0.0;
+                double RaceTime = -1.0;
+                double GenerationTime = 0.0;
+                double Eta = -1.0;
+                uint64_t Nodes = 0;
+                uint64_t Expansions = 0;
+                uint64_t MemoryBytes = 0;
+                uint64_t RawMemoryBytes = 0;
+                uint64_t Compressions = 0;
+                uint64_t RunId = 0;
+        };
         struct SRtPfExternalInput;
         struct PfAStarRunContext
         {
@@ -609,6 +623,9 @@ public:
                 int RtCommitTicks = 3;
                 bool RtPlayerPrediction = true;
                 const std::vector<SRtPfExternalInput> *pRtExternalInputs = nullptr;
+                // Telemetry is opt-in for the tab and RT; other search callers
+                // retain their existing state and do not publish UI statistics.
+                uint64_t InfoRunId = 0;
         };
 	struct SRtPfExternalInput
 	{
@@ -764,6 +781,7 @@ public:
 		int Freeze = 0;
 	};
 	uint64_t m_RtPfEpoch = 0; // guarded with the root request and mailbox
+	uint64_t m_RtPfInfoRunId = 0; // same root-request mutex, separate from the worker's Run
 	std::vector<CNetObj_PlayerInput> m_RtPfStartupInputs; // actual braking inputs at AnchorTick + index + 1
 	SRtPfRootStamp m_RtPfOutRoot;
 	SRtPfRootStamp m_RtPfStartRoot;
@@ -837,6 +855,7 @@ public:
         void OnUpdate() override;
         void OnRender() override;
         void OnReset() override;
+        void OnShutdown() override;
         void OnMapLoad() override;
         bool OnInput(const IInput::CEvent &Event) override;
 
@@ -847,9 +866,10 @@ public:
         // in the first non-freeze tile. Returns true when it owns this tick.
         bool ProcessAledBot(CGameClient *pGame, CNetObj_PlayerInput *pInput, int Dummy, CBotNetDummy &State, int LocalID);
 
-        // Helpers (attack/rescue/escort) — the whole feature for one dummy
-        // tick: target selection, movement, aim/hook/fire (attack.cpp).
-        void UpdateHelpers(CGameClient *pGame, CNetObj_PlayerInput *pInput, int Dummy, CBotNetDummy &State, int LocalID);
+        // Helpers capture completed prediction; playback owns the final packet.
+        void UpdateHelpersController();
+        void OnHelpersPrediction();
+        bool ApplyHelpersInput(int Dummy, CNetObj_PlayerInput *pInput);
 
         // Check if botnet is active for a specific dummy
         bool IsDummyActive(int Dummy) const;
@@ -892,27 +912,15 @@ public:
         bool IsTileWalkable(int tx, int ty);
         bool IsTileFreeze(int tx, int ty);
         void ComputePathfinder(int botTX, int botTY, int targetTX, int targetTY, CBotNetDummy &State);
-        // Rescue guidance: multi-source safe-tile rings around a frozen ally,
-        // freeze tiles impassable.  Fills m_pfDist + flow on success.
-        void ComputePathfinderRescue(int botTX, int botTY, int targetTX, int targetTY, CBotNetDummy &State);
         // Route distance to the nearest freeze tile for the whole grid:
         // multi-source BFS from freeze tiles through walkable tiles only
         // (walls are never crossed).  255 = no freeze in reach.  Feeds the
         // A* danger cost and the survival retreat.
         void ComputeFreezeDistField();
         bool HasLineOfSightTiles(int r1, int c1, int r2, int c2);
-        // walkable + no LOS-visible freeze within SAFETY_MARGIN — survival check
-        bool IsSafeSpot(int tx, int ty);
         void ComputeFlowForTile(int r, int c, CBotNetDummy &State);
-        void RescueFlowForTile(int r, int c, CBotNetDummy &State); // rescue FMM gradient
         void GetMovementFromFlow(const CBotNetDummy &State, bool &outLeft, bool &outRight, bool &outJump);
 
-        // Helpers physics plan (pathfinder.cpp) — greedy on-the-fly builder:
-        // the plan is built window by window (12 ticks of real physics per
-        // step) straight along the freeze-walled grid field; any freeze
-        // contact kills the window.  Drives attack/rescue/escort movement.
-        void ComputeHelpersPath(int Dummy, const vec2 &MyPos, int botTX, int botTY, int targetTX, int targetTY, CBotNetDummy &State);
-        void ApplyHelpersPlan(int Dummy, CNetObj_PlayerInput *pInput, CBotNetDummy &State);
         void RenderPackage(int Dummy);
         void RenderVectorField();
 
@@ -960,6 +968,9 @@ public:
         void PfGetUiStats(bool &outRunning, bool &outFinished, float &outPercent, int &outDoneTiles,
                 int &outTotalTiles, double &outElapsedSec, double &outEtaSec,
                 double &outPathTimeSec, double &outGenTimeSec);
+        // Main-thread read: copies a published snapshot, never native search
+        // containers. Memory is estimated retained storage, not process RSS.
+        void PfGetInfoStats(bool RealTime, SPfUiStats &Stats);
         bool PfBacktrack();              // try alternative candidates from backtrack buffer
 
         void UpdatePfTileEditor();
@@ -1144,6 +1155,19 @@ public:
         void SendToDummies(const char *pIds, const char *pCmd);
 
 private:
+        std::mutex m_PfInfoMutex;
+        std::array<SPfUiStats, 2> m_aPfInfoStats{};
+        std::array<double, 2> m_aPfInfoStartedAt{};
+        uint64_t m_PfInfoRunSerial = 0;
+        uint64_t m_PfInfoRunId = 0; // main-thread start; copied into the worker context
+        uint64_t PfInfoBegin(bool RealTime);
+        void PfInfoClear(bool RealTime);
+        void PfInfoResetTab();
+        void PfInfoPublish(bool RealTime, const SPfUiStats &Stats);
+        void PfInfoFinish(bool RealTime, uint64_t RunId, uint64_t RetainedBytes, bool ValidRoute = true);
+        uint64_t PfInfoRetainedBytes(bool RealTime);
+        static uint64_t PfInfoResultBytes(const PfChunkResult &Result);
+
         // =========================================================
         // Internal helpers (v1.56.32 refactor — extracted from ProcessDummy
         // and the two Compute*Pathfinder methods to kill duplication and
@@ -1165,43 +1189,6 @@ private:
         //   reloadSlot 1 = separate (Attack-BranchB / smart-rescue)
         // Returns true when LoadMapGrid() was called.
         bool MaybeReloadMapGrid(int reloadSlot);
-
-        // The stand-distance used by the "stand when close" check, depending
-        // on whether the current target is the main player and not a rescue
-        // target.  Replaces the 6x duplicated ternary.
-        float EffectiveStandDist(bool TargetIsMain, bool TargetIsRescue) const;
-
-        // Hook pulse cycle (ticks) — fixed 1s pulse (v1.56.258).  Replaces 2x identical calc.
-        int ComputeHookTicksCycle() const;
-
-        // --- Helpers internals (attack.cpp) ---
-        // Target selection: rescue → attack → escort.  For rescue it runs
-        // ComputePathfinderRescue, leaving the rescue field in m_pfDist.
-        // Returns the target client id or -1.
-        int FindHelpersTarget(CGameClient *pGame, int LocalID, const vec2 &MyPos, CBotNetDummy &State,
-                bool &TargetIsMain, bool &TargetIsRescue, bool &TargetExplicit);
-        // Movement for the picked target: guidance field + physics plan with a
-        // grid-flow fallback.  Returns true while the plan owns the inputs.
-        bool MoveToHelpersTarget(CGameClient *pGame, CNetObj_PlayerInput *pInput, int Dummy, CBotNetDummy &State,
-                int LocalID, int TargetID, const vec2 &MyPos, const vec2 &TPos, float dx, bool TargetIsRescue);
-        // Old AutoHook pulse: hook the target within range when the line is
-        // clear (LineBlocked == no wall and no other tee in between).
-        void UpdateHelpersHook(CNetObj_PlayerInput *pInput, CBotNetDummy &State, float Dist,
-                bool CanShoot, bool TargetIsRescue, bool tgtFrozen, bool LineBlocked);
-        // Shared field-walker for targeting and idle safety: refreshes the
-        // per-tile flow, replays/builds the physics plan toward (gtx, gty)
-        // and falls back to grid flow.  JumpProbeDX gives the jump-over probe
-        // direction (0 = use the flow's horizontal sign); BlockerId is the
-        // tee the probe ignores (-1 = jump over anyone).  Returns true while
-        // the plan owns the inputs.
-        bool MoveAlongField(CGameClient *pGame, CNetObj_PlayerInput *pInput, int Dummy, CBotNetDummy &State,
-                int LocalID, const vec2 &MyPos, int gtx, int gty, float JumpProbeDX, int BlockerId);
-        // Idle safety: an AFK bot never sits where a hook/hammer can shove it
-        // into freeze — it retreats to the nearest tile with no freeze within
-        // margin.  Returns 0 = nothing to do (caller idles), 1 = plan active,
-        // 2 = grid fallback already drove the bot.
-        int MoveToSafety(CGameClient *pGame, CNetObj_PlayerInput *pInput, int Dummy, CBotNetDummy &State,
-                int LocalID, const vec2 &MyPos);
 
         // --- ProcessDummy sub-steps (each returns true when it handled the
         //     tick and ProcessDummy should return immediately; false = fall

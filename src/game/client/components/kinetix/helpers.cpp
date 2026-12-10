@@ -10,13 +10,13 @@
 void CBotNet::ResetAndCommitInput(CGameClient *pGame, CNetObj_PlayerInput *pInput, int Dummy)
 {
         // Zero movement inputs, advance the fire-release bit so a held fire
-        // doesn't get stuck, mask fire to the valid 2-bit state.
+        // doesn't get stuck, preserving the protocol's six-bit counter.
         pInput->m_Direction = 0;
         pInput->m_Jump = 0;
         pInput->m_Hook = 0;
         if((pInput->m_Fire & 1) != 0)
                 pInput->m_Fire++;
-        pInput->m_Fire &= INPUT_STATE_MASK;
+        pInput->m_Fire &= 0x3f;
         // The HUD key arrows (cl_show_direction) are rendered from
         // m_aInputData[Dummy]. A dummy that just went idle or frozen keeps its
         // last committed direction there, which left a ghost arrow until the
@@ -78,21 +78,6 @@ bool CBotNet::MaybeReloadMapGrid(int reloadSlot)
                 return true;
         }
         return false;
-}
-
-float CBotNet::EffectiveStandDist(bool TargetIsMain, bool TargetIsRescue) const
-{
-        // When targeting the main player and not in attack-main mode (and not a
-        // rescue target), use the larger g_Config.m_KxMainStandDist so the bot keeps some
-        // distance; otherwise g_Config.m_KxStandDist.
-        return (TargetIsMain && !TargetIsRescue) ? (float)g_Config.m_KxMainStandDist : (float)g_Config.m_KxStandDist; // v1.56.258: attack-main mode removed
-}
-
-int CBotNet::ComputeHookTicksCycle() const
-{
-        // Hook pulse period in ticks. v1.56.258: fixed 1-second (50 ticks) pulse.
-        int cycle = 50; // v1.56.258: hardcoded (KxAtkHookDelay removed)
-        return cycle < 2 ? 2 : cycle;
 }
 
 // =========================================================

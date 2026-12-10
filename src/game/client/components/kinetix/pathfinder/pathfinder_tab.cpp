@@ -54,6 +54,7 @@ void CBotNet::PfClearSearchState()
 	m_PfFullInputsIdx = 0;
 	m_PfUiBestDone = 0;
 	m_PfUiBestTotal = 0;
+	PfInfoResetTab();
 }
 
 // Start a fresh search from the active player's predicted state.
@@ -134,6 +135,8 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 		m_PfBacktrack[i].Reset();
 
 	PfClearSearchState();
+	if(!m_PfUseExactGoal)
+		m_PfInfoRunId = PfInfoBegin(false);
 
 	m_PfVPath.push_back(Start);
 
@@ -150,6 +153,8 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 	if(vFinishes.empty())
 	{
 		dbg_msg("pathfinder", "PfResetRun: no finish tiles (paint custom finish tiles or play a map with finish)");
+		if(!m_PfUseExactGoal)
+			PfInfoFinish(false, m_PfInfoRunId, PfInfoRetainedBytes(false), false);
 		return false;
 	}
 
@@ -177,6 +182,8 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 		delete m_PfBaseWorld;
 		m_PfBaseWorld = nullptr;
 		dbg_msg("pathfinder", "PfResetRun: could not capture an isolated simulation world");
+		if(!m_PfUseExactGoal)
+			PfInfoFinish(false, m_PfInfoRunId, PfInfoRetainedBytes(false), false);
 		return false;
 	}
 	m_PfLocalID = ClientId;
@@ -412,6 +419,151 @@ static double PfNowSec()
 	return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+uint64_t CBotNet::PfInfoBegin(bool RealTime)
+{
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	const int Index = RealTime ? 1 : 0;
+	SPfUiStats &Stats = m_aPfInfoStats[Index];
+	Stats = {};
+	if(++m_PfInfoRunSerial == 0)
+		++m_PfInfoRunSerial;
+	Stats.RunId = m_PfInfoRunSerial;
+	Stats.Running = true;
+	m_aPfInfoStartedAt[Index] = PfNowSec();
+	return Stats.RunId;
+}
+
+void CBotNet::PfInfoClear(bool RealTime)
+{
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	const int Index = RealTime ? 1 : 0;
+	m_aPfInfoStats[Index] = {};
+	m_aPfInfoStartedAt[Index] = 0.0;
+}
+
+void CBotNet::PfInfoResetTab()
+{
+	// TAS preparation sets ExactGoal before both reset and restore. Its
+	// temporary use of the solver must preserve completed ordinary Info.
+	if(!m_PfUseExactGoal || !m_MapGridLoaded)
+	{
+		PfInfoClear(false);
+		m_PfInfoRunId = 0;
+	}
+}
+
+void CBotNet::PfInfoPublish(bool RealTime, const SPfUiStats &Stats)
+{
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	SPfUiStats &Published = m_aPfInfoStats[RealTime ? 1 : 0];
+	if(Stats.RunId == 0 || Stats.RunId != Published.RunId || !Published.Running)
+		return;
+	Published = Stats;
+	Published.Running = true;
+	Published.Finished = false;
+}
+
+void CBotNet::PfInfoFinish(bool RealTime, uint64_t RunId, uint64_t RetainedBytes, bool ValidRoute)
+{
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	const int Index = RealTime ? 1 : 0;
+	SPfUiStats &Stats = m_aPfInfoStats[Index];
+	if(RunId == 0 || Stats.RunId != RunId)
+		return;
+	if(Stats.Running)
+		Stats.GenerationTime = std::max(0.0, PfNowSec() - m_aPfInfoStartedAt[Index]);
+	Stats.Running = false;
+	Stats.Finished = true;
+	Stats.MemoryBytes = RetainedBytes;
+	Stats.RawMemoryBytes = RetainedBytes; // Native search does not compress storage.
+	if(!ValidRoute)
+	{
+		Stats.Time = 0.0;
+		Stats.Started = false;
+		Stats.ReachedFinish = false;
+	}
+	if(!Stats.ReachedFinish)
+		Stats.RaceTime = -1.0;
+	Stats.Eta = Stats.ReachedFinish ? 0.0 : -1.0;
+}
+
+namespace
+{
+	template<typename T>
+	uint64_t PfInfoBufferBytes(const std::vector<T> &Buffer)
+	{
+		return (uint64_t)Buffer.capacity() * sizeof(T);
+	}
+}
+
+// Called by the coordinator or after joining it. Only persistent route/model
+// storage is charged here; the coordinator adds its local native collections.
+uint64_t CBotNet::PfInfoRetainedBytes(bool RealTime)
+{
+	uint64_t Bytes = 0;
+	const uint64_t Cells = m_MapWidth > 0 && m_MapHeight > 0 ? (uint64_t)m_MapWidth * m_MapHeight : 0;
+	if(RealTime)
+	{
+		std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+		const CGameWorld *pBase = m_RtPfAStar.BaseWorld.get();
+		if(pBase)
+			Bytes += pBase->SimulationMemoryUsage();
+		for(const CGameWorld *pWorld : {m_RtPfAStar.PendingBaseWorld.get(), m_RtPfAStar.SimWorld.get()})
+			if(pWorld)
+				Bytes += pBase ? pWorld->SimulationMemoryUsageComparedTo(*pBase) : pWorld->SimulationMemoryUsage();
+		Bytes += PfInfoBufferBytes(m_RtPfInputs) + PfInfoBufferBytes(m_RtPfPath) + PfInfoBufferBytes(m_RtPfHookSegs) +
+			 PfInfoBufferBytes(m_RtPfExpectedStates) + PfInfoBufferBytes(m_RtPfExpectedFreeze) +
+			 PfInfoBufferBytes(m_RtPfOutInputs) + PfInfoBufferBytes(m_RtPfOutPath) + PfInfoBufferBytes(m_RtPfOutSegs) +
+			 PfInfoBufferBytes(m_RtPfOutStates) + PfInfoBufferBytes(m_RtPfOutFreeze) + PfInfoBufferBytes(m_RtPfPreviewPath) +
+			 PfInfoBufferBytes(m_RtPfStartupInputs) +
+			 PfInfoBufferBytes(m_RtPfModelInputs) + PfInfoBufferBytes(m_RtPfModelContext) +
+			 PfInfoBufferBytes(m_RtPfAStar.GoalTiles) + PfInfoBufferBytes(m_RtPfAStar.ExternalInputs) +
+			 PfInfoBufferBytes(m_RtPfAStar.PendingIncrementalInputs) + PfInfoBufferBytes(m_RtPfAStar.FlowField) +
+			 PfInfoBufferBytes(m_RtPfAStar.ForbiddenGrid) + PfInfoBufferBytes(m_RtPfAStar.CustomFinishGrid);
+		// Main-thread-only editor buffers and passed-path render history are
+		// outside this search-owned estimate; they are not guarded by this mutex.
+	}
+	else
+	{
+		std::lock_guard<std::mutex> Lock(m_PfDataMutex);
+		if(m_PfBaseWorld)
+			Bytes += m_PfBaseWorld->SimulationMemoryUsage();
+		if(m_PfSimWorld)
+			Bytes += m_PfBaseWorld ? m_PfSimWorld->SimulationMemoryUsageComparedTo(*m_PfBaseWorld) : m_PfSimWorld->SimulationMemoryUsage();
+		Bytes += PfInfoBufferBytes(m_PfFullInputs) + PfInfoBufferBytes(m_PfVPath) + PfInfoBufferBytes(m_PfVHookSegs) +
+			 PfInfoBufferBytes(m_PfARefinedInputs) + PfInfoBufferBytes(m_PfARefinedPath) + PfInfoBufferBytes(m_PfARefinedSegs) +
+			 PfInfoBufferBytes(m_PfVPathRender) + PfInfoBufferBytes(m_PfVHookSegsRender) +
+			 PfInfoBufferBytes(m_PfVBranchSegsRender) + PfInfoBufferBytes(m_PfVBranchCache) +
+			 PfInfoBufferBytes(m_PfFinishTiles) + PfInfoBufferBytes(m_PfForbiddenTiles) + PfInfoBufferBytes(m_PfCustomFinishTiles);
+		Bytes += (m_PfFlowField ? Cells * sizeof(float) : 0) + (m_pForbiddenGrid ? Cells : 0) + (m_pCustomFinishGrid ? Cells : 0);
+		if(m_PfScoreField && m_PfScoreFieldW > 0 && m_PfScoreFieldH > 0)
+			Bytes += (uint64_t)m_PfScoreFieldW * m_PfScoreFieldH * sizeof(float);
+	}
+	return Bytes;
+}
+
+uint64_t CBotNet::PfInfoResultBytes(const PfChunkResult &Result)
+{
+	return sizeof(Result) + PfInfoBufferBytes(Result.inputs) + PfInfoBufferBytes(Result.traj) +
+	       PfInfoBufferBytes(Result.hookSegs) + PfInfoBufferBytes(Result.states) +
+	       PfInfoBufferBytes(Result.freezes) + PfInfoBufferBytes(Result.hookTicks);
+}
+
+void CBotNet::PfGetInfoStats(bool RealTime, SPfUiStats &Stats)
+{
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	const int Index = RealTime ? 1 : 0;
+	Stats = m_aPfInfoStats[Index];
+	if(Stats.Running)
+	{
+		Stats.GenerationTime = std::max(0.0, PfNowSec() - m_aPfInfoStartedAt[Index]);
+		if(Stats.Percent >= 0.5f && Stats.Percent < 100.0f && Stats.GenerationTime > 0.05)
+			Stats.Eta = Stats.GenerationTime * (100.0 - Stats.Percent) / Stats.Percent;
+	}
+	if(!Stats.Started || (!Stats.Running && !Stats.ReachedFinish))
+		Stats.RaceTime = -1.0;
+}
+
 // Per-update step of the state machine. The search itself runs on the
 // worker thread; this polls the result and drives the playback cursor.
 void CBotNet::UpdatePathfinder()
@@ -488,6 +640,7 @@ void CBotNet::UpdatePathfinder()
 			m_PfFullInputsIdx = 0;
 			m_PfAGoalIdx = -1;
 		}
+		PfInfoFinish(false, m_PfInfoRunId, PfInfoRetainedBytes(false), m_PfAPathReady);
 		m_PfState = PF_STATE_FINISHED;
 		return;
 	}
@@ -579,6 +732,21 @@ void CBotNet::PfGetUiStats(bool &outRunning, bool &outFinished, float &outPercen
 	int &outDoneTiles, int &outTotalTiles, double &outElapsedSec, double &outEtaSec,
 	double &outPathTimeSec, double &outGenTimeSec)
 {
+	if(!m_PfUseExactGoal)
+	{
+		SPfUiStats Stats;
+		PfGetInfoStats(false, Stats);
+		outRunning = Stats.Running;
+		outFinished = Stats.Finished;
+		outPercent = Stats.Percent;
+		outDoneTiles = Stats.DoneTiles;
+		outTotalTiles = Stats.TotalTiles;
+		outElapsedSec = Stats.GenerationTime;
+		outEtaSec = Stats.Eta;
+		outPathTimeSec = Stats.Time;
+		outGenTimeSec = Stats.GenerationTime;
+		return;
+	}
 	outRunning = (m_PfState == PF_STATE_RUNNING);
 	outFinished = (m_PfState == PF_STATE_FINISHED);
 	outPercent = 0.0f;
