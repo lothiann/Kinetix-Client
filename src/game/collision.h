@@ -8,6 +8,7 @@
 #include <engine/shared/protocol.h>
 
 #include <map>
+#include <memory>
 #include <vector>
 
 class CTile;
@@ -36,9 +37,20 @@ class CCollision
 public:
 	CCollision();
 	~CCollision();
+	CCollision(const CCollision &) = delete;
+	CCollision &operator=(const CCollision &) = delete;
 
 	void Init(CLayers *pLayers);
 	void Unload();
+	// Freezes live map data once. Further simulation copies share owned layers
+	// until a setter detaches the layer it writes, including door collision.
+	// No CLayers/map-file pointers are retained by the simulation copy.
+	bool CopyForSimulation(const CCollision &From);
+	// Object/buffer bytes, excluding allocator bookkeeping. Shared storage can
+	// be excluded when an epoch's immutable model is already accounted for.
+	size_t SimulationMemoryUsage(bool IncludeShared = true) const;
+	// Private bytes plus layer/teleporter allocations different from Model.
+	size_t SimulationMemoryUsageComparedTo(const CCollision &Model) const;
 	void FillAntibot(CAntibotMapData *pMapData) const;
 
 	bool CheckPoint(float x, float y) const { return IsSolid(round_to_int(x), round_to_int(y)); }
@@ -170,12 +182,19 @@ public:
 	 */
 	size_t TeleAllSize(int Number);
 
-	const std::vector<vec2> &TeleIns(int Number) { return m_TeleIns[Number]; }
-	const std::vector<vec2> &TeleOuts(int Number) { return m_TeleOuts[Number]; }
-	const std::vector<vec2> &TeleCheckOuts(int Number) { return m_TeleCheckOuts[Number]; }
-	const std::vector<vec2> &TeleOthers(int Number) { return m_TeleOthers[Number]; }
+	const std::vector<vec2> &TeleIns(int Number);
+	const std::vector<vec2> &TeleOuts(int Number);
+	const std::vector<vec2> &TeleCheckOuts(int Number);
+	const std::vector<vec2> &TeleOthers(int Number);
 
 private:
+	struct SSimulationData;
+	std::unique_ptr<SSimulationData> m_pSimulationData;
+	const std::map<int, std::vector<vec2>> &TeleData(int Type) const;
+	std::map<int, std::vector<vec2>> &MutableTeleData(int Type);
+	bool OldTeleportHook() const;
+	bool OldTeleportWeapons() const;
+
 	CLayers *m_pLayers;
 
 	int m_Width;

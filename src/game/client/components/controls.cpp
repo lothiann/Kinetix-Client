@@ -876,13 +876,6 @@ int CControls::SnapInput(int *pData)
                 Send = Send || m_aInputData[g_Config.m_ClDummy].m_PrevWeapon != m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
                 Send = Send || time_get() > m_LastSendTime + time_freq() / 25; // send at least 25 Hz
 
-                // RT Pathfinder playback: the plan input must be applied and sent
-                // EVERY game tick. The send-on-change throttle below skips this
-                // whole tail on unchanged-input ticks — then the hook never runs,
-                // plan inputs get skipped (jump impulses, direction changes) and
-                // the tee runs ahead of the plan (desync).
-                if(GameClient()->m_BotNet.m_RtPfState == 1)
-                        Send = true;
                 Send = Send || (GameClient()->m_Snap.m_pLocalCharacter && GameClient()->m_Snap.m_pLocalCharacter->m_Weapon == WEAPON_NINJA && (m_aInputData[g_Config.m_ClDummy].m_Direction || m_aInputData[g_Config.m_ClDummy].m_Jump || m_aInputData[g_Config.m_ClDummy].m_Hook));
 
                 // force send when botnet is active
@@ -953,7 +946,8 @@ int CControls::SnapInput(int *pData)
         if(GameClient()->m_IRC.HasPendingAim(g_Config.m_ClDummy))
                 Send = true;
 
-        if(!Send)
+        // Even while a menu is open, RT consumes exactly one input per tick.
+        if(!Send && !GameClient()->RequiresExactInputTicks())
                 return 0;
 
         // Laser unfreeze silent aim — highest priority (consumes flag set by
@@ -1231,7 +1225,7 @@ int CControls::SnapInput(int *pData)
         // RT Pathfinder real-time playback: apply the next planned input to the
         // live player (same override slot as the TAS real replay; TAS wins when
         // both are active — ApplyRtPfRealInput bails while TAS replays).
-        GameClient()->m_BotNet.ApplyRtPfRealInput(&m_aInputData[g_Config.m_ClDummy]);
+        const bool RtOwnsInput = GameClient()->m_BotNet.ApplyRtPfRealInput(&m_aInputData[g_Config.m_ClDummy]);
 
         // RT Fake Aim is render-only: follow the aim produced by the RT plan,
         // without rewriting the planned input that is sent to the server.
@@ -1440,6 +1434,8 @@ int CControls::SnapInput(int *pData)
         {
                 for(int D = 0; D < MAX_DUMMIES; D++)
                 {
+                        if(RtOwnsInput && D == g_Config.m_ClDummy)
+                                continue;
                         if(D != 0 && !GameClient()->Client()->DummyConnected(D))
                                 continue;
                         int IrcTx = 0, IrcTy = 0;

@@ -5,12 +5,12 @@
 #include "laser.h"
 #include "projectile.h"
 
-#include <engine/shared/config.h>
-
 #include <generated/client_data.h>
 
 #include <game/collision.h>
 #include <game/mapitems.h>
+
+#include <iterator>
 
 // Character, "physical" player's part
 
@@ -275,7 +275,7 @@ void CCharacter::FireWeapon()
 		FullAuto = true;
 
 	// don't fire hammer when player is deep and sv_deepfly is disabled
-	if(!g_Config.m_SvDeepfly && m_Core.m_ActiveWeapon == WEAPON_HAMMER && m_Core.m_DeepFrozen)
+	if(!GameWorld()->PredictionConfig().m_SvDeepfly && m_Core.m_ActiveWeapon == WEAPON_HAMMER && m_Core.m_DeepFrozen)
 		return;
 
 	// check if we gonna fire
@@ -721,7 +721,7 @@ void CCharacter::Tick()
 	if(IsInterfering())
 	{
 		// Disable dynamic interaction based antiping when player moved or hooked a wall
-		if((!m_FreezeTime || g_Config.m_ClAntiPingPlayers != 3) &&
+		if((!m_FreezeTime || GameWorld()->PredictionConfig().m_ClAntiPingPlayers != 3) &&
 			(m_Input.m_Direction != m_PrevInput.m_Direction || m_Input.m_Jump != m_PrevInput.m_Jump || m_Core.m_TriggeredEvents & COREEVENT_HOOK_ATTACH_GROUND))
 		{
 			m_Interfering = false;
@@ -1295,11 +1295,18 @@ void CCharacter::DDRacePostCoreTick()
 	HandleSkippableTiles(CurrentIndex);
 
 	// handle Anti-Skip tiles
-	std::vector<int> vIndices = Collision()->GetMapIndices(m_PrevPos, m_Pos);
-	if(!vIndices.empty())
+	int aIndices[64];
+	const int NumIndices = Collision()->GetMapIndicesBuf(m_PrevPos, m_Pos, aIndices, std::size(aIndices));
+	if(NumIndices < 0)
 	{
-		for(int Index : vIndices)
+		// Unusually long movement keeps the original unbounded traversal.
+		for(int Index : Collision()->GetMapIndices(m_PrevPos, m_Pos))
 			HandleTiles(Index);
+	}
+	else if(NumIndices > 0)
+	{
+		for(int i = 0; i < NumIndices; ++i)
+			HandleTiles(aIndices[i]);
 	}
 	else
 	{
@@ -1325,7 +1332,7 @@ bool CCharacter::Freeze(int Seconds)
 
 bool CCharacter::Freeze()
 {
-	return Freeze(g_Config.m_SvFreezeDelay);
+	return Freeze(GameWorld()->PredictionConfig().m_SvFreezeDelay);
 }
 
 bool CCharacter::Unfreeze()
@@ -1461,7 +1468,7 @@ void CCharacter::AntiPingInterference(int ClientId, bool DisallowReset, bool Has
 	if(!AllowEnablePrediction && !DisallowReset)
 	{
 		// disable antiping on players if a non-predicted player interacts with them, but not player bounces here
-		if(!pChar->m_FreezeTime || g_Config.m_ClAntiPingPlayers != 3)
+		if(!pChar->m_FreezeTime || GameWorld()->PredictionConfig().m_ClAntiPingPlayers != 3)
 		{
 			pChar->m_Interfering = false;
 		}
@@ -1544,7 +1551,7 @@ void CCharacter::Read(CNetObj_Character *pChar, CNetObj_DDNetCharacter *pExtende
 
 			// We wait for the server to tell us who is frozen instead of using predicted Freeze() function
 			// because that can still mispredict and would cause jitter by enabling and disabling antiping
-			if(pExtended->m_FreezeEnd != 0 && g_Config.m_ClAntiPingPlayers == 3)
+			if(pExtended->m_FreezeEnd != 0 && GameWorld()->PredictionConfig().m_ClAntiPingPlayers == 3)
 			{
 				// If wanted, every frozen player will always be predicted to catch them easier
 				m_Interfering = true;

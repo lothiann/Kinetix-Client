@@ -489,6 +489,7 @@ MACRO_CONFIG_INT(KxTasDrawStartEndPos, kx_tas_draw_start_end_pos, 1, 0, 1, CFGFL
 MACRO_CONFIG_INT(KxAvoidFreeze, kx_avoid_freeze, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Avoid Freeze: predict freeze and override input to avoid it")
 
 MACRO_CONFIG_INT(KxAfAvoidFreeze, kx_af_avoid_freeze, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: avoid freeze tiles")
+MACRO_CONFIG_INT(KxAfMode, kx_af_mode, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: prediction mode (0=Base, 1=Ultra)")
 MACRO_CONFIG_INT(KxAfAvoidTeleport, kx_af_avoid_teleport, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: avoid teleport tiles")
 MACRO_CONFIG_INT(KxAfAvoidDeath, kx_af_avoid_death, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: avoid death tiles")
 MACRO_CONFIG_INT(KxAfUnfreeze, kx_af_unfreeze, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: keep the plan safe after leaving a freeze tile")
@@ -498,10 +499,6 @@ MACRO_CONFIG_INT(KxAfPlayerPrediction, kx_af_player_prediction, 1, 0, 1, CFGFLAG
 MACRO_CONFIG_INT(KxAfAfkProtection, kx_af_afk_protection, 0, 0, 60000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: suspend while no input changed for this many ms (0 = off)")
 MACRO_CONFIG_INT(KxAfCheckTicks, kx_af_check_ticks, 26, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: ticks checked for survival in the search")
 MACRO_CONFIG_INT(KxAfKickTicks, kx_af_kick_ticks, 26, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: ticks checked by the cheap constant-input guard")
-MACRO_CONFIG_INT(KxAfHook, kx_af_hook, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: allow hook inputs in the search")
-MACRO_CONFIG_INT(KxAfFire, kx_af_fire, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: allow the search to change fire inputs")
-MACRO_CONFIG_INT(KxAfDirection, kx_af_direction, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: allow direction changes (-1/0/1)")
-MACRO_CONFIG_INT(KxAfJump, kx_af_jump, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: allow jump inputs in the search")
 MACRO_CONFIG_INT(KxAfAim, kx_af_aim, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: scan hook directions in the FOV for a safer aim")
 MACRO_CONFIG_INT(KxAfAngles, kx_af_angles, 5, 1, 50, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: number of FOV segments scanned for the aim")
 MACRO_CONFIG_INT(KxAfFov, kx_af_fov, 90, 5, 360, CFGFLAG_CLIENT | CFGFLAG_SAVE, "AF: aim FOV in degrees (spread angles within this cone)")
@@ -613,34 +610,21 @@ MACRO_CONFIG_INT(KxHitboxesFreezeFilter, kx_hitboxes_freeze_filter, 0, 0, 2, CFG
 MACRO_CONFIG_INT(KxHitboxesTargetsFilterMode, kx_hitboxes_targets_filter_mode, 0, 0, 2, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hitboxes targets filter: 0=both 1=only 2=ignore")
 MACRO_CONFIG_STR(KxHitboxesTargetsFilter, kx_hitboxes_targets_filter, 64, "", CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hitboxes targets filter IDs (empty or no valid IDs = off)")
 
-// Pathfinder tab (Kinetix→Pathfinder) — chunk-based mini TAS maker.
+// Pathfinder tab (Kinetix→Pathfinder).
 // State machine: pathfinding (idle) -> stop (running) -> finish (done, path shown until user clicks).
-MACRO_CONFIG_INT(KxPfAlgorithm, kx_pf_algorithm, 0, 0, 3, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder algorithm: 0=BFS (per-tick A*) 1=Beam 2=RHEA 3=BMCTS")
-MACRO_CONFIG_INT(KxPfBeamWidth, kx_pf_beam_width, 128, 8, 4096, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder Beam: max children kept per expansion (Custom effort uses this value)")
 // v1.56.283: kx_pf_hook_angles removed - the hook fan is always 36 rays (PfEffortHookAngles)
 MACRO_CONFIG_INT(KxPfAStarWeight, kx_pf_astar_weight, 120, 100, 2000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: A* heuristic weight x100 (100 = 1.00 optimal, higher = faster but suboptimal)")
 MACRO_CONFIG_INT(KxPfAStarNodeBudget, kx_pf_astar_node_budget, 10000000, 1000, 100000000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: A* max nodes before giving up (1000-100000000)")
-MACRO_CONFIG_INT(KxPfPerf, kx_pf_perf, 100, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: performance budget per tick in % (1-100; lower = slower but smoother, spreads chunk generation across many ticks)")
-MACRO_CONFIG_INT(KxPfRheaGenerations, kx_pf_rhea_generations, 10, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder RHEA: number of evolution generations per chunk (more = better candidates but slower)")
-MACRO_CONFIG_INT(KxPfEffort, kx_pf_effort, 2, 0, 6, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder effort: 0=Very Low 1=Low 2=Medium(default) 3=High 4=Ultra 5=Max 6=Custom. Presets override chunk size / hook angles / candidates / search budget and score/penalty toggles at READ time; Custom uses the stored values.")
+MACRO_CONFIG_INT(KxPfPerf, kx_pf_perf, 100, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: search CPU work percentage (1-100, captured when a search starts)")
+MACRO_CONFIG_INT(KxPfThreads, kx_pf_threads, 1, 1, 32, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: simulation threads (1-32, captured when a search starts)")
+MACRO_CONFIG_INT(KxPfEffort, kx_pf_effort, 1, 0, 5, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder effort: 0=Very Low 1=Low(default) 2=Medium 3=High 4=Ultra 5=Max. Controls additional search work after the first complete route.")
 MACRO_CONFIG_INT(KxPfShowPath, kx_pf_show_path, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Visuals: draw the path")
 MACRO_CONFIG_INT(KxPfFreezeSupport, kx_pf_freeze_support, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder freeze support (beta): ON allows phase-2 route analysis through freeze tiles and shows the Freeze penalty toggle. OFF rejects ANY candidate that touches freeze for even 1 tick.")
 MACRO_CONFIG_INT(KxPfTunnelSize, kx_pf_tunnel_size, 2, 0, 10, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder tunnel size 0-10, free corridor half-width around the FMM path")
 MACRO_CONFIG_INT(KxPfFreedom, kx_pf_freedom, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Freedom Path: FMM flow field prefers tiles far from walls/freeze/teleports (master toggle, see kx_pf_freedom_ratio)")
 MACRO_CONFIG_INT(KxPfFreedomRatio, kx_pf_freedom_ratio, 10, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Freedom Path: how aggressively the FMM flow field prefers tiles far from walls/freeze/teleports (ratio x10: 10 = 1.0x default)")
 // v6.15: optimized simulation hot path (Functions panel "Fast Sim" toggle).
-MACRO_CONFIG_INT(KxPfFastSim, kx_pf_fast_sim, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: optimized simulation hot path (skip recording of discarded trajectories, stack-buffer tile queries, reused candidate buffers). OFF = exact original simulation.")
-// v6.15: event-terminated chunk rollout. Each candidate holds its input for up
-// to K ticks but the chunk is cut short at every decision point (hook grab /
-// retract, ground<->air, freeze, wall contact, death, finish). 1 = exact
-// per-tick search (old behavior). If the search fails, the worker retries with
-// half the chunk size down to 1.
-MACRO_CONFIG_INT(KxPfChunk, kx_pf_chunk, 8, 1, 32, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: chunk rollout ticks per candidate (event-terminated at every decision point). 1 = exact per-tick search. On failure the search retries with half the chunk down to 1.")
-// v6.15: windowed per-tick refinement passes over the found chunk path. Every
-// adjacent window pair is re-searched with an exact 1-tick A* and replaced
-// only when strictly fewer ticks are found; the refined package is fully
-// re-verified by replay before it replaces the chunk result. 0 = off.
-MACRO_CONFIG_INT(KxPfPolish, kx_pf_polish, 2, 0, 8, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: per-tick refinement passes over the found path (windowed, budget-capped, replay-verified). 0 = off.")
+MACRO_CONFIG_INT(KxPfFastSim, kx_pf_fast_sim, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder: reuse full simulation worlds and omit discarded trajectory data; preserves native movement, weapons and tile physics")
 
 // Visuals (Pathfinder tab)
 MACRO_CONFIG_INT(KxPfShowField, kx_pf_show_field, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Visuals: show flow field")
@@ -657,15 +641,16 @@ MACRO_CONFIG_INT(KxRtPfFutureTicks, kx_rt_pf_future_ticks, 50, 1, 300, CFGFLAG_C
 MACRO_CONFIG_INT(KxRtPfMode, kx_rt_pf_mode, 0, 0, 3, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder mode: 0=Finish 1=Aim 2=Target 3=Free Cam")
 MACRO_CONFIG_INT(KxRtPfTargetId, kx_rt_pf_target_id, 0, 0, 128, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder target client id (Mode = Target)")
 MACRO_CONFIG_INT(KxRtPfStandRadius, kx_rt_pf_stand_radius, 32, 1, 320, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: stop approaching a point target within this radius (world units)")
-MACRO_CONFIG_INT(KxRtPfAlgorithm, kx_rt_pf_algorithm, 0, 0, 3, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder algorithm: 0=BFS (A*) 1=Beam 2=RHEA 3=BMCTS")
-MACRO_CONFIG_INT(KxRtPfEffort, kx_rt_pf_effort, 2, 0, 6, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder effort preset: 0=Very Low through 5=Max, 6=Custom")
+MACRO_CONFIG_INT(KxRtPfAlgorithm, kx_rt_pf_algorithm, 0, 0, 4, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder algorithm: 0=BFS (A*) 1=Beam 2=RHEA 3=BMCTS 4=Incremental")
+MACRO_CONFIG_INT(KxRtPfEffort, kx_rt_pf_effort, 1, 0, 5, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder effort: 0=Very Low 1=Low(default) 2=Medium 3=High 4=Ultra 5=Max. Controls additional search work after the first complete route.")
 MACRO_CONFIG_INT(KxRtPfBeamWidth, kx_rt_pf_beam_width, 128, 8, 4096, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder Beam search width (Custom effort)")
 MACRO_CONFIG_INT(KxRtPfAStarWeight, kx_rt_pf_astar_weight, 120, 100, 2000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder A* weight x100 (Custom effort)")
 MACRO_CONFIG_INT(KxRtPfNodeBudget, kx_rt_pf_node_budget, 10000000, 1000, 100000000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder node/simulation budget (Custom effort)")
-MACRO_CONFIG_INT(KxRtPfPerf, kx_rt_pf_perf, 100, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder per-tick search performance budget")
+MACRO_CONFIG_INT(KxRtPfPerf, kx_rt_pf_perf, 100, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder search performance percentage")
+MACRO_CONFIG_INT(KxRtPfThreads, kx_rt_pf_threads, 1, 1, 32, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: simulation threads (1-32, captured when a search starts)")
 MACRO_CONFIG_INT(KxRtPfRheaGenerations, kx_rt_pf_rhea_generations, 10, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder RHEA generations (Custom effort)")
 MACRO_CONFIG_INT(KxRtPfFreezeSupport, kx_rt_pf_freeze_support, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: allow routes through freeze")
-MACRO_CONFIG_INT(KxRtPfChunk, kx_rt_pf_chunk, 8, 1, 32, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder event-terminated rollout chunk size")
+MACRO_CONFIG_INT(KxRtPfChunk, kx_rt_pf_chunk, 8, 1, 32, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder event-terminated rollout chunk size (Incremental: input hold horizon; every tick remains refinable)")
 MACRO_CONFIG_INT(KxRtPfPolish, kx_rt_pf_polish, 2, 0, 8, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder per-tick path refinement passes")
 MACRO_CONFIG_INT(KxRtPfFreedom, kx_rt_pf_freedom, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder Freedom Path toggle")
 MACRO_CONFIG_INT(KxRtPfFreedomRatio, kx_rt_pf_freedom_ratio, 10, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder Freedom Path ratio x10")
@@ -678,7 +663,9 @@ MACRO_CONFIG_INT(KxRtPfPopulation, kx_rt_pf_population, 128, 128, 8192, CFGFLAG_
 MACRO_CONFIG_INT(KxRtPfDepth, kx_rt_pf_depth, 12, 5, 50, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: ticks simulated per generated sequence")
 MACRO_CONFIG_INT(KxRtPfTopK, kx_rt_pf_top_k, 4, 1, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: top candidates validated before replay")
 MACRO_CONFIG_INT(KxRtPfSequence, kx_rt_pf_sequence, 8, 1, 20, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: how many ticks of the best sequence are replayed before re-planning")
-MACRO_CONFIG_INT(KxRtPfBudgetMs, kx_rt_pf_budget_ms, 8, 0, 50, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: search time budget in milliseconds (0 = unlimited)")
+MACRO_CONFIG_INT(KxRtPfBudgetMs, kx_rt_pf_budget_ms, 8, 0, 50, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder: search budget in milliseconds per 20ms worker slice, scaled by Performance (0 = unlimited)")
+MACRO_CONFIG_INT(KxRtPfMemoryMb, kx_rt_pf_memory_mb, 256, 32, 2048, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder Incremental: estimated memory budget for retained search state in MB")
+MACRO_CONFIG_INT(KxRtPfCommitTicks, kx_rt_pf_commit_ticks, 3, 1, 20, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder Incremental: validated input prefix committed to live playback in ticks")
 
 // Visuals (RT Pathfinder tab). Show Speed affects BOTH Show Path and Show Previous Path.
 MACRO_CONFIG_INT(KxRtPfShowPath, kx_rt_pf_show_path, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "RT Pathfinder visuals: show generated path (already passed part is trimmed)")
@@ -871,6 +858,8 @@ MACRO_CONFIG_INT(GfxVsync, gfx_vsync, 0, 0, 1, CFGFLAG_SAVE | CFGFLAG_CLIENT, "V
 MACRO_CONFIG_INT(GfxDisplayAllVideoModes, gfx_display_all_video_modes, 0, 0, 1, CFGFLAG_SAVE | CFGFLAG_CLIENT, "Show all video modes")
 MACRO_CONFIG_INT(GfxHighDetail, gfx_high_detail, 1, 0, 1, CFGFLAG_SAVE | CFGFLAG_CLIENT, "High detail")
 MACRO_CONFIG_INT(GfxFsaaSamples, gfx_fsaa_samples, 0, 0, 64, CFGFLAG_SAVE | CFGFLAG_CLIENT, "FSAA samples (may cause delay)")
+MACRO_CONFIG_INT(GfxOptimizeTileDrawCalls, gfx_optimize_tile_draw_calls, 0, 0, 1, CFGFLAG_SAVE | CFGFLAG_CLIENT, "Use multi-draw commands for tile layers when supported")
+MACRO_CONFIG_INT(GfxOptimizeAaMemory, gfx_optimize_aa_memory, 0, 0, 1, CFGFLAG_SAVE | CFGFLAG_CLIENT, "Prefer lazily allocated memory for transient Vulkan MSAA attachments when supported; does not change FSAA samples")
 MACRO_CONFIG_INT(GfxRefreshRate, gfx_refresh_rate, 0, 0, 10000, CFGFLAG_SAVE | CFGFLAG_CLIENT, "Refresh rate for rendering frames (in Hz; limited by cl_refresh_rate)")
 MACRO_CONFIG_INT(GfxBackgroundRender, gfx_backgroundrender, 1, 0, 1, CFGFLAG_SAVE | CFGFLAG_CLIENT, "Render graphics when window is in background")
 MACRO_CONFIG_INT(GfxTextOverlay, gfx_text_overlay, 10, 1, 100, CFGFLAG_SAVE | CFGFLAG_CLIENT, "Stop rendering textoverlay in editor or with entities: high value = less details = more speed")

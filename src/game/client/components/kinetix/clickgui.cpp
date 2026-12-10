@@ -235,11 +235,14 @@ struct SRow
 // positionally (a new field before them would shift their initializers).
         int ContainerRows = 0;
         // v1.56.286: search state (recomputed by SearchUpdateMatches() when the
-        // query or a filter toggle changes). m_SearchChildMatch is only set on
-        // top-level expandables (any direct child matched).
+        // query or a filter toggle changes). Descendant matches keep nested
+        // Custom rows and their containing expandable visible.
         bool m_SearchMatch = false;
         bool m_SearchChildMatch = false;
         float m_AnimToggle = 0.0f;
+        // Cache the displayed bind name until the bind table or bind mode changes.
+        uint64_t m_BindDisplayGeneration = ~uint64_t{0};
+        int m_BindDisplayMode = -1;
 };
 
 // v6.17: Container header row initializer — the long positional tail reaches
@@ -1027,43 +1030,54 @@ static SRow g_HitboxesChildren[] = {
                 "Target id list (used when Targets = Only/Ignore)."},
 };
 // v1.56.121: "Avoid Freeze" expandable.
-static SRow g_AvoidFreezeChildren[] = {
-        {ERowType::Label, "Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+static const char *const g_AvoidFreezeModeOpts[] = {"Base", "Ultra"};
+static SRow g_AvoidFreezeTileChildren[] = {
         {ERowType::Toggle, "Freeze", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Avoid freeze tiles."},
-        {ERowType::Toggle, "Teleports", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+        {ERowType::Toggle, "Teleport", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Avoid teleport tiles."},
+};
+static SRow g_AvoidFreezeDeathChildren[] = {
         {ERowType::Toggle, "Deaths", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Avoid death tiles."},
         {ERowType::Toggle, "Unfreeze", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Keep the plan safe after leaving a freeze tile."},
+};
+static SRow g_AvoidFreezeTickChildren[] = {
+        {ERowType::Slider, "Check Ticks", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 26.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Ticks checked for survival in the search."},
+        {ERowType::Slider, "Kick Ticks", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 26.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Ticks checked by the cheap constant-input guard."},
+};
+static SRow g_AvoidFreezeAimChildren[] = {
+        {ERowType::Slider, "Angles", nullptr, false, false, true, 1.0f, 50.0f, 1.0f, 5.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Number of FOV segments scanned for the aim."},
+        {ERowType::Slider, "FOV", nullptr, false, false, true, 5.0f, 360.0f, 5.0f, 90.0f, "\xc2\xb0", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Aim search field of view (degrees)."},
+};
+static SRow g_AvoidFreezeChildren[] = {
+        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_AvoidFreezeModeOpts, 2, 0, nullptr, 0,
+                "Base keeps the current prediction. Ultra also tests nearby players' hook and weapon attacks; their future inputs cannot be known exactly."},
+        {ERowType::Label, "Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "Freeze | Teleport", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_AvoidFreezeTileChildren, 2},
+        {ERowType::Custom, "Deaths | Unfreeze", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_AvoidFreezeDeathChildren, 2},
         {ERowType::Slider, "Unfreeze Ticks", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 26.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Ticks simulated after leaving a freeze tile."},
         {ERowType::Label, "Behaviour", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Toggle, "NSIF", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Reuse the stored plan tail when no safe result was found."},
         {ERowType::Toggle, "Simulate Players", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Simulate nearby players instead of the local tee alone."},
+                "Base: simulate nearby players. Ultra always includes remote attackers."},
         {ERowType::Slider, "Afk Protection", nullptr, false, false, true, 0.0f, 60000.0f, 100.0f, 0.0f, " ms", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Suspend while no input changed for this many milliseconds (0 = off)."},
-        {ERowType::Slider, "Check Ticks", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 26.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Ticks checked for survival in the search."},
-        {ERowType::Slider, "Kick Ticks", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 26.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Ticks checked by the cheap constant-input guard."},
-        {ERowType::Toggle, "Hook", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Allow hook inputs in the search."},
-        {ERowType::Toggle, "Fire", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Allow the search to change fire inputs."},
-        {ERowType::Toggle, "Direction", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Allow direction changes."},
-        {ERowType::Toggle, "Jump", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Allow jump inputs in the search."},
+        {ERowType::Custom, "Check Ticks | Kick Ticks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_AvoidFreezeTickChildren, 2},
         {ERowType::Toggle, "Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Scan hook directions in the FOV for a safer aim."},
-        {ERowType::Slider, "Angles", nullptr, false, false, true, 1.0f, 50.0f, 1.0f, 5.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Number of FOV segments scanned for the aim."},
-        {ERowType::Slider, "FOV", nullptr, false, false, true, 5.0f, 360.0f, 5.0f, 90.0f, "\xc2\xb0", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Aim search field of view (degrees)."},
+        {ERowType::Custom, "Angles | FOV", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_AvoidFreezeAimChildren, 2},
         {ERowType::Toggle, "Silent", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Keep the visible aim unchanged."},
         {ERowType::Toggle, "Auto Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -1194,46 +1208,159 @@ static SRow g_MapExploitChildren[] = {
         {ERowType::Button, "Inject", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Copy the picked map and inject the deterministic LoadMapSettings null-deref."},
 };
-
-// v6.18: Network — subtick input buffer + live server test.
+// Network diagnostics and the three ClickGUI test panels.
 static const char *const g_NetworkBufferOpts[] = {"None", "Minimal", "Medium", "Max"};
-static char g_NetTestDyn_Time[48] = "Test Time: 0.0s";
-static char g_NetTestDyn_Sep[16] = "-----";
-static char g_NetTestDyn_Tps[48] = "Server TPS: 0";
-static char g_NetTestDyn_Pps[64] = "Pkg/s: -> 0.0 | <- 0.0";
-static char g_NetTestDyn_Mbps[64] = "Mb/s: -> 0.0 | <- 0.0";
-static char g_NetTestDyn_Loss[48] = "Pkg Loss: 0.0%";
-static char g_NetTestDyn_Snaps[48] = "Snapshots/s: 0.0";
+static constexpr int TEST_USAGE_ROW_COUNT = 8;
+static constexpr int TEST_USAGE_PAIR_ROW_COUNT = TEST_USAGE_ROW_COUNT / 2;
+static char g_NetTestDyn_Time[48] = "Test Time:";
+static char g_NetTestDyn_Sep[16] = "---";
+static char g_PerfTestDyn_Time[48] = "Test Time:";
+static char g_PerfTestDyn_Sep[16] = "---";
+static char g_PerfTestDyn_UsageSep[16] = "---";
+static char g_PerfTestDyn_Usage[48] = "Prediction Usage:";
+static char g_RenderTestDyn_Time[48] = "Test Time:";
+static char g_RenderTestDyn_Sep[16] = "---";
+static char g_RenderTestDyn_UsageSep[16] = "---";
+static char g_RenderTestDyn_Usage[48] = "Frame Usage:";
+static KxGraphSeries g_NetTestGraphTps;
+static KxGraphSeries g_NetTestGraphSendPps;
+static KxGraphSeries g_NetTestGraphRecvPps;
+static KxGraphSeries g_NetTestGraphSendMbps;
+static KxGraphSeries g_NetTestGraphRecvMbps;
+static KxGraphSeries g_NetTestGraphLoss;
+static KxGraphSeries g_NetTestGraphSnapshots;
+static KxGraphSeries g_NetTestGraphPingLow;
+static KxGraphSeries g_NetTestGraphPingMean;
+static KxGraphSeries g_NetTestGraphPingHigh;
+static KxGraphSeries g_NetTestGraphJitter;
+static KxGraphSeries g_PerfTestGraphPpsLow;
+static KxGraphSeries g_PerfTestGraphPpsMean;
+static KxGraphSeries g_PerfTestGraphPpsHigh;
+static KxGraphSeries g_PerfTestGraphPredictionTime;
+static KxGraphSeries g_RenderTestGraphFpsLow;
+static KxGraphSeries g_RenderTestGraphFpsMean;
+static KxGraphSeries g_RenderTestGraphFpsHigh;
+static KxGraphSeries g_RenderTestGraphFrameTime;
+static SRow g_NetTestPpsGraphChildren[2];
+static SRow g_NetTestMbpsGraphChildren[2];
+static SRow g_NetTestPingGraphChildren[3];
+static SRow g_PerfTestPpsGraphChildren[3];
+static SRow g_RenderTestFpsGraphChildren[3];
+static SRow g_PerfTestUsageGraphChildren[TEST_USAGE_PAIR_ROW_COUNT][2];
+static SRow g_RenderTestUsageGraphChildren[TEST_USAGE_PAIR_ROW_COUNT][2];
 static SRow g_NetTestButtonChildren[] = {
         {ERowType::Button, "Start Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Start measuring server TPS, traffic, packet loss and snapshot rate."},
+                "Start measuring server TPS, traffic, input loss, snapshots and ping."},
         {ERowType::Button, "Stop Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Freeze the current measurement."},
         {ERowType::Button, "Finish Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Close the measurement and re-enable Start."},
+};
+static SRow g_PerfTestButtonChildren[] = {
+        {ERowType::Button, "Start Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Measure OnPredict calls per second, average call time, and time spent in prediction stages."},
+        {ERowType::Button, "Stop Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Freeze the current measurement."},
+        {ERowType::Button, "Finish Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Close the measurement and re-enable Start."},
+};
+static SRow g_RenderTestButtonChildren[] = {
+        {ERowType::Button, "Start Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Measure FPS, frame time, and CPU time spent in client render components (not GPU time)."},
+        {ERowType::Button, "Stop Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Freeze the current measurement."},
+        {ERowType::Button, "Finish Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Close the measurement and re-enable Start."},
+};
+enum class EKxTestState
+{
+        IDLE,
+        RUNNING,
+        FINISHED,
 };
 static SRow g_NetTestChildren[] = {
         {ERowType::Custom, "Test Controls", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_NetTestButtonChildren, (int)(sizeof(g_NetTestButtonChildren) / sizeof(g_NetTestButtonChildren[0]))},
         {ERowType::Label, g_NetTestDyn_Time, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Label, g_NetTestDyn_Sep, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_NetTestDyn_Tps, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_NetTestDyn_Pps, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_NetTestDyn_Mbps, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_NetTestDyn_Loss, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Label, g_NetTestDyn_Snaps, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Graph, "Server TPS", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "Pkg/s", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "Mb/s", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Graph, "Pkg Loss", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Graph, "Snapshots/s", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "Ping", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Graph, "Jitter", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
-enum class EKxNetTestState
+static SRow g_PerfTestChildren[7 + TEST_USAGE_PAIR_ROW_COUNT] = {
+        {ERowType::Custom, "Test Controls", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_PerfTestButtonChildren, (int)(sizeof(g_PerfTestButtonChildren) / sizeof(g_PerfTestButtonChildren[0]))},
+        {ERowType::Label, g_PerfTestDyn_Time, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_PerfTestDyn_Sep, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "PPS", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Graph, "Prediction Time", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_PerfTestDyn_UsageSep, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_PerfTestDyn_Usage, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+};
+static SRow g_RenderTestChildren[7 + TEST_USAGE_PAIR_ROW_COUNT] = {
+        {ERowType::Custom, "Test Controls", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_RenderTestButtonChildren, (int)(sizeof(g_RenderTestButtonChildren) / sizeof(g_RenderTestButtonChildren[0]))},
+        {ERowType::Label, g_RenderTestDyn_Time, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_RenderTestDyn_Sep, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "FPS", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Graph, "Frame Time", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_RenderTestDyn_UsageSep, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_RenderTestDyn_Usage, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+};
+
+struct SKxTestCategory
 {
-        IDLE,
-        RUNNING,
-        FINISHED,
+        std::string m_Name;
+        int64_t m_TotalDuration = 0;
+        int64_t m_SampleDuration = 0;
+        KxGraphSeries m_Graph;
 };
-static EKxNetTestState g_NetTestState = EKxNetTestState::IDLE;
+
+struct SKxPerformanceTest
+{
+        EKxTestState m_State = EKxTestState::IDLE;
+        int64_t m_StartUs = 0;
+        int64_t m_EndUs = 0;
+        uint64_t m_Predictions = 0;
+        uint64_t m_PredictionWindowCount = 0;
+        int64_t m_PredictionWindowNs = 0;
+        int64_t m_PpsWindowStartUs = 0;
+        int64_t m_GraphSampleUs = 0;
+        uint64_t m_PpsWindowPredictions = 0;
+        double m_CurrentPps = 0.0;
+        std::vector<double> m_vPpsSamples;
+        std::vector<SKxTestCategory> m_vUsage;
+};
+
+struct SKxRenderTest
+{
+        EKxTestState m_State = EKxTestState::IDLE;
+        int64_t m_StartUs = 0;
+        int64_t m_EndUs = 0;
+        uint64_t m_Frames = 0;
+        int64_t m_FrameTimeUs = 0;
+        int64_t m_GraphSampleUs = 0;
+        std::vector<float> m_vFpsSamples;
+        std::vector<SKxTestCategory> m_vUsage;
+};
+
+static EKxTestState g_NetTestState = EKxTestState::IDLE;
+static SKxPerformanceTest g_PerfTest;
+static SKxRenderTest g_RenderTest;
 static int64_t g_NetTestStartUs = 0;
 static int64_t g_NetTestEndUs = 0;
 static int g_NetTestStartTick = 0;
 static int g_NetTestEndTick = 0;
+static int64_t g_NetTestGraphSampleUs = 0;
+static NETSTATS g_NetTestGraphStatsLast = {};
+static int g_NetTestGraphSentLast = 0;
+static int g_NetTestGraphAckLast = 0;
+static int g_NetTestGraphSnapLast = 0;
+static int g_NetTestGraphTickLast = 0;
 static NETSTATS g_NetTestStatsStart = {};
 static NETSTATS g_NetTestStatsEnd = {};
 static int g_NetTestSentStart = 0;
@@ -1242,70 +1369,505 @@ static int g_NetTestSentEnd = 0;
 static int g_NetTestAckEnd = 0;
 static int g_NetTestSnapStart = 0;
 static int g_NetTestSnapEnd = 0;
+static int64_t g_NetTestLastPingSampleTime = -1;
+static std::vector<int> g_vNetTestPingSamples;
+static int g_NetTestJitterCount = 0;
+static int g_NetTestPreviousPing = -1;
+static char g_aStartupGfxBackend[256] = {};
+static int g_StartupGfxMajor = 0;
+static int g_StartupGfxMinor = 0;
+static int g_StartupGfxPatch = 0;
+static bool g_StartupGfxCaptured = false;
+
+static void KxInitializeTestRows()
+{
+        auto InitGraph = [](SRow &Row, const char *pName, KxGraphSeries *pGraph, const char *pToolTip) {
+                Row = {};
+                Row.type = ERowType::Graph;
+                Row.pName = pName;
+                Row.visible = pGraph != nullptr;
+                Row.pGraph = pGraph;
+                Row.pToolTip = pToolTip;
+        };
+        auto InitCustomGraphs = [](SRow &Row, const char *pName, SRow *pChildren, int ChildCount) {
+                Row = {};
+                Row.type = ERowType::Custom;
+                Row.pName = pName;
+                Row.visible = false;
+                Row.pChildren = pChildren;
+                Row.childCount = ChildCount;
+        };
+        auto InitGraphChild = [&](SRow &Row, const char *pName, KxGraphSeries *pGraph) {
+                InitGraph(Row, pName, pGraph, nullptr);
+        };
+
+        InitGraph(g_NetTestChildren[3], "Server TPS", &g_NetTestGraphTps, nullptr);
+        InitGraphChild(g_NetTestPpsGraphChildren[0], "Sent Pkg/s", &g_NetTestGraphSendPps);
+        InitGraphChild(g_NetTestPpsGraphChildren[1], "Received Pkg/s", &g_NetTestGraphRecvPps);
+        InitCustomGraphs(g_NetTestChildren[4], "Pkg/s", g_NetTestPpsGraphChildren, 2);
+        InitGraphChild(g_NetTestMbpsGraphChildren[0], "Sent Mb/s", &g_NetTestGraphSendMbps);
+        InitGraphChild(g_NetTestMbpsGraphChildren[1], "Received Mb/s", &g_NetTestGraphRecvMbps);
+        InitCustomGraphs(g_NetTestChildren[5], "Mb/s", g_NetTestMbpsGraphChildren, 2);
+        InitGraph(g_NetTestChildren[6], "Pkg Loss", &g_NetTestGraphLoss, nullptr);
+        InitGraph(g_NetTestChildren[7], "Snapshots/s", &g_NetTestGraphSnapshots, nullptr);
+        InitGraphChild(g_NetTestPingGraphChildren[0], "Ping Low", &g_NetTestGraphPingLow);
+        InitGraphChild(g_NetTestPingGraphChildren[1], "Ping Mean", &g_NetTestGraphPingMean);
+        InitGraphChild(g_NetTestPingGraphChildren[2], "Ping High", &g_NetTestGraphPingHigh);
+        InitCustomGraphs(g_NetTestChildren[8], "Ping", g_NetTestPingGraphChildren, 3);
+        InitGraph(g_NetTestChildren[9], "Jitter", &g_NetTestGraphJitter, nullptr);
+
+        InitGraphChild(g_PerfTestPpsGraphChildren[0], "PPS Low", &g_PerfTestGraphPpsLow);
+        InitGraphChild(g_PerfTestPpsGraphChildren[1], "PPS Mean", &g_PerfTestGraphPpsMean);
+        InitGraphChild(g_PerfTestPpsGraphChildren[2], "PPS High", &g_PerfTestGraphPpsHigh);
+        InitCustomGraphs(g_PerfTestChildren[3], "PPS", g_PerfTestPpsGraphChildren, 3);
+        InitGraph(g_PerfTestChildren[4], "Prediction Time", &g_PerfTestGraphPredictionTime, nullptr);
+
+        InitGraphChild(g_RenderTestFpsGraphChildren[0], "FPS Low", &g_RenderTestGraphFpsLow);
+        InitGraphChild(g_RenderTestFpsGraphChildren[1], "FPS Mean", &g_RenderTestGraphFpsMean);
+        InitGraphChild(g_RenderTestFpsGraphChildren[2], "FPS High", &g_RenderTestGraphFpsHigh);
+        InitCustomGraphs(g_RenderTestChildren[3], "FPS", g_RenderTestFpsGraphChildren, 3);
+        InitGraph(g_RenderTestChildren[4], "Frame Time", &g_RenderTestGraphFrameTime, nullptr);
+
+        for(int i = 0; i < TEST_USAGE_PAIR_ROW_COUNT; ++i)
+        {
+                for(int j = 0; j < 2; ++j)
+                {
+                        InitGraphChild(g_PerfTestUsageGraphChildren[i][j], "", nullptr);
+                        InitGraphChild(g_RenderTestUsageGraphChildren[i][j], "", nullptr);
+                }
+                // Row names are only used for dispatch/search; these strings need
+                // static lifetime because the rows outlive this initializer.
+                static const char *const s_apPerfNames[TEST_USAGE_PAIR_ROW_COUNT] = {
+                        "Prediction Usage 1", "Prediction Usage 2", "Prediction Usage 3", "Prediction Usage 4"};
+                static const char *const s_apRenderNames[TEST_USAGE_PAIR_ROW_COUNT] = {
+                        "Frame Usage 1", "Frame Usage 2", "Frame Usage 3", "Frame Usage 4"};
+                InitCustomGraphs(g_PerfTestChildren[7 + i], s_apPerfNames[i], g_PerfTestUsageGraphChildren[i], 2);
+                InitCustomGraphs(g_RenderTestChildren[7 + i], s_apRenderNames[i], g_RenderTestUsageGraphChildren[i], 2);
+        }
+        for(int i = 1; i < (int)(sizeof(g_NetTestChildren) / sizeof(g_NetTestChildren[0])); ++i)
+                g_NetTestChildren[i].visible = false;
+        for(int i = 1; i < 7; ++i)
+        {
+                g_PerfTestChildren[i].visible = false;
+                g_RenderTestChildren[i].visible = false;
+        }
+        for(int i = 7; i < 7 + TEST_USAGE_PAIR_ROW_COUNT; ++i)
+        {
+                g_PerfTestChildren[i].visible = false;
+                g_RenderTestChildren[i].visible = false;
+        }
+}
+
+static void KxCaptureStartupGraphics()
+{
+        if(g_StartupGfxCaptured)
+                return;
+        str_copy(g_aStartupGfxBackend, g_Config.m_GfxBackend, sizeof(g_aStartupGfxBackend));
+        g_StartupGfxMajor = g_Config.m_GfxGLMajor;
+        g_StartupGfxMinor = g_Config.m_GfxGLMinor;
+        g_StartupGfxPatch = g_Config.m_GfxGLPatch;
+        g_StartupGfxCaptured = true;
+}
+
+static bool KxExperimentalGraphicsNeedsRestart()
+{
+        return g_StartupGfxCaptured &&
+                (str_comp(g_Config.m_GfxBackend, g_aStartupGfxBackend) != 0 ||
+                        g_Config.m_GfxGLMajor != g_StartupGfxMajor ||
+                        g_Config.m_GfxGLMinor != g_StartupGfxMinor ||
+                        g_Config.m_GfxGLPatch != g_StartupGfxPatch);
+}
+
+static void KxPushGraphSample(KxGraphSeries &Series, float Value)
+{
+        Series.vVals.push_back(Value);
+        if(Series.vVals.size() > 600)
+                Series.vVals.erase(Series.vVals.begin());
+}
+
+static void KxClearGraph(KxGraphSeries &Series)
+{
+        Series.vVals.clear();
+}
+
+static void KxRecordTestCategory(std::vector<SKxTestCategory> &vUsage, const char *pName, int64_t DurationUs)
+{
+        if(!pName || !pName[0] || DurationUs <= 0)
+                return;
+        for(SKxTestCategory &Category : vUsage)
+        {
+                if(Category.m_Name == pName)
+                {
+                        Category.m_TotalDuration += DurationUs;
+                        Category.m_SampleDuration += DurationUs;
+                        return;
+                }
+        }
+        vUsage.push_back({pName, DurationUs, DurationUs, {}});
+}
+
+static void KxSampleTestUsageGraphs(std::vector<SKxTestCategory> &vUsage, int64_t &LastSampleUs, int64_t Now, bool Force = false)
+{
+        const int64_t SampleInterval = std::max<int64_t>(1, time_freq() / 4);
+        if(!Force && Now - LastSampleUs < SampleInterval)
+                return;
+        for(SKxTestCategory &Category : vUsage)
+        {
+                const float DurationMs = (float)Category.m_SampleDuration * 1000.0f / (float)time_freq();
+                KxPushGraphSample(Category.m_Graph, DurationMs);
+                Category.m_SampleDuration = 0;
+        }
+        LastSampleUs = Now;
+}
+
+static void KxSetTestUsageGraphRows(SRow *pRows, int FirstRow, SRow (*pGraphChildren)[2],
+        std::vector<SKxTestCategory> &vUsage, bool Enabled)
+{
+        std::vector<SKxTestCategory *> vSorted;
+        vSorted.reserve(vUsage.size());
+        for(SKxTestCategory &Category : vUsage)
+                vSorted.push_back(&Category);
+        std::sort(vSorted.begin(), vSorted.end(), [](const SKxTestCategory *pA, const SKxTestCategory *pB) {
+                return pA->m_TotalDuration > pB->m_TotalDuration;
+        });
+        const int Count = std::min(TEST_USAGE_ROW_COUNT, (int)vSorted.size());
+        for(int i = 0; i < TEST_USAGE_PAIR_ROW_COUNT; ++i)
+        {
+                SRow &Row = pRows[FirstRow + i];
+                Row.visible = Enabled && i * 2 < Count;
+                for(int j = 0; j < 2; ++j)
+                {
+                        const int CategoryIndex = i * 2 + j;
+                        SRow &Graph = pGraphChildren[i][j];
+                        Graph.visible = Enabled && CategoryIndex < Count;
+                        Graph.pGraph = Graph.visible ? &vSorted[CategoryIndex]->m_Graph : nullptr;
+                        Graph.pName = Graph.visible ? vSorted[CategoryIndex]->m_Name.c_str() : "";
+                }
+        }
+}
+
+static void KxRecordNetTestPing(int Ping)
+{
+        const int64_t Now = time_get();
+        if(g_NetTestState != EKxTestState::RUNNING || Ping < 0 ||
+                (g_NetTestLastPingSampleTime >= 0 && Now - g_NetTestLastPingSampleTime < time_freq()))
+                return;
+        g_NetTestLastPingSampleTime = Now;
+        if(g_NetTestPreviousPing >= 0)
+        {
+                const int Jitter = std::abs(Ping - g_NetTestPreviousPing);
+                ++g_NetTestJitterCount;
+                KxPushGraphSample(g_NetTestGraphJitter, (float)Jitter);
+        }
+        g_vNetTestPingSamples.push_back(Ping);
+        if(g_vNetTestPingSamples.size() > 60)
+                g_vNetTestPingSamples.erase(g_vNetTestPingSamples.begin());
+
+        int Min = g_vNetTestPingSamples[0];
+        int Max = Min;
+        int64_t Sum = 0;
+        for(const int Sample : g_vNetTestPingSamples)
+        {
+                Min = std::min(Min, Sample);
+                Max = std::max(Max, Sample);
+                Sum += Sample;
+        }
+        KxPushGraphSample(g_NetTestGraphPingLow, (float)Min);
+        KxPushGraphSample(g_NetTestGraphPingMean, (float)Sum / (float)g_vNetTestPingSamples.size());
+        KxPushGraphSample(g_NetTestGraphPingHigh, (float)Max);
+        g_NetTestPreviousPing = Ping;
+}
+
+static void KxPerformanceTestStart()
+{
+        g_PerfTest = {};
+        g_PerfTest.m_State = EKxTestState::RUNNING;
+        g_PerfTest.m_StartUs = time_get_nanoseconds().count();
+        g_PerfTest.m_PpsWindowStartUs = g_PerfTest.m_StartUs;
+        g_PerfTest.m_GraphSampleUs = g_PerfTest.m_StartUs;
+        KxClearGraph(g_PerfTestGraphPpsLow);
+        KxClearGraph(g_PerfTestGraphPpsMean);
+        KxClearGraph(g_PerfTestGraphPpsHigh);
+        KxClearGraph(g_PerfTestGraphPredictionTime);
+}
+
+static void KxPerformanceTestUpdateRate(int64_t Now, bool Force)
+{
+        const int64_t TotalTime = std::max<int64_t>(1, Now - g_PerfTest.m_StartUs);
+        g_PerfTest.m_CurrentPps = (double)g_PerfTest.m_Predictions * (double)time_freq() / (double)TotalTime;
+        if(g_PerfTest.m_PpsWindowPredictions == 0)
+                return;
+        const int64_t WindowUs = std::max<int64_t>(1, Now - g_PerfTest.m_PpsWindowStartUs);
+        if(!Force && WindowUs < time_freq())
+                return;
+        const double Rate = (double)g_PerfTest.m_PpsWindowPredictions * (double)time_freq() / (double)WindowUs;
+        g_PerfTest.m_vPpsSamples.push_back(Rate);
+        if(g_PerfTest.m_vPpsSamples.size() > 60)
+                g_PerfTest.m_vPpsSamples.erase(g_PerfTest.m_vPpsSamples.begin());
+        double Min = g_PerfTest.m_vPpsSamples[0];
+        double Max = Min;
+        double Sum = 0.0;
+        for(const double Sample : g_PerfTest.m_vPpsSamples)
+        {
+                Min = std::min(Min, Sample);
+                Max = std::max(Max, Sample);
+                Sum += Sample;
+        }
+        KxPushGraphSample(g_PerfTestGraphPpsLow, (float)Min);
+        KxPushGraphSample(g_PerfTestGraphPpsMean, (float)(Sum / g_PerfTest.m_vPpsSamples.size()));
+        KxPushGraphSample(g_PerfTestGraphPpsHigh, (float)Max);
+        g_PerfTest.m_PpsWindowPredictions = 0;
+        g_PerfTest.m_PpsWindowStartUs = Now;
+}
+
+static void KxSamplePredictionTimeGraph()
+{
+        if(g_PerfTest.m_PredictionWindowCount == 0)
+                return;
+        const float PredictionMs = 1000.0f * (float)g_PerfTest.m_PredictionWindowNs /
+                (float)g_PerfTest.m_PredictionWindowCount / (float)time_freq();
+        KxPushGraphSample(g_PerfTestGraphPredictionTime, PredictionMs);
+        g_PerfTest.m_PredictionWindowCount = 0;
+        g_PerfTest.m_PredictionWindowNs = 0;
+}
+
+static void KxPerformanceTestStop()
+{
+        if(g_PerfTest.m_State != EKxTestState::RUNNING)
+                return;
+        g_PerfTest.m_EndUs = time_get_nanoseconds().count();
+        KxPerformanceTestUpdateRate(g_PerfTest.m_EndUs, true);
+        KxSamplePredictionTimeGraph();
+        KxSampleTestUsageGraphs(g_PerfTest.m_vUsage, g_PerfTest.m_GraphSampleUs, g_PerfTest.m_EndUs, true);
+        g_PerfTest.m_State = EKxTestState::FINISHED;
+}
+
+static void KxRenderTestStart()
+{
+        g_RenderTest = {};
+        g_RenderTest.m_State = EKxTestState::RUNNING;
+        g_RenderTest.m_StartUs = time_get_nanoseconds().count();
+        g_RenderTest.m_GraphSampleUs = g_RenderTest.m_StartUs;
+        KxClearGraph(g_RenderTestGraphFpsLow);
+        KxClearGraph(g_RenderTestGraphFpsMean);
+        KxClearGraph(g_RenderTestGraphFpsHigh);
+        KxClearGraph(g_RenderTestGraphFrameTime);
+}
+
+static void KxRenderTestStop()
+{
+        if(g_RenderTest.m_State != EKxTestState::RUNNING)
+                return;
+        g_RenderTest.m_EndUs = time_get_nanoseconds().count();
+        KxSampleTestUsageGraphs(g_RenderTest.m_vUsage, g_RenderTest.m_GraphSampleUs, g_RenderTest.m_EndUs, true);
+        g_RenderTest.m_State = EKxTestState::FINISHED;
+}
 
 static void KxNetTestStart(IClient *pClient)
 {
-        g_NetTestState = EKxNetTestState::RUNNING;
-        g_NetTestStartUs = time_get();
+        g_NetTestState = EKxTestState::RUNNING;
+        g_NetTestStartUs = time_get_nanoseconds().count();
         g_NetTestEndUs = g_NetTestStartUs;
+        g_NetTestGraphSampleUs = g_NetTestStartUs;
         g_NetTestStartTick = pClient->GameTick(0);
         g_NetTestEndTick = g_NetTestStartTick;
         g_NetTestStatsStart = pClient->KxNetStats();
         g_NetTestStatsEnd = g_NetTestStatsStart;
+        g_NetTestGraphStatsLast = g_NetTestStatsStart;
         pClient->KxInputAckStats(&g_NetTestSentStart, &g_NetTestAckStart);
         g_NetTestSentEnd = g_NetTestSentStart;
         g_NetTestAckEnd = g_NetTestAckStart;
+        g_NetTestGraphSentLast = g_NetTestSentStart;
+        g_NetTestGraphAckLast = g_NetTestAckStart;
         g_NetTestSnapStart = pClient->KxSnapshotCount();
         g_NetTestSnapEnd = g_NetTestSnapStart;
+        g_NetTestGraphSnapLast = g_NetTestSnapStart;
+        g_NetTestGraphTickLast = g_NetTestStartTick;
+        g_NetTestLastPingSampleTime = -1;
+        g_vNetTestPingSamples.clear();
+        g_NetTestJitterCount = 0;
+        g_NetTestPreviousPing = -1;
+        KxClearGraph(g_NetTestGraphTps);
+        KxClearGraph(g_NetTestGraphSendPps);
+        KxClearGraph(g_NetTestGraphRecvPps);
+        KxClearGraph(g_NetTestGraphSendMbps);
+        KxClearGraph(g_NetTestGraphRecvMbps);
+        KxClearGraph(g_NetTestGraphLoss);
+        KxClearGraph(g_NetTestGraphSnapshots);
+        KxClearGraph(g_NetTestGraphPingLow);
+        KxClearGraph(g_NetTestGraphPingMean);
+        KxClearGraph(g_NetTestGraphPingHigh);
+        KxClearGraph(g_NetTestGraphJitter);
 }
 
 static void KxNetTestStop(IClient *pClient)
 {
-        if(g_NetTestState != EKxNetTestState::RUNNING)
+        if(g_NetTestState != EKxTestState::RUNNING)
                 return;
-        g_NetTestState = EKxNetTestState::FINISHED;
-        g_NetTestEndUs = time_get();
+        g_NetTestState = EKxTestState::FINISHED;
+        g_NetTestEndUs = time_get_nanoseconds().count();
         g_NetTestEndTick = pClient->GameTick(0);
         g_NetTestStatsEnd = pClient->KxNetStats();
         pClient->KxInputAckStats(&g_NetTestSentEnd, &g_NetTestAckEnd);
         g_NetTestSnapEnd = pClient->KxSnapshotCount();
 }
 
-static void UpdateNetworkRows(IClient *pClient)
+static void UpdateNetworkRows(IClient *pClient, int PingMs)
 {
-        const int64_t Now = time_get();
-        if(g_NetTestState == EKxNetTestState::RUNNING)
+        const int64_t Now = time_get_nanoseconds().count();
+        const int64_t GraphInterval = std::max<int64_t>(1, time_freq() / 4);
+        if(g_NetTestState == EKxTestState::RUNNING)
         {
                 g_NetTestEndUs = Now;
                 g_NetTestEndTick = pClient->GameTick(0);
                 g_NetTestStatsEnd = pClient->KxNetStats();
                 pClient->KxInputAckStats(&g_NetTestSentEnd, &g_NetTestAckEnd);
                 g_NetTestSnapEnd = pClient->KxSnapshotCount();
+                KxRecordNetTestPing(PingMs);
         }
-        const int64_t ElapsedUs = std::max<int64_t>(1, g_NetTestEndUs - g_NetTestStartUs);
-        const float Seconds = (float)ElapsedUs / (float)time_freq();
-        const NETSTATS Start = g_NetTestStatsStart;
-        const NETSTATS End = g_NetTestStatsEnd;
-        const uint64_t SendPackets = End.sent_packets - Start.sent_packets;
-        const uint64_t SendBytes = End.sent_bytes - Start.sent_bytes;
-        const uint64_t RecvPackets = End.recv_packets - Start.recv_packets;
-        const uint64_t RecvBytes = End.recv_bytes - Start.recv_bytes;
-        const int SentInputs = std::max(0, g_NetTestSentEnd - g_NetTestSentStart);
-        const int AckInputs = std::max(0, g_NetTestAckEnd - g_NetTestAckStart);
-        const float Loss = SentInputs > 0 ? std::clamp(100.0f * (float)(SentInputs - AckInputs) / (float)SentInputs, 0.0f, 100.0f) : 0.0f;
-        const int TickDelta = std::max(0, g_NetTestEndTick - g_NetTestStartTick);
-        const float Tps = Seconds > 0.0f ? TickDelta / Seconds : 0.0f;
-        str_format(g_NetTestDyn_Time, sizeof(g_NetTestDyn_Time), "Test Time: %.1fs", Seconds);
-        str_format(g_NetTestDyn_Tps, sizeof(g_NetTestDyn_Tps), "Server TPS: %d", round_to_int(Tps));
-        str_format(g_NetTestDyn_Pps, sizeof(g_NetTestDyn_Pps), "Pkg/s: -> %.1f | <- %.1f",
-                Seconds > 0.0f ? SendPackets / Seconds : 0.0f, Seconds > 0.0f ? RecvPackets / Seconds : 0.0f);
-        str_format(g_NetTestDyn_Mbps, sizeof(g_NetTestDyn_Mbps), "Mb/s: -> %.1f | <- %.1f",
-                Seconds > 0.0f ? (float)SendBytes * 8.0f / Seconds / 1000000.0f : 0.0f,
-                Seconds > 0.0f ? (float)RecvBytes * 8.0f / Seconds / 1000000.0f : 0.0f);
-        str_format(g_NetTestDyn_Loss, sizeof(g_NetTestDyn_Loss), "Pkg Loss: %.1f%%", Loss);
-        const int SnapDelta = std::max(0, g_NetTestSnapEnd - g_NetTestSnapStart);
-        str_format(g_NetTestDyn_Snaps, sizeof(g_NetTestDyn_Snaps), "Snapshots/s: %.1f",
-                Seconds > 0.0f ? SnapDelta / Seconds : 0.0f);
+
+        if(g_NetTestState != EKxTestState::IDLE)
+        {
+                const int64_t EndUs = g_NetTestState == EKxTestState::RUNNING ? Now : g_NetTestEndUs;
+                const int64_t ElapsedUs = std::max<int64_t>(1, EndUs - g_NetTestStartUs);
+                const float Seconds = (float)ElapsedUs / (float)time_freq();
+                const NETSTATS Start = g_NetTestStatsStart;
+                const NETSTATS End = g_NetTestStatsEnd;
+                const uint64_t SendPackets = End.sent_packets >= Start.sent_packets ? End.sent_packets - Start.sent_packets : 0;
+                const uint64_t SendBytes = End.sent_bytes >= Start.sent_bytes ? End.sent_bytes - Start.sent_bytes : 0;
+                const uint64_t RecvPackets = End.recv_packets >= Start.recv_packets ? End.recv_packets - Start.recv_packets : 0;
+                const uint64_t RecvBytes = End.recv_bytes >= Start.recv_bytes ? End.recv_bytes - Start.recv_bytes : 0;
+                const int SentInputs = std::max(0, g_NetTestSentEnd - g_NetTestSentStart);
+                const int AckInputs = std::max(0, g_NetTestAckEnd - g_NetTestAckStart);
+                const float Loss = SentInputs > 0 ? std::clamp(100.0f * (float)(SentInputs - AckInputs) / (float)SentInputs, 0.0f, 100.0f) : 0.0f;
+                const int TickDelta = std::max(0, g_NetTestEndTick - g_NetTestStartTick);
+                const int SnapDelta = std::max(0, g_NetTestSnapEnd - g_NetTestSnapStart);
+                const bool HasTps = TickDelta > 0;
+                const bool HasTraffic = SendPackets + RecvPackets > 0;
+                const bool HasLoss = SentInputs > 0;
+                const bool HasSnapshots = SnapDelta > 0;
+                const bool HasPing = !g_vNetTestPingSamples.empty();
+                const bool HasResults = HasTps || HasTraffic || HasLoss || HasSnapshots || HasPing;
+
+                g_NetTestChildren[1].visible = HasResults && ElapsedUs > 0;
+                g_NetTestChildren[2].visible = HasResults;
+                g_NetTestChildren[3].visible = HasTps;
+                g_NetTestChildren[4].visible = HasTraffic;
+                g_NetTestChildren[5].visible = HasTraffic;
+                g_NetTestChildren[6].visible = HasLoss;
+                g_NetTestChildren[7].visible = HasSnapshots;
+                g_NetTestChildren[8].visible = HasPing;
+                g_NetTestChildren[9].visible = g_NetTestJitterCount > 0;
+
+                if(g_NetTestChildren[1].visible)
+                        str_format(g_NetTestDyn_Time, sizeof(g_NetTestDyn_Time), "Test Time: %.1fs", Seconds);
+                const int64_t GraphNow = g_NetTestState == EKxTestState::RUNNING ? Now : g_NetTestEndUs;
+                if(GraphNow > g_NetTestGraphSampleUs &&
+                        (g_NetTestState == EKxTestState::FINISHED || GraphNow - g_NetTestGraphSampleUs >= GraphInterval))
+                {
+                        const float SampleSeconds = (float)(GraphNow - g_NetTestGraphSampleUs) / (float)time_freq();
+                        const uint64_t SampleSendPackets = g_NetTestStatsEnd.sent_packets >= g_NetTestGraphStatsLast.sent_packets ?
+                                g_NetTestStatsEnd.sent_packets - g_NetTestGraphStatsLast.sent_packets : 0;
+                        const uint64_t SampleSendBytes = g_NetTestStatsEnd.sent_bytes >= g_NetTestGraphStatsLast.sent_bytes ?
+                                g_NetTestStatsEnd.sent_bytes - g_NetTestGraphStatsLast.sent_bytes : 0;
+                        const uint64_t SampleRecvPackets = g_NetTestStatsEnd.recv_packets >= g_NetTestGraphStatsLast.recv_packets ?
+                                g_NetTestStatsEnd.recv_packets - g_NetTestGraphStatsLast.recv_packets : 0;
+                        const uint64_t SampleRecvBytes = g_NetTestStatsEnd.recv_bytes >= g_NetTestGraphStatsLast.recv_bytes ?
+                                g_NetTestStatsEnd.recv_bytes - g_NetTestGraphStatsLast.recv_bytes : 0;
+                        const int SampleSentInputs = std::max(0, g_NetTestSentEnd - g_NetTestGraphSentLast);
+                        const int SampleAckInputs = std::max(0, g_NetTestAckEnd - g_NetTestGraphAckLast);
+                        const float SampleLoss = SampleSentInputs > 0 ?
+                                std::clamp(100.0f * (float)(SampleSentInputs - SampleAckInputs) / (float)SampleSentInputs, 0.0f, 100.0f) : 0.0f;
+                        const int SampleTicks = std::max(0, g_NetTestEndTick - g_NetTestGraphTickLast);
+                        const int SampleSnapshots = std::max(0, g_NetTestSnapEnd - g_NetTestGraphSnapLast);
+
+                        KxPushGraphSample(g_NetTestGraphTps, SampleTicks / SampleSeconds);
+                        KxPushGraphSample(g_NetTestGraphSendPps, (float)SampleSendPackets / SampleSeconds);
+                        KxPushGraphSample(g_NetTestGraphRecvPps, (float)SampleRecvPackets / SampleSeconds);
+                        KxPushGraphSample(g_NetTestGraphSendMbps, (float)SampleSendBytes * 8.0f / SampleSeconds / 1000000.0f);
+                        KxPushGraphSample(g_NetTestGraphRecvMbps, (float)SampleRecvBytes * 8.0f / SampleSeconds / 1000000.0f);
+                        KxPushGraphSample(g_NetTestGraphLoss, SampleLoss);
+                        KxPushGraphSample(g_NetTestGraphSnapshots, SampleSnapshots / SampleSeconds);
+
+                        g_NetTestGraphStatsLast = g_NetTestStatsEnd;
+                        g_NetTestGraphSentLast = g_NetTestSentEnd;
+                        g_NetTestGraphAckLast = g_NetTestAckEnd;
+                        g_NetTestGraphSnapLast = g_NetTestSnapEnd;
+                        g_NetTestGraphTickLast = g_NetTestEndTick;
+                        g_NetTestGraphSampleUs = GraphNow;
+                }
+        }
+        else
+        {
+                for(int i = 1; i < (int)(sizeof(g_NetTestChildren) / sizeof(g_NetTestChildren[0])); ++i)
+                        g_NetTestChildren[i].visible = false;
+        }
+
+        if(g_PerfTest.m_State == EKxTestState::RUNNING)
+        {
+                KxPerformanceTestUpdateRate(Now, false);
+                if(Now - g_PerfTest.m_GraphSampleUs >= GraphInterval)
+                {
+                        KxSamplePredictionTimeGraph();
+                        KxSampleTestUsageGraphs(g_PerfTest.m_vUsage, g_PerfTest.m_GraphSampleUs, Now);
+                }
+        }
+        if(g_PerfTest.m_State == EKxTestState::RUNNING || g_PerfTest.m_State == EKxTestState::FINISHED)
+        {
+                const int64_t EndUs = g_PerfTest.m_State == EKxTestState::RUNNING ? Now : g_PerfTest.m_EndUs;
+                const int64_t ElapsedUs = std::max<int64_t>(0, EndUs - g_PerfTest.m_StartUs);
+                const bool HasPredictions = g_PerfTest.m_Predictions > 0;
+                const bool HasUsage = !g_PerfTest.m_vUsage.empty();
+                g_PerfTestChildren[1].visible = HasPredictions && ElapsedUs > 0;
+                g_PerfTestChildren[2].visible = HasPredictions;
+                g_PerfTestChildren[3].visible = HasPredictions;
+                g_PerfTestChildren[4].visible = HasPredictions;
+                g_PerfTestChildren[5].visible = HasUsage;
+                g_PerfTestChildren[6].visible = HasUsage;
+                if(HasPredictions)
+                        str_format(g_PerfTestDyn_Time, sizeof(g_PerfTestDyn_Time), "Test Time: %.1fs",
+                                (float)ElapsedUs / (float)time_freq());
+                KxSetTestUsageGraphRows(g_PerfTestChildren, 7, g_PerfTestUsageGraphChildren,
+                        g_PerfTest.m_vUsage, true);
+        }
+        else
+        {
+                for(int i = 1; i < 7 + TEST_USAGE_PAIR_ROW_COUNT; ++i)
+                        g_PerfTestChildren[i].visible = false;
+                KxSetTestUsageGraphRows(g_PerfTestChildren, 7, g_PerfTestUsageGraphChildren,
+                        g_PerfTest.m_vUsage, false);
+        }
+
+        if(g_RenderTest.m_State == EKxTestState::RUNNING &&
+                Now - g_RenderTest.m_GraphSampleUs >= GraphInterval)
+                KxSampleTestUsageGraphs(g_RenderTest.m_vUsage, g_RenderTest.m_GraphSampleUs, Now);
+        if(g_RenderTest.m_State == EKxTestState::RUNNING || g_RenderTest.m_State == EKxTestState::FINISHED)
+        {
+                const int64_t EndUs = g_RenderTest.m_State == EKxTestState::RUNNING ? Now : g_RenderTest.m_EndUs;
+                const int64_t ElapsedUs = std::max<int64_t>(0, EndUs - g_RenderTest.m_StartUs);
+                const bool HasFrames = g_RenderTest.m_Frames > 0;
+                const bool HasUsage = !g_RenderTest.m_vUsage.empty();
+                g_RenderTestChildren[1].visible = HasFrames && ElapsedUs > 0;
+                g_RenderTestChildren[2].visible = HasFrames;
+                g_RenderTestChildren[3].visible = HasFrames;
+                g_RenderTestChildren[4].visible = HasFrames;
+                g_RenderTestChildren[5].visible = HasUsage;
+                g_RenderTestChildren[6].visible = HasUsage;
+                if(HasFrames && g_RenderTest.m_FrameTimeUs > 0)
+                {
+                        str_format(g_RenderTestDyn_Time, sizeof(g_RenderTestDyn_Time), "Test Time: %.1fs",
+                                (float)ElapsedUs / (float)time_freq());
+                }
+                KxSetTestUsageGraphRows(g_RenderTestChildren, 7, g_RenderTestUsageGraphChildren,
+                        g_RenderTest.m_vUsage, true);
+        }
+        else
+        {
+                for(int i = 1; i < 7 + TEST_USAGE_PAIR_ROW_COUNT; ++i)
+                        g_RenderTestChildren[i].visible = false;
+                KxSetTestUsageGraphRows(g_RenderTestChildren, 7, g_RenderTestUsageGraphChildren,
+                        g_RenderTest.m_vUsage, false);
+        }
 }
 
 // v1.56.260: Functions panel merged with the former Advanced rows (Laser unfreeze,
@@ -1328,7 +1890,7 @@ static SRow g_FunctionsRows[] = {
         // v6.9: AledBot — hammer a frozen dummy so it unfreezes outside the freeze tile.
         {ERowType::Expandable, "AledBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AledBotChildren, 14,
                 "Bot for aleds: unfreeze a frozen dummy in the first non-freeze tile."},
-        {ERowType::Expandable, "Avoid Freeze", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AvoidFreezeChildren, 27,
+        {ERowType::Expandable, "Avoid Freeze", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AvoidFreezeChildren, 20,
                 "Auto-escape a freeze by overriding the input."},
         // v1.56.260: former Advanced row (Trajectory/ESP/Hitboxes now live in Visuals).
         {ERowType::Expandable, "Laser unfreeze", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_LaserUnfreezeChildren, 8,
@@ -1398,27 +1960,17 @@ static SRow g_FunctionsRows[] = {
         {ERowType::Expandable, "Auto Vote Kick", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AutoVoteKickChildren, 3,
                 "Start kick votes while no other vote is running."},
         // ---- Misc ----
-        KX_CONTAINER_ROW("Misc", 4, "Other features."),
+        KX_CONTAINER_ROW("Misc", 3, "Other features."),
         {ERowType::Expandable, "Fake Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_FakeAimChildren, 7,
                 "Spoof the aim the server sees (fake aim)."},
-        // v6.15: optimized Pathfinder simulation hot path (Fast Sim).
-        {ERowType::Toggle, "Fast Sim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Optimized Pathfinder simulation: skips recording of discarded trajectories, stack-buffer tile queries, reused candidate buffers. Turn OFF if paths look wrong (OFF = exact original simulation)."},
         {ERowType::Toggle, "Hide Chat Bubble", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Keep playing (and the helpers active) while chat or the menu is open."},
         {ERowType::Expandable, "Fast Input", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_FastInputChildren, 1,
                 "Predict your input one tick earlier (lower visual delay)."},
         // ---- Exploits (v6.18) ----
-        KX_CONTAINER_ROW("Exploits", 1, "Proof-of-concept map exploit generator."),
+        KX_CONTAINER_ROW("Exploits", 1, "Map exploit tools."),
         {ERowType::Expandable, ".map Exploit", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_MapExploitChildren, 3,
                 "Inject a deterministic map-settings null-deref into a copy of a picked .map file."},
-        // ---- Network (v6.18) ----
-        KX_CONTAINER_ROW("Network", 2, "Subtick input buffer and server diagnostics."),
-        {ERowType::Dropdown, "Network Buffer", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_NetworkBufferOpts, 4, 0, nullptr, 0,
-                "Coalesce subtick inputs before sending: None sends every frame, Max buffers up to ~32 ms."},
-        {ERowType::Expandable, "Server Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_NetTestChildren,
-                (int)(sizeof(g_NetTestChildren) / sizeof(g_NetTestChildren[0])),
-                "Measure server TPS, input/packet loss, traffic and snapshot rate."},
 };
 
 // ---------- Settings panel (6) ----------
@@ -1614,6 +2166,36 @@ static SRow g_DiscordRpcChildren[] = {
         {ERowType::Input, "Custom ID", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "id...", nullptr, 0, 0, nullptr, 0,
                 "Custom Discord application id (App ID = Custom)."},
 };
+static SRow g_GraphicsBackendButtonChildren[] = {
+        {ERowType::Button, "OpenGL 4.6", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Select the experimental OpenGL 4.6 backend; restart the client to apply."},
+        {ERowType::Button, "Vulkan 1.4", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Select the experimental Vulkan 1.4 backend; restart the client to apply."},
+};
+static SRow g_GraphicsRestartChildren[] = {
+        {ERowType::Button, "Restart Client", nullptr, false, false, false, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Restart the client to apply the selected renderer."},
+};
+static SRow g_GraphicsOptimizationsChildren[] = {
+        {ERowType::Toggle, "Multi-draw Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Combine tile-layer draws into multi-draw commands when the selected renderer supports them."},
+        {ERowType::Toggle, "Anti-Aliasing", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Vulkan only: prefer lazily allocated memory for transient MSAA targets when supported. Does not change the AA method or sample count; recreates the swap chain to apply."},
+        {ERowType::Toggle, "Simulation", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Speed up Pathfinder simulation while keeping the same movement, weapon and tile physics."},
+        {ERowType::Custom, "Experimental Renderer", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_GraphicsBackendButtonChildren, (int)(sizeof(g_GraphicsBackendButtonChildren) / sizeof(g_GraphicsBackendButtonChildren[0]))},
+        {ERowType::Custom, "Renderer Restart", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_GraphicsRestartChildren, (int)(sizeof(g_GraphicsRestartChildren) / sizeof(g_GraphicsRestartChildren[0]))},
+};
+static void UpdateGraphicsRows()
+{
+        for(SRow &Row : g_GraphicsOptimizationsChildren)
+        {
+                if(str_comp(Row.pName, "Renderer Restart") == 0)
+                        Row.visible = KxExperimentalGraphicsNeedsRestart();
+        }
+}
 static SRow g_SettingsRows[] = {
         // ---- Visual Settings ----
         KX_CONTAINER_ROW("Visual Settings", 2, "GUI and line visuals."),
@@ -1630,13 +2212,30 @@ static SRow g_SettingsRows[] = {
         {ERowType::Expandable, "Spoof Spectate", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_SpoofSpectateChildren, 4,
                 "Spoof spectate coordinates / follow target."},
         // ---- Misc ----
-        KX_CONTAINER_ROW("Misc", 3, "Other settings."),
+        KX_CONTAINER_ROW("Misc", 4, "Other settings and optimizations."),
+        {ERowType::Expandable, "Optimizations", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_GraphicsOptimizationsChildren, (int)(sizeof(g_GraphicsOptimizationsChildren) / sizeof(g_GraphicsOptimizationsChildren[0])),
+                "Optional rendering and Pathfinder optimizations, plus experimental renderer selection."},
         {ERowType::Expandable, "IRC", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_IrcChildren, 9,
                 "IRC client-to-client messaging. v2 hides nick/clan/chat payloads in zero-width characters."},
         {ERowType::Toggle, "Auto Verify", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Visit the verification site so DDOS protected servers accept you."},
         {ERowType::Expandable, "Discord RPC", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_DiscordRpcChildren, 2,
                 "Discord Rich Presence (applied on the next start)."},
+        // ---- Network ----
+        KX_CONTAINER_ROW("Network", 1, "Subtick input buffering."),
+        {ERowType::Dropdown, "Network Buffer", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_NetworkBufferOpts, 4, 0, nullptr, 0,
+                "Coalesce subtick inputs before sending: None sends every frame, Max buffers up to ~32 ms."},
+        // ---- Tests ----
+        KX_CONTAINER_ROW("Tests", 3, "Client and server performance measurements."),
+        {ERowType::Expandable, "Server Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_NetTestChildren,
+                (int)(sizeof(g_NetTestChildren) / sizeof(g_NetTestChildren[0])),
+                "Measure server TPS, input/packet loss, traffic, snapshots, ping and jitter."},
+        {ERowType::Expandable, "Perfomance Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PerfTestChildren,
+                (int)(sizeof(g_PerfTestChildren) / sizeof(g_PerfTestChildren[0])),
+                "Measure prediction rate, execution time, and time spent in prediction stages."},
+        {ERowType::Expandable, "Render Test", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RenderTestChildren,
+                (int)(sizeof(g_RenderTestChildren) / sizeof(g_RenderTestChildren[0])),
+                "Measure frame rate, frame time, and time spent rendering component groups."},
 };
 
 // ---------- Pathfinder panel (7) ----------
@@ -1647,8 +2246,7 @@ static SRow g_VisualsChildren[] = {
         {ERowType::Toggle, "Show branches", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Toggle, "Show speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
-static const char *const g_PfEffortOpts[] = {"Very Low", "Low", "Medium", "High", "Ultra", "Max", "Custom"};
-static const char *const g_PfAlgorithmOpts[] = {"BFS", "Beam", "RHEA", "BMCTS"};
+static const char *const g_PfEffortOpts[] = {"Very Low", "Low", "Medium", "High", "Ultra", "Max"};
 static SRow g_PfFreedomPathChildren[] = {
         {ERowType::Slider, "Ratio", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "x", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Freedom path ratio (x)."},
@@ -1661,15 +2259,33 @@ static bool g_PfShowStatLabels = false;
 
 // v1.56.283: "Settings" visual expandable - effort-based knobs in one place.
 // kx_pf_hook_angles removed entirely: the hook fan is always 36 rays.
+static SRow g_PfPerformanceChildren[] = {
+        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Pathfinder performance (1-100%). Mouse wheel changes the value; right-click resets to 100%."},
+        {ERowType::Slider, "Threads", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Pathfinder search threads (1-32), applied when a search starts. Mouse wheel changes the value; right-click resets to 1."},
+};
+static SRow g_RtPerformanceChildren[] = {
+        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "RT Pathfinder performance (1-100%). Mouse wheel changes the value; right-click resets to 100%."},
+        {ERowType::Slider, "Threads", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "RT Pathfinder search threads (1-32), applied when a search starts. Mouse wheel changes the value; right-click resets to 1."},
+};
+static int *PfPerformanceSliderCvar(const SRow *pRow)
+{
+        if(pRow == &g_PfPerformanceChildren[0])
+                return &g_Config.m_KxPfPerf;
+        if(pRow == &g_PfPerformanceChildren[1])
+                return &g_Config.m_KxPfThreads;
+        if(pRow == &g_RtPerformanceChildren[0])
+                return &g_Config.m_KxRtPfPerf;
+        if(pRow == &g_RtPerformanceChildren[1])
+                return &g_Config.m_KxRtPfThreads;
+        return nullptr;
+}
 static SRow g_PfSettingsChildren[] = {
-        {ERowType::Slider, "A* Weight", nullptr, false, false, true, 1.0f, 20.0f, 0.01f, 3.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "A* path cost weight (requires Effort = Custom)."},
-        {ERowType::Slider, "Evolutions", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 10.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "RHEA evolution count (Effort = Custom + Algorithm = RHEA)."},
-        {ERowType::Slider, "Beam width", nullptr, false, false, true, 8.0f, 4096.0f, 1.0f, 128.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Beam search width (Effort = Custom + Algorithm = Beam)."},
-        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Pathfinder performance budget (0-100%)."},
-        {ERowType::Toggle, "Freeze Support (Beta)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Let the pathfinder route through freeze tiles."},
-        // v6.15: event-chunked rollout + per-tick refinement knobs.
-        {ERowType::Slider, "Chunk", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 8.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Chunk rollout ticks per candidate (event-terminated at decision points; 1 = exact per-tick). On failure the search retries with half the chunk."},
-        {ERowType::Slider, "Polish", nullptr, false, false, true, 0.0f, 8.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0, "Per-tick refinement passes over the found path (budget-capped, replay-verified). 0 = off."},
+        {ERowType::Custom, "Performance / Threads", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_PfPerformanceChildren, (int)(sizeof(g_PfPerformanceChildren) / sizeof(g_PfPerformanceChildren[0]))},
 };
 // v6.15: children of the converted Custom rows — plain rows, each with its
 // own tooltip; color/label/visibility are resolved per frame by
@@ -1823,18 +2439,17 @@ static SRow g_PfTunnelChildren[] = {
 };
 static SRow g_PathfinderRows[] = {
         // ---- Main Settings ----
-        KX_CONTAINER_ROW("Main Settings", 2, "Search core settings."),
-        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 7, 0, nullptr, 0,
-                "Search effort preset (Very Low … Max / Custom)."},
-        {ERowType::Dropdown, "Algorithm", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfAlgorithmOpts, 4, 0, nullptr, 0,
-                "Search algorithm (BFS / Beam / RHEA / BMCTS)."},
+        KX_CONTAINER_ROW("Main Settings", 1, "Search core settings."),
+        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 0, nullptr, 0,
+                "Search effort (Very Low … Max). Higher values give the search more work to improve its first complete route."},
         // ---- Map Settings ----
         KX_CONTAINER_ROW("Map Settings", 2, "Map edit tools."),
         {ERowType::Expandable, "Freedom Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfFreedomPathChildren, 1,
                 "Allow freer paths through the search space."},
         {ERowType::Expandable, "Tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfTunnelChildren, 2,
                 "Generate a tunnel through the map."},
-        {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfSettingsChildren, 7, "Effort-based pathfinder knobs: visible rows depend on Effort/Algorithm."},
+        {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_PfSettingsChildren, (int)(sizeof(g_PfSettingsChildren) / sizeof(g_PfSettingsChildren[0])), "Search settings. Performance and Threads are available at every Effort."},
         {ERowType::Expandable, "Visuals", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_VisualsChildren, 4,
                 "Pathfinder visualization toggles."},
         // ---- Actions ----
@@ -1953,16 +2568,19 @@ static constexpr int INFO_ROW_DDNET = 1;
 static constexpr int INFO_ROW_CLIENTINFO = 3;
 static constexpr int INFO_ROW_KINETIX = 4;
 static constexpr int INFO_ROW_LINKS = 6;
+static constexpr int INFO_ROW_USAGE = 7;
 static constexpr int INFO_ROW_RAMCPU = 8;
 static constexpr int INFO_ROW_FPS = 9;
+static constexpr int INFO_ROW_PING = 10;
 // Child index of the "Spoofed" toggle inside the "Client" expandable.
 static constexpr int INFO_CHILD_SPOOFED = 0;
 
-// v6.15: sparkline data series (pushed in UpdateInfoRows; the Graph rows
+// v6.15: sparkline data series (pushed in UpdateInfoGraphs; the Graph rows
 // render its last GraphPoints values).
 static KxGraphSeries g_InfoFpsGraph;
 static KxGraphSeries g_InfoRamGraph;
 static KxGraphSeries g_InfoCpuGraph;
+static KxGraphSeries g_InfoPingGraph;
 
 // "Client" expandable children: Spoofed toggle + identity labels.
 static SRow g_InfoClientChildren[] = {
@@ -2018,11 +2636,13 @@ static SRow g_InfoRows[] = {
         {ERowType::Custom, "Links", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_InfoLinkChildren, (int)(sizeof(g_InfoLinkChildren) / sizeof(g_InfoLinkChildren[0]))},
         // ---- Usage ----
-        KX_CONTAINER_ROW("Usage", 2, "Resource usage sparklines."),
+        KX_CONTAINER_ROW("Usage", 3, "Resource usage sparklines."),
         {ERowType::Custom, "RAMCPU", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_InfoGraphChildren, (int)(sizeof(g_InfoGraphChildren) / sizeof(g_InfoGraphChildren[0]))},
         {ERowType::Graph, "FPS", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "FPS history sparkline."},
+        {ERowType::Graph, "Ping", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Ping history sparkline."},
 };
 
 static char g_ExecDyn_Path[560];
@@ -2585,10 +3205,7 @@ static SRow g_RtFutureLimitChildren[] = {
         {ERowType::Slider, "Ticks", nullptr, false, false, true, 1.0f, 300.0f, 1.0f, 50.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "How far ahead the plan is allowed to extend (ticks)."},
 };
-// Sequence search knobs: population of movement sequences per planning step,
-// ticks simulated per sequence and how many of the winner's ticks are replayed.
 static const char *const g_RtModeOpts[] = {"Finish", "Aim", "Free Cam", "Target"};
-static const char *const g_RtAlgorithmOpts[] = {"BFS", "Beam", "RHEA", "BMCTS"};
 static const char *const g_RtFakeAimModeOpts[] = {"Real", "Smooth", "Random", "Robot", "Spin", "Lag"};
 static SRow g_RtTunnelChildren[] = {
         {ERowType::Slider, "Tunnel size", nullptr, false, false, true, 0.0f, 10.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
@@ -2604,18 +3221,12 @@ static SRow g_RtActionChildren[] = {
 static SRow g_RtSettingsChildren[] = {
         {ERowType::Toggle, "Simulate Players", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Simulate nearby players instead of the local tee alone."},
-        {ERowType::Slider, "A* Weight", nullptr, false, false, true, 1.0f, 20.0f, 0.01f, 3.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Slider, "Evolutions", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 10.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Slider, "Beam width", nullptr, false, false, true, 8.0f, 4096.0f, 1.0f, 128.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Freeze Support (Beta)", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Slider, "Chunk", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 8.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Slider, "Polish", nullptr, false, false, true, 0.0f, 8.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Custom, "Performance / Threads", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                g_RtPerformanceChildren, (int)(sizeof(g_RtPerformanceChildren) / sizeof(g_RtPerformanceChildren[0]))},
 };
 static SRow g_RtPathfinderRows[] = {
-        KX_CONTAINER_ROW("Main Settings", 5, "Search core settings."),
-        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 7, 0, nullptr, 0},
-        {ERowType::Dropdown, "Algorithm", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtAlgorithmOpts, 4, 0, nullptr, 0},
+        KX_CONTAINER_ROW("Main Settings", 4, "Search core settings."),
+        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 1, nullptr, 0},
         {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtModeOpts, 4, 0, nullptr, 0,
                 "What the planner drives toward: finish, aim, free camera or target client."},
         {ERowType::Slider, "Stand Radius", nullptr, false, false, true, 1.0f, 320.0f, 1.0f, 32.0f, "u", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
@@ -2629,8 +3240,8 @@ static SRow g_RtPathfinderRows[] = {
                 "Re-anchor the plan from the live position on deviation."},
         {ERowType::Expandable, "Future Buffer Limit", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFutureLimitChildren, 1,
                 "Limit how far ahead the plan may extend."},
-        {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtSettingsChildren, 8,
-                "Effort-based search settings."},
+        {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtSettingsChildren, (int)(sizeof(g_RtSettingsChildren) / sizeof(g_RtSettingsChildren[0])),
+                "Player simulation, search performance and thread settings."},
         {ERowType::Expandable, "Fake Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFakeAimChildren, 1},
         {ERowType::Expandable, "Visuals", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtVisualsChildren, 6,
                 "RT pathfinder visualization toggles."},
@@ -3109,7 +3720,19 @@ static bool SearchKeepsChild(const SRow &child)
                 return false;
         if(g_SearchQuery[0] == 0)
                 return true;
-        return child.m_SearchMatch;
+        return child.m_SearchMatch || child.m_SearchChildMatch;
+}
+static void SearchUpdateRowMatches(SRow &Row, bool MatchAll)
+{
+        Row.m_SearchMatch = MatchAll || SearchMatchName(Row.pName);
+        Row.m_SearchChildMatch = false;
+        for(int c = 0; Row.pChildren && c < Row.childCount; ++c)
+        {
+                SRow &Child = Row.pChildren[c];
+                SearchUpdateRowMatches(Child, MatchAll);
+                if(!MatchAll && (Child.m_SearchMatch || Child.m_SearchChildMatch))
+                        Row.m_SearchChildMatch = true;
+        }
 }
 // v1.56.286: recompute the match flags for every row of every panel. Called
 // from OnRender when the query or a filter toggle changes.
@@ -3145,30 +3768,7 @@ static void SearchUpdateMatches()
                 const bool IsSearchPanel = (str_comp(panel.pTitle, "Search") == 0);
                 for(int r = 0; r < panel.rowCount; ++r)
                 {
-                        SRow &row = panel.pRows[r];
-                        if(IsSearchPanel || !Active)
-                        {
-                                row.m_SearchMatch = true;
-                                row.m_SearchChildMatch = false;
-                                if(row.type == ERowType::Expandable && row.pChildren)
-                                {
-                                        for(int c = 0; c < row.childCount; ++c)
-                                                row.pChildren[c].m_SearchMatch = true;
-                                }
-                                continue;
-                        }
-                        row.m_SearchMatch = SearchMatchName(row.pName);
-                        row.m_SearchChildMatch = false;
-                        if(row.type == ERowType::Expandable && row.pChildren)
-                        {
-                                for(int c = 0; c < row.childCount; ++c)
-                                {
-                                        SRow &child = row.pChildren[c];
-                                        child.m_SearchMatch = SearchMatchName(child.pName);
-                                        if(child.m_SearchMatch)
-                                                row.m_SearchChildMatch = true;
-                                }
-                        }
+                        SearchUpdateRowMatches(panel.pRows[r], IsSearchPanel || !Active);
                 }
         }
 }
@@ -3177,13 +3777,6 @@ static bool PfRowVisible(const SRow *pRows, int rowCount, int idx)
         if(idx < 0 || idx >= rowCount)
                 return false;
         const SRow &row = pRows[idx];
-        if(str_comp(row.pName, "A* Weight") == 0 || str_comp(row.pName, "Hook angles") == 0 ||
-           str_comp(row.pName, "Freeze Support (Beta)") == 0)
-                return g_Config.m_KxPfEffort == 6;
-        if(str_comp(row.pName, "Beam width") == 0)
-                return g_Config.m_KxPfEffort == 6 && g_Config.m_KxPfAlgorithm == 1;
-        if(str_comp(row.pName, "Evolutions") == 0)
-                return g_Config.m_KxPfEffort == 6 && g_Config.m_KxPfAlgorithm == 2;
         if(row.pName == g_PfDyn_Progress || row.pName == g_PfDyn_Eta)
                 return g_PfShowRunLabels;
         if(row.pName == g_PfDyn_Time)
@@ -3200,17 +3793,6 @@ static bool RtPfRowVisible(const SRow *pRows, int rowCount, int idx)
                 return g_Config.m_KxRtPfMode == 2;
         if(str_comp(row.pName, "Stand Radius") == 0)
                 return g_Config.m_KxRtPfMode == 2 || g_Config.m_KxRtPfMode == 3;
-        if(str_comp(row.pName, "A* Weight") == 0)
-                return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 0;
-        if(str_comp(row.pName, "Freeze Support (Beta)") == 0)
-                return g_Config.m_KxRtPfEffort == 6;
-        if(str_comp(row.pName, "Beam width") == 0)
-                return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 1;
-        if(str_comp(row.pName, "Evolutions") == 0)
-                return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 2;
-        if(str_comp(row.pName, "Chunk") == 0 || str_comp(row.pName, "Polish") == 0 ||
-                str_comp(row.pName, "Performance") == 0)
-                return g_Config.m_KxRtPfEffort == 6;
         return true;
 }
 
@@ -3594,20 +4176,6 @@ static bool TasRowChildrenVisible(const SRow &row, int c)
         if(row.pChildren == g_RtVisualsChildren && c >= 0 && c < row.childCount &&
                 str_comp(row.pChildren[c].pName, "Show Speed") == 0)
                 return g_Config.m_KxRtPfShowPrevPath || g_Config.m_KxRtPfShowPath;
-        if(row.pChildren == g_RtSettingsChildren && c >= 0 && c < row.childCount)
-        {
-                const char *pName = row.pChildren[c].pName;
-                if(str_comp(pName, "A* Weight") == 0)
-                        return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 0;
-                if(str_comp(pName, "Freeze Support (Beta)") == 0 ||
-                        str_comp(pName, "Performance") == 0 || str_comp(pName, "Chunk") == 0 ||
-                        str_comp(pName, "Polish") == 0)
-                        return g_Config.m_KxRtPfEffort == 6;
-                if(str_comp(pName, "Beam width") == 0)
-                        return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 1;
-                if(str_comp(pName, "Evolutions") == 0)
-                        return g_Config.m_KxRtPfEffort == 6 && g_Config.m_KxRtPfAlgorithm == 2;
-        }
         if(str_comp(row.pName, ".map Exploit") == 0)
                 return MapExploitChildVisible(row, c);
         if(str_comp(row.pName, "ArrayList") == 0)
@@ -4506,15 +5074,15 @@ static bool VisualRainbowChildVisible(const SRow *pChildren, int childCount, int
         if(idx < 0 || idx >= childCount)
                 return false;
         const SRow &ch = pChildren[idx];
-        bool HasSprite = false, HasRainbowMain = false, HasAStarWeight = false;
+        if(pChildren == g_PfSettingsChildren)
+                return true;
+        bool HasSprite = false, HasRainbowMain = false;
         for(int i = 0; i < childCount; ++i)
         {
                 if(str_comp(pChildren[i].pName, "Sprite") == 0)
                         HasSprite = true;
                 else if(str_comp(pChildren[i].pName, "Rainbow Main Color") == 0)
                         HasRainbowMain = true;
-                else if(str_comp(pChildren[i].pName, "A* Weight") == 0)
-                        HasAStarWeight = true;
         }
         if(HasSprite)
         {
@@ -4570,23 +5138,6 @@ static bool VisualRainbowChildVisible(const SRow *pChildren, int childCount, int
                         const SRow *pBlur = FindChild("BG Blur");
                         return pBlur && pBlur->on;
                 }
-                return true;
-        }
-        if(HasAStarWeight)
-        {
-                // Pathfinder Settings: A* Weight + Freeze Support need Custom
-                // effort (6); Beam width also Beam algorithm (1); Evolutions
-                // also RHEA (2); Performance/Chunk/Polish are always visible.
-                if(str_comp(ch.pName, "Performance") == 0)
-                        return true;
-                if(str_comp(ch.pName, "Chunk") == 0 || str_comp(ch.pName, "Polish") == 0)
-                        return true;
-                if(g_Config.m_KxPfEffort != 6)
-                        return false;
-                if(str_comp(ch.pName, "Beam width") == 0)
-                        return g_Config.m_KxPfAlgorithm == 1;
-                if(str_comp(ch.pName, "Evolutions") == 0)
-                        return g_Config.m_KxPfAlgorithm == 2;
                 return true;
         }
         return true;
@@ -4691,13 +5242,12 @@ static bool AfChildVisible(const SRow *pChildren, int childCount, int idx)
                 return false;
         switch(idx)
         {
-        case 5: return pChildren[4].on;   // Unfreeze Ticks
-        case 17:                          // Angles
-        case 18:                          // FOV
-        case 19:                          // Silent
-        case 20:                          // Auto Aim
-        case 21: return pChildren[16].on; // Aim Assist
-        case 23: return pChildren[22].on; // Safe Tracking
+        case 4: return pChildren[3].pChildren[1].on; // Unfreeze Ticks
+        case 11:                             // Angles | FOV
+        case 12:                             // Silent
+        case 13:                             // Auto Aim
+        case 14: return pChildren[10].on;   // Aim Assist
+        case 16: return pChildren[15].on;   // Safe Tracking
         default: return true;
         }
 }
@@ -4878,6 +5428,10 @@ static bool IsVisualExpandableName(const char *pName, const SPanel *pPanel = nul
         if(str_comp(pName, "Dummies") == 0)
                 return pPanel && str_comp(pPanel->pTitle, "TAS") == 0;
         return str_comp(pName, "Visuals") == 0 ||
+                str_comp(pName, "Optimizations") == 0 ||
+                str_comp(pName, "Server Test") == 0 ||
+                str_comp(pName, "Perfomance Test") == 0 ||
+                str_comp(pName, "Render Test") == 0 ||
                 str_comp(pName, "Line Rendering") == 0 ||
                 str_comp(pName, "TAS") == 0 ||
                 str_comp(pName, "Settings") == 0 ||
@@ -5056,28 +5610,43 @@ static bool CustomChildStyle(IClient *pClient, CClickGui &Gui, CBotNet &BN, CTas
         Col = Green;
         pLabel = Child.pName;
 
-        // v6.18: Server Test — Start (green), Stop (red), Finish (orange).
-        if(str_comp(Container.pName, "Test Controls") == 0 ||
-                (pSection && str_comp(pSection, "Server Test") == 0))
+        // Test controls share labels, so use their containing expandable to
+        // select the correct state machine.
+        if(str_comp(Container.pName, "Test Controls") == 0)
         {
+                EKxTestState State = EKxTestState::IDLE;
+                if(pSection && str_comp(pSection, "Perfomance Test") == 0)
+                        State = g_PerfTest.m_State;
+                else if(pSection && str_comp(pSection, "Render Test") == 0)
+                        State = g_RenderTest.m_State;
+                else if(pSection && str_comp(pSection, "Server Test") == 0)
+                        State = g_NetTestState;
                 if(str_comp(Child.pName, "Start Test") == 0)
                 {
                         Accent = false;
-                        Child.visible = g_NetTestState == EKxNetTestState::IDLE;
+                        Child.visible = State == EKxTestState::IDLE;
                         Col = Green;
                 }
                 else if(str_comp(Child.pName, "Stop Test") == 0)
                 {
                         Accent = false;
-                        Child.visible = g_NetTestState == EKxNetTestState::RUNNING;
+                        Child.visible = State == EKxTestState::RUNNING;
                         Col = Red;
                 }
                 else if(str_comp(Child.pName, "Finish Test") == 0)
                 {
                         Accent = false;
-                        Child.visible = g_NetTestState == EKxNetTestState::FINISHED;
+                        Child.visible = State == EKxTestState::FINISHED;
                         Col = Orange;
                 }
+                return true;
+        }
+        if(str_comp(Container.pName, "Renderer Restart") == 0 &&
+                str_comp(Child.pName, "Restart Client") == 0)
+        {
+                Accent = false;
+                Child.visible = KxExperimentalGraphicsNeedsRestart();
+                Col = Red;
                 return true;
         }
 
@@ -5358,6 +5927,64 @@ static float RowHeightForRow(const SRow &row)
 }
 
 } // anonymous namespace
+
+bool CClickGui::PerformanceTestRunning() const
+{
+        return g_PerfTest.m_State == EKxTestState::RUNNING;
+}
+
+bool CClickGui::RenderTestRunning() const
+{
+        return g_RenderTest.m_State == EKxTestState::RUNNING;
+}
+
+void CClickGui::RecordPredictionMeasurement(int64_t DurationNs)
+{
+        if(!PerformanceTestRunning() || DurationNs <= 0)
+                return;
+        ++g_PerfTest.m_Predictions;
+        ++g_PerfTest.m_PpsWindowPredictions;
+        ++g_PerfTest.m_PredictionWindowCount;
+        g_PerfTest.m_PredictionWindowNs += DurationNs;
+        KxPerformanceTestUpdateRate(time_get_nanoseconds().count(), false);
+}
+
+void CClickGui::RecordPredictionUsage(const char *pCategory, int64_t DurationNs)
+{
+        if(PerformanceTestRunning())
+                KxRecordTestCategory(g_PerfTest.m_vUsage, pCategory, DurationNs);
+}
+
+void CClickGui::RecordRenderUsage(const char *pCategory, int64_t DurationNs)
+{
+        if(RenderTestRunning())
+                KxRecordTestCategory(g_RenderTest.m_vUsage, pCategory, DurationNs);
+}
+
+void CClickGui::RecordRenderFrame(float FrameTime)
+{
+        if(!RenderTestRunning() || FrameTime <= 0.0f || FrameTime > 1.0f)
+                return;
+        const float Fps = 1.0f / FrameTime;
+        g_RenderTest.m_vFpsSamples.push_back(Fps);
+        if(g_RenderTest.m_vFpsSamples.size() > 60)
+                g_RenderTest.m_vFpsSamples.erase(g_RenderTest.m_vFpsSamples.begin());
+        float MinFps = g_RenderTest.m_vFpsSamples[0];
+        float MaxFps = MinFps;
+        float SumFps = 0.0f;
+        for(const float Sample : g_RenderTest.m_vFpsSamples)
+        {
+                MinFps = std::min(MinFps, Sample);
+                MaxFps = std::max(MaxFps, Sample);
+                SumFps += Sample;
+        }
+        KxPushGraphSample(g_RenderTestGraphFpsLow, MinFps);
+        KxPushGraphSample(g_RenderTestGraphFpsMean, SumFps / (float)g_RenderTest.m_vFpsSamples.size());
+        KxPushGraphSample(g_RenderTestGraphFpsHigh, MaxFps);
+        KxPushGraphSample(g_RenderTestGraphFrameTime, FrameTime * 1000.0f);
+        ++g_RenderTest.m_Frames;
+        g_RenderTest.m_FrameTimeUs += (int64_t)(FrameTime * (float)time_freq());
+}
 
 // v6.15: state of one ArrayList editor button — see the declaration in the
 // class. Temporarily re-points the GuiPass flag so the "position modified"
@@ -6232,13 +6859,59 @@ static int InfoCountFilesCb(const char *pName, int IsDir, int DirType, void *pUs
         return 0;
 }
 
+static int KxCurrentServerPing(IClient *pClient)
+{
+        if(!pClient || pClient->State() != IClient::STATE_ONLINE)
+                return -1;
+        return pClient->CurrentServerPing();
+}
+
+static void UpdateInfoGraphs(float &AvgFps, float dt, int PingMs)
+{
+        if(dt > 0.0f)
+        {
+                const float InstantFps = 1.0f / dt;
+                if(AvgFps <= 0.0f)
+                        AvgFps = InstantFps;
+                else
+                        AvgFps += 0.05f * (InstantFps - AvgFps);
+        }
+
+        static float s_FpsAccum = 0.0f;
+        s_FpsAccum += dt;
+        if(s_FpsAccum >= 1.0f)
+        {
+                s_FpsAccum = 0.0f;
+                KxPushGraphSample(g_InfoFpsGraph, AvgFps);
+        }
+
+        static float s_UsageAccum = 0.0f;
+        s_UsageAccum += dt;
+        if(s_UsageAccum >= 0.25f)
+        {
+                s_UsageAccum = 0.0f;
+                float RamPct = 0.0f, CpuPct = 0.0f;
+                KxSampleRam(RamPct);
+                KxSampleCpu(CpuPct);
+                KxPushGraphSample(g_InfoRamGraph, RamPct);
+                KxPushGraphSample(g_InfoCpuGraph, CpuPct);
+        }
+
+        static float s_PingAccum = 0.0f;
+        s_PingAccum += dt;
+        if(s_PingAccum >= 1.0f)
+        {
+                s_PingAccum = 0.0f;
+                if(PingMs >= 0)
+                        KxPushGraphSample(g_InfoPingGraph, (float)PingMs);
+        }
+}
+
 void CClickGui::UpdateInfoRows()
 {
-        // v6.18: mirror the persisted Network Buffer cvar into its dropdown.
+        // Mirror the persisted Network Buffer cvar into its Settings dropdown.
         for(SPanel &Panel : g_Panels)
         {
-                if(str_comp(Panel.pTitle, "Functions") != 0)
-                        continue;
                 for(int r = 0; r < Panel.rowCount; ++r)
                 {
                         SRow &Row = Panel.pRows[r];
@@ -6246,52 +6919,27 @@ void CClickGui::UpdateInfoRows()
                                 Row.valueIdx = g_Config.m_KxNetworkBuffer;
                 }
         }
-        // Update rolling average FPS via EMA (smoothing factor 0.05 ~ 1s window at 60fps).
-        const float dt = Client()->RenderFrameTime();
-        if(dt > 0.0f)
-        {
-                const float instantFps = 1.0f / dt;
-                if(m_AvgFps <= 0.0f)
-                        m_AvgFps = instantFps; // first frame: seed
-                else
-                        m_AvgFps = m_AvgFps + 0.05f * (instantFps - m_AvgFps);
-        }
-
-        // v6.15: FPS history for the Graph row — sampled once per second.
-        // Cap the buffer so long sessions don't grow unbounded; the row
-        // renders its last GraphPoints values.
-        static float s_FpsAccum = 0.0f;
-        s_FpsAccum += dt;
-        if(s_FpsAccum >= 1.0f)
-        {
-                s_FpsAccum = 0.0f;
-                g_InfoFpsGraph.vVals.push_back(m_AvgFps);
-                if(g_InfoFpsGraph.vVals.size() > 600)
-                        g_InfoFpsGraph.vVals.erase(g_InfoFpsGraph.vVals.begin());
-        }
-
-        // v6.15: RAM / CPU usage — sampled every 0.25s (both series in percent).
-        static float s_SampleAccum = 0.0f;
-        s_SampleAccum += dt;
-        if(s_SampleAccum >= 0.25f)
-        {
-                s_SampleAccum = 0.0f;
-                float RamPct = 0.0f, CpuPct = 0.0f;
-                KxSampleRam(RamPct);
-                KxSampleCpu(CpuPct);
-                g_InfoRamGraph.vVals.push_back(RamPct);
-                if(g_InfoRamGraph.vVals.size() > 600)
-                        g_InfoRamGraph.vVals.erase(g_InfoRamGraph.vVals.begin());
-                g_InfoCpuGraph.vVals.push_back(CpuPct);
-                if(g_InfoCpuGraph.vVals.size() > 600)
-                        g_InfoCpuGraph.vVals.erase(g_InfoCpuGraph.vVals.begin());
-        }
-
         // Wire the graph data sources (RAM/CPU live on the Custom row's
         // Graph children — each child carries its own series).
         g_InfoRows[INFO_ROW_RAMCPU].pChildren[0].pGraph = &g_InfoRamGraph;
         g_InfoRows[INFO_ROW_RAMCPU].pChildren[1].pGraph = &g_InfoCpuGraph;
         g_InfoRows[INFO_ROW_FPS].pGraph = &g_InfoFpsGraph;
+        g_InfoRows[INFO_ROW_PING].pGraph = &g_InfoPingGraph;
+
+        // v6.24: Usage metrics with no data yet are hidden entirely (a
+        // sparkline needs at least two samples to draw anything). Ping stays
+        // hidden until the client has actually been online; FPS appears after
+        // its first samples. The whole group header follows its members.
+        const bool HasRam = g_InfoRamGraph.vVals.size() >= 2;
+        const bool HasCpu = g_InfoCpuGraph.vVals.size() >= 2;
+        const bool HasFps = g_InfoFpsGraph.vVals.size() >= 2;
+        const bool HasPing = g_InfoPingGraph.vVals.size() >= 2;
+        g_InfoRows[INFO_ROW_RAMCPU].pChildren[0].visible = HasRam;
+        g_InfoRows[INFO_ROW_RAMCPU].pChildren[1].visible = HasCpu;
+        g_InfoRows[INFO_ROW_RAMCPU].visible = HasRam || HasCpu;
+        g_InfoRows[INFO_ROW_FPS].visible = HasFps;
+        g_InfoRows[INFO_ROW_PING].visible = HasPing;
+        g_InfoRows[INFO_ROW_USAGE].visible = HasRam || HasCpu || HasFps || HasPing;
 
         // --- Top version labels (always the real identity) ---
         str_copy(g_InfoDyn_Kx, "Kinetix: " KINETIX_VERSION, sizeof(g_InfoDyn_Kx));
@@ -7593,6 +8241,8 @@ void CClickGui::OnInit()
         //  - EXE SHA-256 (reads the whole executable once)
         //  - Yoga layout caches for all panels (the 93 yoga::Node allocations)
         InitDummyManagerRows();
+        KxInitializeTestRows();
+        KxCaptureStartupGraphics();
         UpdateDummyManagerRows();
         EnsureBlurFbos();
         KxComputeExeHash();
@@ -7626,8 +8276,7 @@ void CClickGui::OnReset()
         m_DragSliderSubChild = -1;
         m_DropdownOpen = false;
         CloseColorPopup(); // v6.16: reset the color picker popup state too
-        m_InputEditing = false;
-        Input()->StopTextInput();
+        InputStopEditing(false);
         for(int i = 0; i < NUM_PANELS; ++i)
         {
                 m_aOffscreenValid[i] = false;
@@ -7815,6 +8464,10 @@ void CClickGui::RenderBlurBackground(float Fade)
 void CClickGui::OnRender()
 {
 	const bool isOpen = g_Config.m_ClClickGui != 0;
+        const float GraphDt = Client()->RenderFrameTime();
+        const int PingMs = KxCurrentServerPing(Client());
+        UpdateInfoGraphs(m_AvgFps, GraphDt, PingMs);
+        UpdateNetworkRows(Client(), PingMs);
 
 	// v6.3: the ArrayList HUD lives in game and keeps rendering while the
 	// ClickGUI is closed (and while the editor preview is active).
@@ -8137,6 +8790,11 @@ void CClickGui::OnRender()
         if(!m_TouchActive)
                 m_MousePos = Input()->NativeMousePos() / m_UiScale;
 
+        // The field render updates drag selection after recording its current
+        // geometry. Touch drags do not set the desktop mouse-button state.
+        if(!m_InputEditing || (!m_TouchActive && !Input()->KeyIsPressed(KEY_MOUSE_1)))
+                m_InputMouseSelecting = false;
+
         int PickKind = -1;
         char aPickPath[1024];
         if(KxPickFilePump(&PickKind, aPickPath, sizeof(aPickPath)) && aPickPath[0])
@@ -8292,9 +8950,6 @@ void CClickGui::OnRender()
                                         row.on = g_Config.m_KxAutoVote != 0;
                                 else if(str_comp(row.pName, "Auto Vote Kick") == 0)
                                         row.on = g_Config.m_KxAutoVoteKick != 0;
-                                // v6.15: Functions → Fast Sim (optimized Pathfinder sim).
-                                else if(str_comp(row.pName, "Fast Sim") == 0)
-                                        row.on = g_Config.m_KxPfFastSim != 0;
                                 else if(str_comp(row.pName, "Fast Input") == 0)
                                         row.on = g_Config.m_KxFastInput != 0;
                                 else if(str_comp(row.pName, "Auto Verify") == 0)
@@ -8303,17 +8958,12 @@ void CClickGui::OnRender()
                                         row.on = g_Config.m_KxDiscordRpc != 0;
                                 // Pathfinder top-level sliders/toggles
                                 else if(str_comp(row.pName, "A* Weight") == 0)
-                                        row.value = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAStarWeight / 100.0f : g_Config.m_KxPfAStarWeight / 100.0f;
-                                else if(str_comp(row.pName, "Beam width") == 0)
-                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfBeamWidth : g_Config.m_KxPfBeamWidth);
-                                else if(str_comp(row.pName, "Evolutions") == 0)
-                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfRheaGenerations : g_Config.m_KxPfRheaGenerations);
+                                        row.value = g_Config.m_KxPfAStarWeight / 100.0f;
                                 else if(str_comp(row.pName, "Performance") == 0)
                                         row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf);
                                 else if(str_comp(row.pName, "Effort") == 0)
-                                        row.valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfEffort : g_Config.m_KxPfEffort;
-                                else if(str_comp(row.pName, "Algorithm") == 0)
-                                        row.valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAlgorithm : g_Config.m_KxPfAlgorithm;
+                                        row.valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ?
+                                                g_Config.m_KxRtPfEffort : g_Config.m_KxPfEffort;
                                 else if(str_comp(row.pName, "Freeze Support (Beta)") == 0)
                                         row.on = g_Config.m_KxPfFreezeSupport != 0;
                                 else if(str_comp(row.pName, "Freedom Path") == 0)
@@ -8354,14 +9004,25 @@ void CClickGui::OnRender()
                                 }
                                 else if(str_comp(row.pName, "Settings") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 && row.pChildren == g_RtSettingsChildren)
                                 {
-                                        row.pChildren[0].on = g_Config.m_KxRtPfPlayerPrediction != 0;
-                                        row.pChildren[1].value = g_Config.m_KxRtPfAStarWeight / 100.0f;
-                                        row.pChildren[2].value = (float)g_Config.m_KxRtPfRheaGenerations;
-                                        row.pChildren[3].value = (float)g_Config.m_KxRtPfBeamWidth;
-                                        row.pChildren[4].value = (float)g_Config.m_KxRtPfPerf;
-                                        row.pChildren[5].on = g_Config.m_KxRtPfFreezeSupport != 0;
-                                        row.pChildren[6].value = (float)g_Config.m_KxRtPfChunk;
-                                        row.pChildren[7].value = (float)g_Config.m_KxRtPfPolish;
+                                        for(int c = 0; c < row.childCount; ++c)
+                                        {
+                                                SRow &child = row.pChildren[c];
+                                                const bool Dragging = (m_DragSliderPanel == p && m_DragSliderRow == r && m_DragSliderChild == c);
+                                                if(str_comp(child.pName, "Simulate Players") == 0)
+                                                        child.on = g_Config.m_KxRtPfPlayerPrediction != 0;
+                                                else if(child.pChildren == g_RtPerformanceChildren)
+                                                {
+                                                        for(int z = 0; z < child.childCount; ++z)
+                                                        {
+                                                                SRow &Zone = child.pChildren[z];
+                                                                if(!Dragging || m_DragSliderSubChild != z)
+                                                                {
+                                                                        if(int *pCvar = PfPerformanceSliderCvar(&Zone))
+                                                                                Zone.value = (float)*pCvar;
+                                                                }
+                                                        }
+                                                }
+                                        }
                                 }
                                 else if(str_comp(row.pName, "Visuals") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
                                 {
@@ -8498,6 +9159,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 child.valueIdx = g_Config.m_KxIrcRevealMethod;
                                         else if(str_comp(child.pName, "Encode Chat Method") == 0)
                                                 child.valueIdx = g_Config.m_KxIrcEncodeMethod;
+                                        else if(str_comp(child.pName, "Multi-draw Tiles") == 0 && str_comp(row.pName, "Optimizations") == 0)
+                                                child.on = g_Config.m_GfxOptimizeTileDrawCalls != 0;
+                                        else if(str_comp(child.pName, "Anti-Aliasing") == 0 && str_comp(row.pName, "Optimizations") == 0)
+                                                child.on = g_Config.m_GfxOptimizeAaMemory != 0;
+                                        else if(str_comp(child.pName, "Simulation") == 0 && str_comp(row.pName, "Optimizations") == 0)
+                                                child.on = g_Config.m_KxPfFastSim != 0;
                                         else if(str_comp(child.pName, "Visible Payload") == 0)
                                                 child.on = g_Config.m_KxIrcVisiblePayload != 0;
                                         else if(str_comp(child.pName, "Kinetix Icon on Nameplates") == 0)
@@ -8552,36 +9219,41 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 child.on = g_Config.m_KxLaserUnfreezeSilent != 0;
                                         else if(str_comp(child.pName, "Show attempt") == 0)
                                                 child.on = g_Config.m_KxLaserUnfreezeShowAttempt != 0;
-                                        // Avoid Freeze children (index-based: two pairs of
-                                        // rows share the same label — behaviour and visuals).
+                                        // Avoid Freeze controls; paired Custom rows keep their
+                                        // individual values on their zone children.
                                         else if(str_comp(row.pName, "Avoid Freeze") == 0)
                                         {
                                                 switch(c)
                                                 {
-                                                case 1: child.on = g_Config.m_KxAfAvoidFreeze != 0; break;
-                                                case 2: child.on = g_Config.m_KxAfAvoidTeleport != 0; break;
-                                                case 3: child.on = g_Config.m_KxAfAvoidDeath != 0; break;
-                                                case 4: child.on = g_Config.m_KxAfUnfreeze != 0; break;
-                                                case 5: child.value = (float)g_Config.m_KxAfUnfreezeTicks; break;
-                                                case 7: child.on = g_Config.m_KxAfNsif != 0; break;
-                                                case 8: child.on = g_Config.m_KxAfPlayerPrediction != 0; break;
-                                                case 9: child.value = (float)g_Config.m_KxAfAfkProtection; break;
-                                                case 10: child.value = (float)g_Config.m_KxAfCheckTicks; break;
-                                                case 11: child.value = (float)g_Config.m_KxAfKickTicks; break;
-                                                case 12: child.on = g_Config.m_KxAfHook != 0; break;
-                                                case 13: child.on = g_Config.m_KxAfFire != 0; break;
-                                                case 14: child.on = g_Config.m_KxAfDirection != 0; break;
-                                                case 15: child.on = g_Config.m_KxAfJump != 0; break;
-                                                case 16: child.on = g_Config.m_KxAfAim != 0; break;
-                                                case 17: child.value = (float)g_Config.m_KxAfAngles; break;
-                                                case 18: child.value = (float)g_Config.m_KxAfFov; break;
-                                                case 19: child.on = g_Config.m_KxAfSilent != 0; break;
-                                                case 20: child.on = g_Config.m_KxAfAutoAim != 0; break;
-                                                case 21: child.on = g_Config.m_KxAfAimAssist != 0; break;
-                                                case 22: child.on = g_Config.m_KxAfTrackPoint != 0; break;
-                                                case 23: child.on = g_Config.m_KxAfSafeTracking != 0; break;
-                                                case 25: child.on = g_Config.m_KxAfDrawTrackPoint != 0; break;
-                                                case 26: child.on = g_Config.m_KxAfDrawAim != 0; break;
+                                                case 0: child.valueIdx = g_Config.m_KxAfMode; break;
+                                                case 2:
+                                                        child.pChildren[0].on = g_Config.m_KxAfAvoidFreeze != 0;
+                                                        child.pChildren[1].on = g_Config.m_KxAfAvoidTeleport != 0;
+                                                        break;
+                                                case 3:
+                                                        child.pChildren[0].on = g_Config.m_KxAfAvoidDeath != 0;
+                                                        child.pChildren[1].on = g_Config.m_KxAfUnfreeze != 0;
+                                                        break;
+                                                case 4: child.value = (float)g_Config.m_KxAfUnfreezeTicks; break;
+                                                case 6: child.on = g_Config.m_KxAfNsif != 0; break;
+                                                case 7: child.on = g_Config.m_KxAfPlayerPrediction != 0; break;
+                                                case 8: child.value = (float)g_Config.m_KxAfAfkProtection; break;
+                                                case 9:
+                                                        child.pChildren[0].value = (float)g_Config.m_KxAfCheckTicks;
+                                                        child.pChildren[1].value = (float)g_Config.m_KxAfKickTicks;
+                                                        break;
+                                                case 10: child.on = g_Config.m_KxAfAim != 0; break;
+                                                case 11:
+                                                        child.pChildren[0].value = (float)g_Config.m_KxAfAngles;
+                                                        child.pChildren[1].value = (float)g_Config.m_KxAfFov;
+                                                        break;
+                                                case 12: child.on = g_Config.m_KxAfSilent != 0; break;
+                                                case 13: child.on = g_Config.m_KxAfAutoAim != 0; break;
+                                                case 14: child.on = g_Config.m_KxAfAimAssist != 0; break;
+                                                case 15: child.on = g_Config.m_KxAfTrackPoint != 0; break;
+                                                case 16: child.on = g_Config.m_KxAfSafeTracking != 0; break;
+                                                case 18: child.on = g_Config.m_KxAfDrawTrackPoint != 0; break;
+                                                case 19: child.on = g_Config.m_KxAfDrawAim != 0; break;
                                                 default: break;
                                                 }
                                         }
@@ -10146,30 +10818,17 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 if(!Dragging)
                                                         child.value = (float)g_Config.m_KxPfAStarWeight / 100.0f;
                                         }
-                                        else if(str_comp(child.pName, "Evolutions") == 0)
+                                        else if(child.pChildren == g_PfPerformanceChildren)
                                         {
-                                                if(!Dragging)
-                                                        child.value = (float)g_Config.m_KxPfRheaGenerations;
-                                        }
-                                        else if(str_comp(child.pName, "Beam width") == 0)
-                                        {
-                                                if(!Dragging)
-                                                        child.value = (float)g_Config.m_KxPfBeamWidth;
-                                        }
-                                        else if(str_comp(child.pName, "Performance") == 0)
-                                        {
-                                                if(!Dragging)
-                                                        child.value = (float)g_Config.m_KxPfPerf;
-                                        }
-                                        else if(str_comp(child.pName, "Chunk") == 0)
-                                        {
-                                                if(!Dragging)
-                                                        child.value = (float)g_Config.m_KxPfChunk;
-                                        }
-                                        else if(str_comp(child.pName, "Polish") == 0)
-                                        {
-                                                if(!Dragging)
-                                                        child.value = (float)g_Config.m_KxPfPolish;
+                                                for(int z = 0; z < child.childCount; ++z)
+                                                {
+                                                        SRow &Zone = child.pChildren[z];
+                                                        if(!Dragging || m_DragSliderSubChild != z)
+                                                        {
+                                                                if(int *pCvar = PfPerformanceSliderCvar(&Zone))
+                                                                        Zone.value = (float)*pCvar;
+                                                        }
+                                                }
                                         }
                                         else if(str_comp(child.pName, "Freeze Support (Beta)") == 0)
                                                 child.on = g_Config.m_KxPfFreezeSupport != 0;
@@ -10296,11 +10955,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         }
                         else if(p == 4 && row.type == ERowType::Dropdown && str_comp(row.pName, "Bind Mode") == 0)
                                 row.valueIdx = g_Config.m_KxBindsMode;
-                        // v1.56.199: Binds panel — sync input fields with actual bound keys
-                        // every frame (not just on open), so console bind changes appear
-                        // immediately while ClickGUI is open.
-                        // v1.56.283: Binds expandable — sync all bind input children
-                        // every frame (console bind changes reflect immediately).
+                        // Refresh bind fields when the bind table or lookup mode
+                        // changes, including console edits while the GUI is open.
                         else if(p == 4 && row.type == ERowType::Expandable && str_comp(row.pName, "Binds") == 0)
                         {
                                 for(int c = 0; c < row.childCount; ++c)
@@ -10325,7 +10981,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         else if(str_comp(child.pName, "TAS Pause") == 0) pCmd = "toggle kx_tas_pause 1 0";
                                         else if(str_comp(child.pName, "TAS Rewind") == 0) pCmd = "kx_tas_rewind";
                                         else if(str_comp(child.pName, "TAS Forward") == 0) pCmd = "kx_tas_forward";
-                                        if(pCmd && (!m_InputEditing || m_InputPanel != p || m_InputRow != r || m_InputChild != c))
+                                        const uint64_t BindGeneration = GameClient()->m_Binds.GetGeneration();
+                                        if(pCmd && (!m_InputEditing || m_InputPanel != p || m_InputRow != r || m_InputChild != c) &&
+                                                (child.m_BindDisplayGeneration != BindGeneration || child.m_BindDisplayMode != g_Config.m_KxBindsMode))
                                         {
                                                 char aKey[64];
                                                 if(g_Config.m_KxBindsMode == 0)
@@ -10337,6 +10995,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 else
                                                         str_copy(child.m_aInputBuf, "", sizeof(child.m_aInputBuf));
                                                 child.m_InputInitialized = true;
+                                                child.m_BindDisplayGeneration = BindGeneration;
+                                                child.m_BindDisplayMode = g_Config.m_KxBindsMode;
                                         }
                                 }
                         }
@@ -10419,7 +11079,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         SRow &child = row.pChildren[c];
                                         if(str_comp(child.pName, "Button") == 0)
                                         {
-                                                if(!m_InputEditing || m_InputPanel != p || m_InputRow != r || m_InputChild != c)
+                                                const uint64_t BindGeneration = GameClient()->m_Binds.GetGeneration();
+                                                if((!m_InputEditing || m_InputPanel != p || m_InputRow != r || m_InputChild != c) &&
+                                                        (child.m_BindDisplayGeneration != BindGeneration || child.m_BindDisplayMode != g_Config.m_KxBindsMode))
                                                 {
                                                         char aKey[64];
                                                         if(g_Config.m_KxBindsMode == 0)
@@ -10431,6 +11093,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         else
                                                                 str_copy(child.m_aInputBuf, "", sizeof(child.m_aInputBuf));
                                                         child.m_InputInitialized = true;
+                                                        child.m_BindDisplayGeneration = BindGeneration;
+                                                        child.m_BindDisplayMode = g_Config.m_KxBindsMode;
                                                 }
                                         }
                                         // v6.7: Smart Dummy Switch children (index order: Button,
@@ -10586,6 +11250,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         // so we can hide the cursor instantly when ClickGUI starts closing.
         const bool wasOpenThisFrame = m_WasOpen;
         m_WasOpen = isOpen;
+        if(!isOpen && wasOpenThisFrame && m_InputEditing)
+                InputStopEditing();
 
         // v1.56.76: hide the Windows cursor INSTANTLY when cl_clickgui goes 1→0
         // (transition open→closed), not after the close animation finishes. The
@@ -10625,9 +11291,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         UpdatePathfinderLabels();
         UpdateCodeExecRows();
         UpdateTasRows();
-        UpdateNetworkRows(Client()); // v6.18: server test labels
+        UpdateGraphicsRows();
         UpdateDummyManagerRows(); // v1.56.282: Dummy Manager panel sync
-
         // v1.56.77: rainbow color rotation. When enabled, overwrite m_AccentColorRGBA
         // each frame with a hue-rotating color. HSV→RGB conversion inline.
         if(m_RainbowEnabled)
@@ -10669,10 +11334,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 }
                 // Also stop text input if we were editing when ClickGUI closed.
                 if(m_InputEditing)
-                {
-                        m_InputEditing = false;
-                        Input()->StopTextInput();
-                }
+                        InputStopEditing();
                 return;
         }
 
@@ -11170,17 +11832,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         else if(str_comp(pTarget->pName, "Stand Radius") == 0)
                                 g_Config.m_KxBalanceBotStandRadius = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "A* Weight") == 0 && str_comp(row.pName, "Settings") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAStarWeight : g_Config.m_KxPfAStarWeight) = (int)(pTarget->value * 100.0f + 0.5f);
-                        else if(str_comp(pTarget->pName, "Evolutions") == 0 && str_comp(row.pName, "Settings") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfRheaGenerations : g_Config.m_KxPfRheaGenerations) = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Beam width") == 0 && str_comp(row.pName, "Settings") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfBeamWidth : g_Config.m_KxPfBeamWidth) = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Performance") == 0 && str_comp(row.pName, "Settings") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf) = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Chunk") == 0 && str_comp(row.pName, "Settings") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfChunk : g_Config.m_KxPfChunk) = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Polish") == 0 && str_comp(row.pName, "Settings") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPolish : g_Config.m_KxPfPolish) = (int)pTarget->value;
+                                g_Config.m_KxPfAStarWeight = (int)(pTarget->value * 100.0f + 0.5f);
+                        else if(int *pCvar = PfPerformanceSliderCvar(pTarget))
+                                *pCvar = (int)SnapSliderStep(*pTarget);
                         else if(str_comp(pTarget->pName, "Tunnel size") == 0)
                                 (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize) = (int)pTarget->value;
                         // v1.56.280: RT Pathfinder sliders (live while dragging)
@@ -11409,6 +12063,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         // v1.56.285: per-frame OS cursor shape for the resize zones (0 = arrow).
         int CursorShape = 0;
 
+        // A filtered/collapsed field must not retain last frame's clickable area.
+        m_InputFieldClip = CScreenRect(0.0f, 0.0f, 0.0f, 0.0f);
         for(int idx = 0; idx < NUM_PANELS; ++idx)
         {
                 const int i = renderOrder[idx];
@@ -11636,6 +12292,8 @@ bool CClickGui::OnInput(const IInput::CEvent &Event)
                 // otherwise swallow the click and the field kept focus forever).
                 if((Event.m_Flags & IInput::FLAG_PRESS) && Event.m_Key == KEY_MOUSE_1 && !m_AgentEditor)
                 {
+                        if(m_InputEditing && ArrayAgentHitTest(MP0))
+                                InputStopEditing();
                         if(HandleAgentClick(MP0))
                                 return true;
                         // Not consumed (outside the panel / header): fall through —
@@ -11743,6 +12401,10 @@ bool CClickGui::OnInput(const IInput::CEvent &Event)
         if(m_AnimProgress < 0.95f)
                 return false;
 
+        // Events are handled before OnRender; read the current desktop position.
+        if(!m_TouchActive)
+                m_MousePos = Input()->NativeMousePos() / (m_UiScale > 0.0f ? m_UiScale : 1.0f);
+
         // Android BACK (translated to KEY_ESCAPE in engine/client/input.cpp) or
         // desktop ESC: close the ClickGUI instead of leaking into the game menu.
         // While an input field is being edited, route through HandleTextInput
@@ -11763,6 +12425,57 @@ bool CClickGui::OnInput(const IInput::CEvent &Event)
                 CloseColorPopup(); // v6.16: don't leave a stale popup for the next open
                 g_Config.m_ClClickGui = 0;
                 return true;
+        }
+
+        // The Pathfinder pair edits the zone under the cursor. Other rows keep
+        // their existing wheel scrolling and mouse-button behavior.
+        const bool PfSliderWheel = Event.m_Key == KEY_MOUSE_WHEEL_UP || Event.m_Key == KEY_MOUSE_WHEEL_DOWN;
+        const bool PfSliderReset = Event.m_Key == KEY_MOUSE_2;
+        if((Event.m_Flags & IInput::FLAG_PRESS) && (PfSliderWheel || PfSliderReset) &&
+                !m_DropdownOpen && !m_ColorPopupOpen && !m_FileBrowserOpen && m_DragSliderPanel < 0 &&
+                !m_Dragging && m_ResizePanel < 0 &&
+                !(ShouldRenderArrayAgent() && g_Config.m_KxArrayAgentShowMode != 0 && ArrayAgentHitTest(m_MousePos)) &&
+                !(ShouldRenderArrayList() && g_Config.m_KxArrayListShowMode != 0 && ArrayListHitTest(m_MousePos)) &&
+                !(ShouldRenderArrayInfo() && g_Config.m_KxArrayInfoShowMode != 0 && ArrayInfoHitTest(m_MousePos)) &&
+                !(ShouldRenderArrayPlayer() && g_Config.m_KxArrayPlayerShowMode != 0 && ArrayPlayerHitTest(m_MousePos)))
+        {
+                int order[NUM_PANELS];
+                for(int i = 0; i < NUM_PANELS; ++i)
+                        order[i] = i;
+                for(int a = 0; a < NUM_PANELS; ++a)
+                        for(int b = a + 1; b < NUM_PANELS; ++b)
+                                if(m_aZOrder[order[b]] > m_aZOrder[order[a]])
+                                        std::swap(order[a], order[b]);
+                for(int idx = 0; idx < NUM_PANELS; ++idx)
+                {
+                        const int p = order[idx];
+                        const vec2 Pos = m_aPanelPosValid[p] ? m_aPanelPos[p] : PanelHomePos(p);
+                        const float Height = m_aPanelCollapsed[p] ? HEADER_HEIGHT : m_aPanelCurrentHeight[p];
+                        if(!PointInRect(m_MousePos, Pos.x, Pos.y, PANEL_WIDTH, Height))
+                                continue;
+                        int r, c, z;
+                        float rx, ry, rw, rh;
+                        if((str_comp(g_Panels[p].pTitle, "Pathfinder") == 0 || str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0) && !m_aPanelCollapsed[p] &&
+                                HitTestRow(m_MousePos, p, r, c, z, rx, ry, rw, rh))
+                        {
+                                SRow &Row = g_Panels[p].pRows[r];
+                                if(c >= 0 && z >= 0 && Row.pChildren &&
+                                        (Row.pChildren[c].pChildren == g_PfPerformanceChildren || Row.pChildren[c].pChildren == g_RtPerformanceChildren))
+                                {
+                                        SRow &Zone = Row.pChildren[c].pChildren[z];
+                                        if(int *pCvar = PfPerformanceSliderCvar(&Zone))
+                                        {
+                                                Zone.value = PfSliderReset ? (&Zone == &g_PfPerformanceChildren[0] || &Zone == &g_RtPerformanceChildren[0] ? 100.0f : 1.0f) :
+                                                        (float)*pCvar + (Event.m_Key == KEY_MOUSE_WHEEL_UP ? Zone.step : -Zone.step);
+                                                Zone.value = SnapSliderStep(Zone);
+                                                *pCvar = (int)Zone.value;
+                                                return true;
+                                        }
+                                }
+                        }
+                        // A foreground panel must shield controls underneath it.
+                        break;
+                }
         }
 
         // Mouse clicks ALWAYS go through HandleMouseDown/Up — consumed by ClickGUI.
@@ -12082,31 +12795,6 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                 return;
         }
 
-        // If editing an input field, commit the edit buffer back to the row before
-        // processing the new click (so the typed text is saved).
-        if(m_InputEditing)
-        {
-                SRow *pRow = (SRow *)GetEditingInputRowPtr();
-                if(pRow)
-                {
-                        if(!pRow->m_InputInitialized)
-                        {
-                                if(pRow->pInputValue)
-                                        str_copy(pRow->m_aInputBuf, pRow->pInputValue, sizeof(pRow->m_aInputBuf));
-                                pRow->m_InputInitialized = true;
-                        }
-                        mem_copy(pRow->m_aInputBuf, m_InputBuf, m_InputLen + 1);
-                        // v1.56.170 BUG8: apply input value via unified commit handler.
-                        // Previously this block had all the if/else if application logic
-                        // inline (full coverage), but HandleTextInput's CommitToRow lambda
-                        // had only ClickGUI Color + Line color. Pressing Enter on Spoofer/
-                        // Block/Binds/Dist fields left them unapplied. Now both paths call
-                        // ApplyInputCommit for consistent behavior.
-                        ApplyInputCommit(pRow);
-                }
-                m_InputEditing = false; Input()->StopTextInput();
-        }
-
         // v6.3: the ArrayList HUD is drawn UNDER the ClickGUI and is only
         // draggable in the editor (GUI closed), so clicks here go to the panels.
         // v6.11: exception — "Show In ClickGUI" arrays float ABOVE the panels
@@ -12120,6 +12808,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                 {
                         if(PointInRect(mousePos, m_aArrayPlayerBtnRect[b][0], m_aArrayPlayerBtnRect[b][1], m_aArrayPlayerBtnRect[b][2], m_aArrayPlayerBtnRect[b][3]))
                         {
+                                if(m_InputEditing)
+                                        InputStopEditing();
                                 KxMedia::Command(b);
                                 return;
                         }
@@ -12131,6 +12821,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
         // applied in UpdateArrayList/UpdateArrayInfo/UpdateArrayPlayer.
         if(ShouldRenderArrayList() && (g_Config.m_KxArrayListShowMode == 1 || g_Config.m_KxArrayListShowMode == 2 || g_Config.m_KxArrayListShowMode == 3) && ArrayListHitTest(mousePos))
         {
+                if(m_InputEditing)
+                        InputStopEditing();
                 m_ArrayListDragging = true;
                 m_ArrayListDragStartMouse = mousePos;
                 m_ArrayListDragStartPos = vec2(m_ArrayListRectX, m_ArrayListRectY);
@@ -12138,6 +12830,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
         }
         if(ShouldRenderArrayInfo() && (g_Config.m_KxArrayInfoShowMode == 1 || g_Config.m_KxArrayInfoShowMode == 2 || g_Config.m_KxArrayInfoShowMode == 3) && ArrayInfoHitTest(mousePos))
         {
+                if(m_InputEditing)
+                        InputStopEditing();
                 m_ArrayInfoDragging = true;
                 m_ArrayInfoDragStartMouse = mousePos;
                 m_ArrayInfoDragStartPos = vec2(m_ArrayInfoRectX, m_ArrayInfoRectY);
@@ -12145,6 +12839,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
         }
         if(ShouldRenderArrayPlayer() && (g_Config.m_KxArrayPlayerShowMode == 1 || g_Config.m_KxArrayPlayerShowMode == 2 || g_Config.m_KxArrayPlayerShowMode == 3) && ArrayPlayerHitTest(mousePos))
         {
+                if(m_InputEditing)
+                        InputStopEditing();
                 m_ArrayPlayerDragging = true;
                 m_ArrayPlayerDragStartMouse = mousePos;
                 m_ArrayPlayerDragStartPos = vec2(m_ArrayPlayerRectX, m_ArrayPlayerRectY);
@@ -12156,6 +12852,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
         // the rest of the GUI.
         if(ShouldRenderArrayAgent() && (g_Config.m_KxArrayAgentShowMode == 1 || g_Config.m_KxArrayAgentShowMode == 2 || g_Config.m_KxArrayAgentShowMode == 3))
         {
+                if(m_InputEditing && ArrayAgentHitTest(mousePos))
+                        InputStopEditing();
                 if(HandleAgentClick(mousePos))
                         return;
                 if(ArrayAgentHitTest(mousePos))
@@ -12170,6 +12868,32 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                         return;
                 }
         }
+
+        // Keep focus for clicks on the visible portion of this field, unless a
+        // foreground panel covers it. Floating HUDs were handled above.
+        bool InputFieldHit = m_InputEditing && GetEditingInputRowPtr() &&
+                m_InputFieldClip.Width() > 0.0f && m_InputFieldClip.Height() > 0.0f &&
+                m_InputFieldClip.Inside(mousePos);
+        if(InputFieldHit)
+        {
+                for(int i = 0; i < NUM_PANELS; ++i)
+                {
+                        if(i != m_InputPanel && m_aZOrder[i] > m_aZOrder[m_InputPanel] && m_aPanelPosValid[i] &&
+                                PointInRect(mousePos, m_aPanelPos[i].x, m_aPanelPos[i].y, PANEL_WIDTH, m_aPanelCurrentHeight[i]))
+                        {
+                                InputFieldHit = false;
+                                break;
+                        }
+                }
+        }
+        if(InputFieldHit)
+        {
+                BringToFront(m_InputPanel);
+                InputFieldMousePress(mousePos);
+                return;
+        }
+        if(m_InputEditing)
+                InputStopEditing();
 
         // Iterate panels top-to-bottom (high z first) to find the topmost hit.
         int clickOrder[NUM_PANELS];
@@ -12595,11 +13319,13 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 }
                                                 else if(BN.m_PfState == PF_STATE_RUNNING)
                                                 {
+                                                        BN.PfThreadStop();
+                                                        if(!BN.m_PfUseExactGoal)
+                                                                BN.UpdatePathfinder();
                                                         BN.m_PfState = PF_STATE_FINISHED;
-                                                                                BN.PfThreadStop();
                                                         // Stop pressed: if A* hasn't reached goal yet, try to
                                                         // reconstruct best partial path so kx_pf_paste works.
-                                                        if(!BN.m_PfAPathReady && !BN.m_PfSearch.m_Open.empty())
+                                                        if(BN.m_PfUseExactGoal && !BN.m_PfAPathReady && !BN.m_PfSearch.m_Open.empty())
                                                         {
                                                                 // Find best open node (lowest H = closest to goal)
                                                                 int bestIdx = -1;
@@ -12618,7 +13344,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                                 {
                                                                         BN.m_PfAGoalIdx = bestIdx;
                                                                         BN.PfAStarReconstruct();
-                                                                        BN.m_PfAPathReady = true;
+                                                                        BN.m_PfAPathReady = BN.m_PfAGoalIdx >= 0;
                                                                         BN.m_PfFullInputsIdx = 0;
                                                                 }
                                                         }
@@ -12824,19 +13550,66 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 return;
                                         }
                                 }
-                                // v6.18: Network → Server Test controls.
-                                else if(pTarget->type == ERowType::Button && str_comp(panel.pTitle, "Functions") == 0 &&
+                                // Settings → Tests controls.
+                                else if(pTarget->type == ERowType::Button && str_comp(panel.pTitle, "Settings") == 0 &&
                                         (str_comp(pTarget->pName, "Start Test") == 0 ||
                                          str_comp(pTarget->pName, "Stop Test") == 0 ||
                                          str_comp(pTarget->pName, "Finish Test") == 0))
                                 {
+                                        EKxTestState *pState = nullptr;
+                                        if(str_comp(row.pName, "Server Test") == 0)
+                                                pState = &g_NetTestState;
+                                        else if(str_comp(row.pName, "Perfomance Test") == 0)
+                                                pState = &g_PerfTest.m_State;
+                                        else if(str_comp(row.pName, "Render Test") == 0)
+                                                pState = &g_RenderTest.m_State;
+                                        if(!pState)
+                                                return;
                                         if(str_comp(pTarget->pName, "Start Test") == 0)
-                                                KxNetTestStart(Client());
+                                        {
+                                                if(pState == &g_NetTestState)
+                                                        KxNetTestStart(Client());
+                                                else if(pState == &g_PerfTest.m_State)
+                                                        KxPerformanceTestStart();
+                                                else
+                                                        KxRenderTestStart();
+                                        }
                                         else if(str_comp(pTarget->pName, "Stop Test") == 0)
-                                                KxNetTestStop(Client());
+                                        {
+                                                if(pState == &g_NetTestState)
+                                                        KxNetTestStop(Client());
+                                                else if(pState == &g_PerfTest.m_State)
+                                                        KxPerformanceTestStop();
+                                                else
+                                                        KxRenderTestStop();
+                                        }
                                         else
-                                                g_NetTestState = EKxNetTestState::IDLE;
+                                                *pState = EKxTestState::IDLE;
                                         return;
+                                }
+                                else if(pTarget->type == ERowType::Button && str_comp(panel.pTitle, "Settings") == 0)
+                                {
+                                        if(str_comp(pTarget->pName, "OpenGL 4.6") == 0)
+                                        {
+                                                str_copy(g_Config.m_GfxBackend, "OpenGL", sizeof(g_Config.m_GfxBackend));
+                                                g_Config.m_GfxGLMajor = 4;
+                                                g_Config.m_GfxGLMinor = 6;
+                                                g_Config.m_GfxGLPatch = 0;
+                                                return;
+                                        }
+                                        if(str_comp(pTarget->pName, "Vulkan 1.4") == 0)
+                                        {
+                                                str_copy(g_Config.m_GfxBackend, "Vulkan", sizeof(g_Config.m_GfxBackend));
+                                                g_Config.m_GfxGLMajor = 1;
+                                                g_Config.m_GfxGLMinor = 4;
+                                                g_Config.m_GfxGLPatch = 0;
+                                                return;
+                                        }
+                                        if(str_comp(pTarget->pName, "Restart Client") == 0 && KxExperimentalGraphicsNeedsRestart())
+                                        {
+                                                Client()->Restart();
+                                                return;
+                                        }
                                 }
                                 else if(str_comp(pTarget->pName, "Save") == 0 && pTarget->type == ERowType::Button)
                                 {
@@ -12854,7 +13627,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         }
                                         GameClient()->m_Tas.SaveTake(pMap, pDescription, pAuthor);
                                 }
-                                // v6.18: .map Exploit (Functions panel).
+                // v6.18: .map Exploit (Functions panel).
                                 else if(str_comp(row.pName, ".map Exploit") == 0 && str_comp(panel.pTitle, "Functions") == 0 &&
                                         outChild >= 0 && pTarget->pChildren == nullptr)
                                 {
@@ -13349,17 +14122,9 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 traj.m_aTypes[sel].m_PredictionTicks = (int)pTarget->value;
                                 }
                                 else if(str_comp(pTarget->pName, "A* Weight") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAStarWeight : g_Config.m_KxPfAStarWeight) = (int)(pTarget->value * 100.0f + 0.5f);
-                                else if(str_comp(pTarget->pName, "Evolutions") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfRheaGenerations : g_Config.m_KxPfRheaGenerations) = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Beam width") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfBeamWidth : g_Config.m_KxPfBeamWidth) = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Performance") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf) = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Chunk") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfChunk : g_Config.m_KxPfChunk) = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Polish") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPolish : g_Config.m_KxPfPolish) = (int)pTarget->value;
+                                        g_Config.m_KxPfAStarWeight = (int)(pTarget->value * 100.0f + 0.5f);
+                                else if(int *pCvar = PfPerformanceSliderCvar(pTarget))
+                                        *pCvar = (int)SnapSliderStep(*pTarget);
                                 else if(str_comp(pTarget->pName, "Tunnel size") == 0)
                                         (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize) = (int)pTarget->value;
                                 // v1.56.280: RT Pathfinder sliders (commit on click)
@@ -13442,24 +14207,16 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 m_InputLen = INPUT_BUF_SIZE - 1;
                                         mem_copy(m_InputBuf, pTarget->m_aInputBuf, m_InputLen);
                                         m_InputBuf[m_InputLen] = 0;
-                                        const float textX = inX + 4.0f;
-                                        const float clickOffset = mousePos.x - textX;
                                         m_InputCursor = 0;
-                                        float accumW = 0.0f;
-                                        for(int ci = 0; ci < m_InputLen; ++ci)
-                                        {
-                                                char tmp[2] = {m_InputBuf[ci], 0};
-                                                float cw = TextRender()->TextWidth(17.0f, tmp);
-                                                if(accumW + cw * 0.5f > clickOffset)
-                                                {
-                                                        m_InputCursor = ci;
-                                                        break;
-                                                }
-                                                accumW += cw;
-                                                m_InputCursor = ci + 1;
-                                        }
                                         m_InputSelStart = -1;
                                         m_InputSelEnd = -1;
+                                        m_InputSelAnchor = -1;
+                                        m_InputFieldPos = vec2(inX, inY);
+                                        m_InputFieldSize = vec2(inW, inH);
+                                        m_InputFieldClip = CScreenRect(inX, inY, inW, inH);
+                                        m_InputTextOffsetY = outChild >= 0 ? 3.0f : 4.0f;
+                                        m_InputScroll = 0.0f;
+                                        InputFieldMousePress(mousePos);
                                         Input()->StartTextInput();
                                         return;
                                 }
@@ -13508,25 +14265,16 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 m_InputLen = INPUT_BUF_SIZE - 1;
                                         mem_copy(m_InputBuf, pTarget->m_aInputBuf, m_InputLen);
                                         m_InputBuf[m_InputLen] = 0;
-                                        // Position cursor at click location (approximate: nearest char).
-                                        const float textX = inX + 4.0f;
-                                        const float clickOffset = mousePos.x - textX;
                                         m_InputCursor = 0;
-                                        float accumW = 0.0f;
-                                        for(int ci = 0; ci < m_InputLen; ++ci)
-                                        {
-                                                char tmp[2] = {m_InputBuf[ci], 0};
-                                                float cw = TextRender()->TextWidth(17.0f, tmp);
-                                                if(accumW + cw * 0.5f > clickOffset)
-                                                {
-                                                        m_InputCursor = ci;
-                                                        break;
-                                                }
-                                                accumW += cw;
-                                                m_InputCursor = ci + 1;
-                                        }
                                         m_InputSelStart = -1;
                                         m_InputSelEnd = -1;
+                                        m_InputSelAnchor = -1;
+                                        m_InputFieldPos = vec2(inX, inY);
+                                        m_InputFieldSize = vec2(inW, inH);
+                                        m_InputFieldClip = CScreenRect(inX, inY, inW, inH);
+                                        m_InputTextOffsetY = ZoneField || outChild >= 0 ? 3.0f : 4.0f;
+                                        m_InputScroll = 0.0f;
+                                        InputFieldMousePress(mousePos);
                                         // CRITICAL: enable SDL text input so FLAG_TEXT events arrive.
                                         Input()->StartTextInput();
                                         return;
@@ -13674,6 +14422,18 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
         // Copy moves Filter expandable is master toggle.
         else if(str_comp(pTarget->pName, "Copy Moves Filter") == 0)
                 g_Config.m_KxDummyCopyMovesFilter = pTarget->on ? 1 : 0;
+        // Graphics optimization children.
+        else if(str_comp(pTarget->pName, "Multi-draw Tiles") == 0 && str_comp(row.pName, "Optimizations") == 0)
+                g_Config.m_GfxOptimizeTileDrawCalls = pTarget->on ? 1 : 0;
+        else if(str_comp(pTarget->pName, "Anti-Aliasing") == 0 && str_comp(row.pName, "Optimizations") == 0)
+        {
+                g_Config.m_GfxOptimizeAaMemory = pTarget->on ? 1 : 0;
+                if(str_comp_nocase(g_Config.m_GfxBackend, "Vulkan") == 0)
+                {
+                        uint32_t MultiSamplingCountBackend = 0;
+                        Graphics()->SetMultiSampling(g_Config.m_GfxFsaaSamples, MultiSamplingCountBackend);
+                }
+        }
         // v6.7: Smart Copy Moves expandable is master toggle.
         else if(str_comp(pTarget->pName, "Smart Copy Moves") == 0)
                 g_Config.m_KxSmartCopyMoves = pTarget->on ? 1 : 0;
@@ -13711,8 +14471,8 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                 g_Config.m_KxAutoVote = pTarget->on ? 1 : 0;
         else if(str_comp(pTarget->pName, "Auto Vote Kick") == 0)
                 g_Config.m_KxAutoVoteKick = pTarget->on ? 1 : 0;
-        // v6.15: Functions → Fast Sim (optimized Pathfinder sim).
-        else if(str_comp(pTarget->pName, "Fast Sim") == 0)
+        // Settings → Misc → Optimizations → Simulation.
+        else if(str_comp(pTarget->pName, "Simulation") == 0 && str_comp(row.pName, "Optimizations") == 0)
                 g_Config.m_KxPfFastSim = pTarget->on ? 1 : 0;
         else if(str_comp(pTarget->pName, "Fast Input") == 0)
                 g_Config.m_KxFastInput = pTarget->on ? 1 : 0;
@@ -13760,28 +14520,37 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                 g_Config.m_KxLaserUnfreezeShowAttempt = pTarget->on ? 1 : 0;
         else if(str_comp(row.pName, "Avoid Freeze") == 0)
         {
-                const int AfIdx = (row.pChildren && pTarget >= row.pChildren && pTarget < row.pChildren + row.childCount) ? (int)(pTarget - row.pChildren) : -1;
-                switch(AfIdx)
+                if(str_comp(pTarget->pName, "Freeze") == 0)
+                        g_Config.m_KxAfAvoidFreeze = pTarget->on ? 1 : 0;
+                else if(str_comp(pTarget->pName, "Teleport") == 0)
+                        g_Config.m_KxAfAvoidTeleport = pTarget->on ? 1 : 0;
+                else if(str_comp(pTarget->pName, "Deaths") == 0)
+                        g_Config.m_KxAfAvoidDeath = pTarget->on ? 1 : 0;
+                else if(str_comp(pTarget->pName, "Unfreeze") == 0)
+                        g_Config.m_KxAfUnfreeze = pTarget->on ? 1 : 0;
+                else
                 {
-                case 1: g_Config.m_KxAfAvoidFreeze = pTarget->on ? 1 : 0; break;
-                case 2: g_Config.m_KxAfAvoidTeleport = pTarget->on ? 1 : 0; break;
-                case 3: g_Config.m_KxAfAvoidDeath = pTarget->on ? 1 : 0; break;
-                case 4: g_Config.m_KxAfUnfreeze = pTarget->on ? 1 : 0; break;
-                case 7: g_Config.m_KxAfNsif = pTarget->on ? 1 : 0; break;
-                case 8: g_Config.m_KxAfPlayerPrediction = pTarget->on ? 1 : 0; break;
-                case 12: g_Config.m_KxAfHook = pTarget->on ? 1 : 0; break;
-                case 13: g_Config.m_KxAfFire = pTarget->on ? 1 : 0; break;
-                case 14: g_Config.m_KxAfDirection = pTarget->on ? 1 : 0; break;
-                case 15: g_Config.m_KxAfJump = pTarget->on ? 1 : 0; break;
-                case 16: g_Config.m_KxAfAim = pTarget->on ? 1 : 0; break;
-                case 19: g_Config.m_KxAfSilent = pTarget->on ? 1 : 0; break;
-                case 20: g_Config.m_KxAfAutoAim = pTarget->on ? 1 : 0; break;
-                case 21: g_Config.m_KxAfAimAssist = pTarget->on ? 1 : 0; break;
-                case 22: g_Config.m_KxAfTrackPoint = pTarget->on ? 1 : 0; break;
-                case 23: g_Config.m_KxAfSafeTracking = pTarget->on ? 1 : 0; break;
-                case 25: g_Config.m_KxAfDrawTrackPoint = pTarget->on ? 1 : 0; break;
-                case 26: g_Config.m_KxAfDrawAim = pTarget->on ? 1 : 0; break;
-                default: break;
+                        int AfIdx = -1;
+                        for(int i = 0; row.pChildren && i < row.childCount; ++i)
+                                if(&row.pChildren[i] == pTarget)
+                                {
+                                        AfIdx = i;
+                                        break;
+                                }
+                        switch(AfIdx)
+                        {
+                        case 6: g_Config.m_KxAfNsif = pTarget->on ? 1 : 0; break;
+                        case 7: g_Config.m_KxAfPlayerPrediction = pTarget->on ? 1 : 0; break;
+                        case 10: g_Config.m_KxAfAim = pTarget->on ? 1 : 0; break;
+                        case 12: g_Config.m_KxAfSilent = pTarget->on ? 1 : 0; break;
+                        case 13: g_Config.m_KxAfAutoAim = pTarget->on ? 1 : 0; break;
+                        case 14: g_Config.m_KxAfAimAssist = pTarget->on ? 1 : 0; break;
+                        case 15: g_Config.m_KxAfTrackPoint = pTarget->on ? 1 : 0; break;
+                        case 16: g_Config.m_KxAfSafeTracking = pTarget->on ? 1 : 0; break;
+                        case 18: g_Config.m_KxAfDrawTrackPoint = pTarget->on ? 1 : 0; break;
+                        case 19: g_Config.m_KxAfDrawAim = pTarget->on ? 1 : 0; break;
+                        default: break;
+                        }
                 }
         }
         else if(str_comp(pTarget->pName, "Show for me") == 0)
@@ -13818,7 +14587,7 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                 g_Config.m_KxPfShowSpeed = pTarget->on ? 1 : 0;
         // Pathfinder top-level
         else if(str_comp(pTarget->pName, "Freeze Support (Beta)") == 0)
-                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreezeSupport : g_Config.m_KxPfFreezeSupport) = pTarget->on ? 1 : 0;
+                g_Config.m_KxPfFreezeSupport = pTarget->on ? 1 : 0;
         else if(str_comp(pTarget->pName, "Freedom Path") == 0)
                 (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedom : g_Config.m_KxPfFreedom) = pTarget->on ? 1 : 0;
         // v1.56.280: RT Pathfinder top-level toggle
@@ -13847,8 +14616,6 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
         {
                 if(str_comp(pTarget->pName, "Simulate Players") == 0)
                         g_Config.m_KxRtPfPlayerPrediction = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Freeze Support (Beta)") == 0)
-                        g_Config.m_KxRtPfFreezeSupport = pTarget->on ? 1 : 0;
         }
         else if(str_comp(pTarget->pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
                 g_Config.m_KxRtPfFakeAim = pTarget->on ? 1 : 0;
@@ -13947,6 +14714,8 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
 
 void CClickGui::HandleMouseUp(vec2 mousePos)
 {
+        if(m_InputMouseSelecting && m_InputEditing)
+                InputApplyMouseCaret(mousePos, true);
         if(m_DragSliderPanel >= 0)
         {
                 SPanel &panel = g_Panels[m_DragSliderPanel];
@@ -13992,6 +14761,8 @@ void CClickGui::HandleMouseUp(vec2 mousePos)
         m_ResizeEdge = 0;
         // v6.16: end any active color popup drag (SV / hue / slider).
         m_ColorDragMode = 0;
+        // v6.25: stop extending the input-field selection.
+        m_InputMouseSelecting = false;
 }
 
 bool CClickGui::ScrollPanelAt(vec2 mousePos, float dir)
@@ -14043,18 +14814,24 @@ bool CClickGui::ScrollPanelAt(vec2 mousePos, float dir)
 
 void *CClickGui::GetEditingInputRowPtr()
 {
-        if(!m_InputEditing || m_InputPanel < 0 || m_InputRow < 0)
+        if(!m_InputEditing || m_InputPanel < 0 || m_InputPanel >= NUM_PANELS || m_InputRow < 0)
                 return nullptr;
         SPanel &panel = g_Panels[m_InputPanel];
         if(m_InputRow >= panel.rowCount)
                 return nullptr;
         SRow &row = panel.pRows[m_InputRow];
-        if(m_InputChild >= 0 && row.pChildren && m_InputChild < row.childCount)
+        if(m_InputChild >= 0)
         {
+                if(!row.pChildren || m_InputChild >= row.childCount)
+                        return nullptr;
                 SRow &Child = row.pChildren[m_InputChild];
                 // v6.17: input inside a Custom row — one level deeper.
-                if(m_InputSubChild >= 0 && Child.pChildren && m_InputSubChild < Child.childCount)
+                if(m_InputSubChild >= 0)
+                {
+                        if(!Child.pChildren || m_InputSubChild >= Child.childCount)
+                                return nullptr;
                         return &Child.pChildren[m_InputSubChild];
+                }
                 return &Child;
         }
         return &row;
@@ -14118,18 +14895,20 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                         for(int o = 0; o < target.optionCount; ++o)
                         {
                                 const float itemH = DropdownOptionHeight(target.pOptions[o]);
-                                if(PointInRect(mousePos, ddX, itemY, popupW, itemH))
-                                {
-                                        target.valueIdx = o;
-                                        // v6.18: ClickGUI Theme preset (0 = Custom).
-                                        if(str_comp(target.pName, "ClickGUI Theme") == 0)
-                                                g_Config.m_KxUiTheme = o;
+                                        if(PointInRect(mousePos, ddX, itemY, popupW, itemH))
+                                        {
+                                                target.valueIdx = o;
+                                                if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Avoid Freeze") == 0)
+                                                        g_Config.m_KxAfMode = o;
+                                                // v6.18: ClickGUI Theme preset (0 = Custom).
+                                                else if(str_comp(target.pName, "ClickGUI Theme") == 0)
+                                                        g_Config.m_KxUiTheme = o;
                                         else if(str_comp(target.pName, "Toggle Style") == 0)
                                                 g_Config.m_KxUiToggleStyle = o;
                                         // v6.18: TAS output format selector.
                                         else if(str_comp(target.pName, "Format") == 0 && str_comp(panel.pTitle, "TAS") == 0)
                                                 g_Config.m_KxTasFormat = o;
-                                        else if(str_comp(target.pName, "Network Buffer") == 0 && str_comp(panel.pTitle, "Functions") == 0)
+                                        else if(str_comp(target.pName, "Network Buffer") == 0 && str_comp(panel.pTitle, "Settings") == 0)
                                                 g_Config.m_KxNetworkBuffer = o;
                                         else if(str_comp(target.pName, "Aim mode") == 0)
                                                 g_Config.m_KxDummyCopyAimMode = o;
@@ -14205,9 +14984,12 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                         else if(str_comp(target.pName, "Box Style") == 0 && str_comp(row.pName, "ESP") == 0)
                                                 g_Config.m_KxEspBoxStyle = o;
                                         else if(str_comp(target.pName, "Effort") == 0)
-                                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfEffort : g_Config.m_KxPfEffort) = o;
-                                        else if(str_comp(target.pName, "Algorithm") == 0)
-                                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfAlgorithm : g_Config.m_KxPfAlgorithm) = o;
+                                        {
+                                                if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                                        g_Config.m_KxRtPfEffort = o;
+                                                else
+                                                        g_Config.m_KxPfEffort = o;
+                                        }
                                         else if(str_comp(target.pName, "Mode") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && str_comp(row.pName, "Mode") == 0)
                                                 g_Config.m_KxRtPfMode = o == 2 ? 3 : o == 3 ? 2 : o;
                                         else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
@@ -14290,10 +15072,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 if(PointInRect(mousePos, ddX, itemY, DROPDOWN_W, itemH))
                                                 {
                                                         target.valueIdx = o;
+                                                        if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Avoid Freeze") == 0)
+                                                                g_Config.m_KxAfMode = o;
                                                         // v6.18: the theme row is a child of
                                                         // ClickGUI Settings, so it is handled
                                                         // by the child dropdown dispatcher.
-                                                        if(str_comp(target.pName, "ClickGUI Theme") == 0)
+                                                        else if(str_comp(target.pName, "ClickGUI Theme") == 0)
                                                                 g_Config.m_KxUiTheme = o;
                                                         else if(str_comp(target.pName, "Toggle Style") == 0)
                                                                 g_Config.m_KxUiToggleStyle = o;
@@ -14401,8 +15185,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                                         }
                                                                 }
                                                         }
-							else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Functions") == 0)
-								g_Config.m_KxFakeAimMode = o;
+							else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0)
+							{
+								if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+									g_Config.m_KxRtPfFakeAimMode = o;
+								else if(str_comp(panel.pTitle, "Functions") == 0)
+									g_Config.m_KxFakeAimMode = o;
+							}
                                                         // ESP dropdowns
                                                         else if(str_comp(target.pName, "Team") == 0 && str_comp(row.pName, "ESP") == 0)
                                                                 g_Config.m_KxEspTeamFilter = o;
@@ -14953,17 +15742,17 @@ void CClickGui::RenderColorPopup(float alpha)
 			str_format(aBuf, sizeof(aBuf), "%08x", KxColorRowGet(row).Pack(true));
 			return aBuf;
 		})();
-		DrawText(tx + 6.0f, ty + (th - 14.0f) * 0.5f, 14.0f, pShown, ColorRGBA(0xffe8e8f0, true).WithAlpha(pa));
+		const vec2 TextPos(tx + 6.0f, ty + (th - 14.0f) * 0.5f);
+		const unsigned OldRenderFlags = TextRender()->GetRenderFlags();
+		TextRender()->SetRenderFlags(0);
+		DrawText(TextPos.x, TextPos.y, 14.0f, pShown, ColorRGBA(0xffe8e8f0, true).WithAlpha(pa));
 		if(m_ColorHexEditing)
 		{
-			char aTmp[16];
-			int n = std::min(m_ColorHexCursor, (int)sizeof(aTmp) - 1);
-			mem_copy(aTmp, m_aColorHexBuf, n);
-			aTmp[n] = 0;
-			const float cx = tx + 6.0f + TextRender()->TextWidth(14.0f, aTmp);
+			const float cx = InputCaretPosition(m_aColorHexBuf, m_ColorHexCursor, TextPos, 14.0f).x;
 			DrawRoundedRect(cx, ty + 3.0f, 1.5f, th - 6.0f, 0.0f, IGraphics::CORNER_NONE,
 				ColorRGBA(0xffffffff, true).WithAlpha(pa * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
 		}
+		TextRender()->SetRenderFlags(OldRenderFlags);
 	}
 
 	// ---- Mode buttons (HSV / RGB / HSL) ----
@@ -15034,6 +15823,8 @@ bool CClickGui::HandleColorPopupClick(vec2 mousePos)
 			m_ColorHexCursor = m_ColorHexLen;
 			Input()->StartTextInput();
 		}
+		const vec2 TextPos(aHex[0] + 6.0f, aHex[1] + (aHex[3] - 14.0f) * 0.5f);
+		m_ColorHexCursor = InputCaretFromX(m_aColorHexBuf, TextPos, mousePos.x, 14.0f);
 		return true;
 	}
 	// Mode buttons → switch the component mode (color value stays the same).
@@ -15299,6 +16090,242 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         }
 }
 
+vec2 CClickGui::InputCaretPosition(const char *pText, int ByteOffset, vec2 TextPos, float FontSize)
+{
+        // Input events may run under the menu or game projection. Font hinting
+        // and pixel alignment must match the field's actual render projection.
+        const CScreenRect OldScreen = Graphics()->GetScreen();
+        const unsigned OldRenderFlags = TextRender()->GetRenderFlags();
+        Graphics()->MapScreenToSize(VScreenWidth(), VScreenHeight());
+        TextRender()->SetRenderFlags(0);
+        CTextCursor Cursor;
+        Cursor.SetPosition(TextPos);
+        Cursor.m_FontSize = FontSize;
+        Cursor.m_Flags = TEXTFLAG_DISALLOW_NEWLINE;
+        Cursor.m_CursorMode = TEXT_CURSOR_CURSOR_MODE_SET;
+        Cursor.m_CursorCharacter = (int)str_utf8_offset_bytes_to_chars(pText, ByteOffset);
+        // Use the full string: a finished prefix has different end-glyph metrics.
+        TextRender()->TextEx(&Cursor, pText);
+        TextRender()->SetRenderFlags(OldRenderFlags);
+        Graphics()->MapScreen(OldScreen);
+        return Cursor.m_CursorRenderedPosition;
+}
+
+int CClickGui::InputCaretFromX(const char *pText, vec2 TextPos, float MouseX, float FontSize)
+{
+        const CScreenRect OldScreen = Graphics()->GetScreen();
+        const unsigned OldRenderFlags = TextRender()->GetRenderFlags();
+        Graphics()->MapScreenToSize(VScreenWidth(), VScreenHeight());
+        TextRender()->SetRenderFlags(0);
+        CTextCursor Cursor;
+        Cursor.SetPosition(TextPos);
+        Cursor.m_FontSize = FontSize;
+        Cursor.m_Flags = TEXTFLAG_DISALLOW_NEWLINE;
+        Cursor.m_CursorMode = TEXT_CURSOR_CURSOR_MODE_CALCULATE;
+        // Match native pixel alignment: the logical font midpoint can fall
+        // below the actual line at small UI scales.
+        const float PixelScaleY = Graphics()->ScreenSize().y / Graphics()->GetScreen().Height();
+        const float LineTop = round_to_int(TextPos.y * PixelScaleY) / PixelScaleY;
+        const float LineHeight = round_truncate(FontSize * PixelScaleY) / PixelScaleY;
+        Cursor.m_ReleaseMouse = vec2(MouseX, LineTop + LineHeight * 0.5f);
+        TextRender()->TextEx(&Cursor, pText);
+        TextRender()->SetRenderFlags(OldRenderFlags);
+        Graphics()->MapScreen(OldScreen);
+        return (int)str_utf8_offset_chars_to_bytes(pText, std::max(0, Cursor.m_CursorCharacter));
+}
+
+void CClickGui::RenderInputField(void *pRowV, const CScreenRect &Rect, const CScreenRect &Clip, ColorRGBA TextColor, float Alpha, float TextOffsetY)
+{
+        SRow &Row = *(SRow *)pRowV;
+        if(!Row.m_InputInitialized)
+        {
+                if(Row.pInputValue)
+                        str_copy(Row.m_aInputBuf, Row.pInputValue, sizeof(Row.m_aInputBuf));
+                Row.m_InputInitialized = true;
+        }
+        const bool Editing = GetEditingInputRowPtr() == &Row;
+        const vec2 FieldTop(std::max(Rect.m_TopLeft.x, Clip.m_TopLeft.x), std::max(Rect.m_TopLeft.y, Clip.m_TopLeft.y));
+        const vec2 FieldBottom(std::min(Rect.m_BottomRight.x, Clip.m_BottomRight.x), std::min(Rect.m_BottomRight.y, Clip.m_BottomRight.y));
+        if(Editing)
+        {
+                m_InputFieldPos = Rect.m_TopLeft;
+                m_InputFieldSize = Rect.Size();
+                m_InputFieldClip = CScreenRect(FieldTop, vec2(std::max(FieldTop.x, FieldBottom.x), std::max(FieldTop.y, FieldBottom.y)));
+                m_InputTextOffsetY = TextOffsetY;
+        }
+        if(FieldBottom.x <= FieldTop.x || FieldBottom.y <= FieldTop.y)
+                return;
+
+        if(Editing)
+        {
+                if(m_InputMouseSelecting)
+                        InputApplyMouseCaret(m_MousePos, true);
+                else
+                        InputEnsureCaretVisible();
+        }
+
+        const SKxPanelColors Colors(m_PanelBgRGBA);
+        const float x = Rect.m_TopLeft.x, y = Rect.m_TopLeft.y;
+        const float w = Rect.Width(), h = Rect.Height();
+        ClipEnableVirtual(Clip.m_TopLeft.x, Clip.m_TopLeft.y, Clip.Width(), Clip.Height());
+        DrawRoundedRect(x, y, w, h, 2.0f, IGraphics::CORNER_ALL,
+                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(Alpha));
+        DrawRoundedRect(x - 1.0f, y - 1.0f, w + 2.0f, h + 2.0f, 2.0f, IGraphics::CORNER_ALL,
+                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(Alpha * 0.5f));
+
+        const vec2 TextClipTop(std::max(x + 2.0f, Clip.m_TopLeft.x), std::max(y + 1.0f, Clip.m_TopLeft.y));
+        const vec2 TextClipBottom(std::min(x + w - 2.0f, Clip.m_BottomRight.x), std::min(y + h - 1.0f, Clip.m_BottomRight.y));
+        ClipEnableVirtual(TextClipTop.x, TextClipTop.y,
+                std::max(0.0f, TextClipBottom.x - TextClipTop.x), std::max(0.0f, TextClipBottom.y - TextClipTop.y));
+        const vec2 TextPos(x + 4.0f - (Editing ? m_InputScroll : 0.0f), y + TextOffsetY);
+        const char *pText = Editing ? m_InputBuf : (Row.m_aInputBuf[0] ? Row.m_aInputBuf : Row.pPlaceholder);
+        if(!Editing && !Row.m_aInputBuf[0])
+                TextColor = Colors.Text(COL_PLACEHOLDER, true).WithAlpha(Alpha);
+
+        if(Editing && m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
+        {
+                const float StartX = InputCaretPosition(m_InputBuf, m_InputSelStart, TextPos).x;
+                const float EndX = InputCaretPosition(m_InputBuf, m_InputSelEnd, TextPos).x;
+                DrawRoundedRect(StartX, y + 3.0f, std::max(0.0f, EndX - StartX), h - 6.0f, 1.0f,
+                        IGraphics::CORNER_NONE,
+                        KxColorWithAlpha(m_AccentColorRGBA, Alpha * 0.5f * m_MainOpacity));
+        }
+        if(pText)
+        {
+                const unsigned OldRenderFlags = TextRender()->GetRenderFlags();
+                TextRender()->SetRenderFlags(0);
+                CTextCursor Cursor;
+                Cursor.SetPosition(TextPos);
+                Cursor.m_FontSize = 17.0f;
+                Cursor.m_Flags = TEXTFLAG_RENDER | TEXTFLAG_DISALLOW_NEWLINE;
+                TextRender()->TextColor(TextColor);
+                TextRender()->TextEx(&Cursor, pText);
+                TextRender()->SetRenderFlags(OldRenderFlags);
+        }
+        if(Editing)
+        {
+                const float CaretX = InputCaretPosition(m_InputBuf, m_InputCursor, TextPos).x;
+                DrawRoundedRect(CaretX, y + TextOffsetY, 1.5f, h - TextOffsetY * 2.0f, 0.0f,
+                        IGraphics::CORNER_NONE,
+                        Colors.Text(0xffffffff).WithAlpha(Alpha * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
+        }
+        // ClipEnable replaces global state, so restore the enclosing body/child clip.
+        ClipEnableVirtual(Clip.m_TopLeft.x, Clip.m_TopLeft.y, Clip.Width(), Clip.Height());
+        if(Editing)
+                DrawRoundedRect(x + 1.0f, y + h - 2.5f, w - 2.0f, 1.5f, 0.0f, IGraphics::CORNER_NONE,
+                        KxColorWithAlpha(m_AccentColorRGBA, Alpha * m_MainOpacity));
+}
+
+void CClickGui::InputStopEditing(bool Commit)
+{
+        SRow *pRow = (SRow *)GetEditingInputRowPtr();
+        if(Commit && pRow && (pRow->type == ERowType::Input || pRow->type == ERowType::ToggleInput))
+        {
+                str_copy(pRow->m_aInputBuf, m_InputBuf, sizeof(pRow->m_aInputBuf));
+                pRow->m_InputInitialized = true;
+                ApplyInputCommit(pRow);
+        }
+        m_InputEditing = false;
+        m_InputMouseSelecting = false;
+        m_InputSelStart = m_InputSelEnd = m_InputSelAnchor = -1;
+        m_InputFieldSize = vec2(0.0f, 0.0f);
+        m_InputFieldClip = CScreenRect(0.0f, 0.0f, 0.0f, 0.0f);
+        m_InputScroll = 0.0f;
+        m_pInputLastClickRow = nullptr;
+        m_InputLastClickTime = -100.0f;
+        Input()->StopTextInput();
+}
+
+void CClickGui::InputEnsureCaretVisible()
+{
+        const float Left = m_InputFieldPos.x + 4.0f;
+        const float Right = m_InputFieldPos.x + m_InputFieldSize.x - 4.0f - 1.5f;
+        if(Right <= Left)
+                return;
+        const vec2 TextPos(Left - m_InputScroll, m_InputFieldPos.y + m_InputTextOffsetY);
+        const float CaretX = InputCaretPosition(m_InputBuf, m_InputCursor, TextPos).x;
+        const float EndX = InputCaretPosition(m_InputBuf, m_InputLen, TextPos).x;
+        const float MaxScroll = std::max(0.0f, EndX + m_InputScroll - Right);
+        if(CaretX > Right)
+                m_InputScroll += CaretX - Right;
+        else if(CaretX < Left)
+                m_InputScroll -= Left - CaretX;
+        m_InputScroll = std::clamp(m_InputScroll, 0.0f, MaxScroll);
+}
+
+void CClickGui::InputUpdateSelFromAnchor()
+{
+        if(m_InputSelAnchor < 0 || m_InputSelAnchor == m_InputCursor)
+        {
+                m_InputSelStart = -1;
+                m_InputSelEnd = -1;
+                return;
+        }
+        m_InputSelStart = std::min(m_InputSelAnchor, m_InputCursor);
+        m_InputSelEnd = std::max(m_InputSelAnchor, m_InputCursor);
+}
+
+void CClickGui::InputSetCaret(int Pos, bool ExtendSelection)
+{
+        const int Old = m_InputCursor;
+        m_InputCursor = std::clamp(Pos, 0, m_InputLen);
+        if(!ExtendSelection)
+        {
+                m_InputSelAnchor = m_InputCursor;
+                m_InputSelStart = -1;
+                m_InputSelEnd = -1;
+                InputEnsureCaretVisible();
+                return;
+        }
+        if(m_InputSelAnchor < 0)
+                m_InputSelAnchor = Old;
+        InputUpdateSelFromAnchor();
+        InputEnsureCaretVisible();
+}
+
+void CClickGui::InputApplyMouseCaret(vec2 MousePos, bool ExtendSelection)
+{
+        if(m_InputMouseSelecting && distance(MousePos, m_InputLastClickPos) > 4.0f)
+                m_InputLastClickTime = -100.0f;
+        const vec2 TextPos = m_InputFieldPos + vec2(4.0f - m_InputScroll, m_InputTextOffsetY);
+        InputSetCaret(InputCaretFromX(m_InputBuf, TextPos, MousePos.x), ExtendSelection);
+}
+
+void CClickGui::InputFieldMousePress(vec2 MousePos)
+{
+        const bool Extend = Input()->ShiftIsPressed();
+        const float Now = LocalTime();
+        const void *pRow = GetEditingInputRowPtr();
+        if(!Extend && pRow && m_pInputLastClickRow == pRow &&
+                Now - m_InputLastClickTime >= 0.0f && Now - m_InputLastClickTime < 0.35f &&
+                distance(MousePos, m_InputLastClickPos) <= 4.0f)
+        {
+                // Double-click → select everything.
+                m_InputSelAnchor = 0;
+                m_InputCursor = m_InputLen;
+                if(m_InputLen > 0)
+                {
+                        m_InputSelStart = 0;
+                        m_InputSelEnd = m_InputLen;
+                }
+                else
+                {
+                        m_InputSelStart = -1;
+                        m_InputSelEnd = -1;
+                }
+                InputEnsureCaretVisible();
+                m_InputMouseSelecting = false;
+                m_InputLastClickTime = -100.0f; // a third click starts over
+                m_pInputLastClickRow = pRow;
+                return;
+        }
+        InputApplyMouseCaret(MousePos, Extend);
+        m_InputMouseSelecting = true;
+        m_InputLastClickTime = Now;
+        m_pInputLastClickRow = pRow;
+        m_InputLastClickPos = MousePos;
+}
+
 void CClickGui::HandleTextInput(const IInput::CEvent &Event)
 {
         // v6.16: color popup hex field editing — routes to its own buffer
@@ -15372,28 +16399,11 @@ void CClickGui::HandleTextInput(const IInput::CEvent &Event)
         }
 
         SRow *pRow = (SRow *)GetEditingInputRowPtr();
-        if(!pRow || pRow->type != ERowType::Input)
+        if(!pRow || (pRow->type != ERowType::Input && pRow->type != ERowType::ToggleInput))
         {
-                m_InputEditing = false; Input()->StopTextInput();
+                InputStopEditing(false);
                 return;
         }
-
-        // Helper: commit edit buffer back to the row's mutable buffer.
-        auto &&CommitToRow = [&]() {
-                // Lazy-init if needed (defensive).
-                if(!pRow->m_InputInitialized)
-                {
-                        if(pRow->pInputValue)
-                                str_copy(pRow->m_aInputBuf, pRow->pInputValue, sizeof(pRow->m_aInputBuf));
-                        pRow->m_InputInitialized = true;
-                }
-                mem_copy(pRow->m_aInputBuf, m_InputBuf, m_InputLen + 1);
-                // v1.56.170 BUG8: delegate to unified commit handler so Enter/Escape
-                // applies the SAME field handlers as mouse-click focus loss. Before this,
-                // CommitToRow only handled ClickGUI Color + Line color — all other input
-                // fields (Spoofer, Block, Binds, Dists, etc.) were silently dropped on Enter.
-                ApplyInputCommit(pRow);
-        };
 
         // Helper: delete the current selection (if any). Returns true if deleted.
         auto &&DeleteSelection = [&]() {
@@ -15407,24 +16417,84 @@ void CClickGui::HandleTextInput(const IInput::CEvent &Event)
                 m_InputCursor = m_InputSelStart;
                 m_InputSelStart = -1;
                 m_InputSelEnd = -1;
+                m_InputSelAnchor = m_InputCursor;
+                InputEnsureCaretVisible();
                 return true;
         };
 
+        // Helper: insert text at the cursor, replacing the selection.
+        auto &&InsertText = [&](const char *pText) {
+                if(!pText || !pText[0])
+                        return;
+                const int TextLen = (int)str_length(pText);
+                const int SelectionLen = m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart ? m_InputSelEnd - m_InputSelStart : 0;
+                // Reject an oversized replacement before changing the selected text.
+                if(TextLen > INPUT_BUF_SIZE - 1 - (m_InputLen - SelectionLen))
+                        return;
+                DeleteSelection();
+                memmove(m_InputBuf + m_InputCursor + TextLen, m_InputBuf + m_InputCursor, m_InputLen - m_InputCursor + 1);
+                mem_copy(m_InputBuf + m_InputCursor, pText, TextLen);
+                m_InputLen += TextLen;
+                m_InputCursor += TextLen;
+                m_InputSelAnchor = m_InputCursor;
+                InputEnsureCaretVisible();
+        };
+
         const bool shiftPressed = Input()->ShiftIsPressed();
+        const bool modPressed = Input()->ModifierIsPressed();
 
         // Escape / Enter → commit and stop editing.
         if(Event.m_Flags & IInput::FLAG_PRESS)
         {
+                // v6.25: standard selection/clipboard shortcuts.
+                if(modPressed)
+                {
+                        if(Event.m_Key == KEY_A)
+                        {
+                                // Select all.
+                                m_InputSelAnchor = 0;
+                                m_InputCursor = m_InputLen;
+                                if(m_InputLen > 0)
+                                {
+                                        m_InputSelStart = 0;
+                                        m_InputSelEnd = m_InputLen;
+                                }
+                                InputEnsureCaretVisible();
+                                return;
+                        }
+                        if((Event.m_Key == KEY_C || Event.m_Key == KEY_X) &&
+                                m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
+                        {
+                                char aSel[INPUT_BUF_SIZE];
+                                const int SelLen = std::min(m_InputSelEnd - m_InputSelStart, (int)sizeof(aSel) - 1);
+                                mem_copy(aSel, m_InputBuf + m_InputSelStart, SelLen);
+                                aSel[SelLen] = 0;
+                                Input()->SetClipboardText(aSel);
+                                if(Event.m_Key == KEY_X)
+                                        DeleteSelection();
+                                return;
+                        }
+                        if(Event.m_Key == KEY_V)
+                        {
+                                // Single-line field: keep printable bytes only.
+                                std::string Clip = Input()->GetClipboardText();
+                                std::string Clean;
+                                Clean.reserve(Clip.size());
+                                for(char c : Clip)
+                                        if((unsigned char)c >= 32 && c != 127)
+                                                Clean.push_back(c);
+                                InsertText(Clean.c_str());
+                                return;
+                        }
+                }
                 if(Event.m_Key == KEY_ESCAPE)
                 {
-                        CommitToRow();
-                        m_InputEditing = false; Input()->StopTextInput();
+                        InputStopEditing();
                         return;
                 }
-                if(Event.m_Key == KEY_RETURN)
+                if(Event.m_Key == KEY_RETURN || Event.m_Key == KEY_KP_ENTER)
                 {
-                        CommitToRow();
-                        m_InputEditing = false; Input()->StopTextInput();
+                        InputStopEditing();
                         // v6.2: Enter submits the Playground Settings RCON/chat
                         // fields (they clear afterwards, like a real console).
                         if(m_InputPanel >= 0 && m_InputPanel < NUM_PANELS && m_InputRow >= 0)
@@ -15470,6 +16540,8 @@ void CClickGui::HandleTextInput(const IInput::CEvent &Event)
                                 m_InputLen -= (m_InputCursor - Start);
                                 m_InputCursor = Start;
                         }
+                        m_InputSelAnchor = m_InputCursor;
+                        InputEnsureCaretVisible();
                         return;
                 }
                 if(Event.m_Key == KEY_DELETE)
@@ -15485,104 +16557,123 @@ void CClickGui::HandleTextInput(const IInput::CEvent &Event)
                                 memmove(m_InputBuf + m_InputCursor, m_InputBuf + End, m_InputLen - End + 1);
                                 m_InputLen -= (End - m_InputCursor);
                         }
+                        m_InputSelAnchor = m_InputCursor;
+                        InputEnsureCaretVisible();
                         return;
                 }
                 if(Event.m_Key == KEY_LEFT)
                 {
-                        if(m_InputCursor > 0)
+                        if(shiftPressed)
                         {
-                                const int Old = m_InputCursor;
-                                int New = m_InputCursor - 1;
-                                while(New > 0 && ((unsigned char)m_InputBuf[New] & 0xC0) == 0x80)
-                                        --New;
-                                m_InputCursor = New;
-                                if(!shiftPressed)
+                                // Extend/shrink from the anchor; the anchor keeps
+                                // its end when the caret crosses it.
+                                if(m_InputSelAnchor < 0)
+                                        m_InputSelAnchor = m_InputCursor;
+                                if(m_InputCursor > 0)
                                 {
-                                        m_InputSelStart = -1;
-                                        m_InputSelEnd = -1;
+                                        int New = m_InputCursor - 1;
+                                        while(New > 0 && ((unsigned char)m_InputBuf[New] & 0xC0) == 0x80)
+                                                --New;
+                                        m_InputCursor = New;
                                 }
-                                else
-                                {
-                                        // Extend selection.
-                                        if(m_InputSelStart < 0)
-                                        {
-                                                m_InputSelStart = Old;
-                                                m_InputSelEnd = Old;
-                                        }
-                                        m_InputSelStart = m_InputCursor;
-                                }
+                                InputUpdateSelFromAnchor();
                         }
+                        else
+                        {
+                                // Collapse an active selection to its left edge,
+                                // otherwise move one character left.
+                                if(m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
+                                        m_InputCursor = m_InputSelStart;
+                                else if(m_InputCursor > 0)
+                                {
+                                        int New = m_InputCursor - 1;
+                                        while(New > 0 && ((unsigned char)m_InputBuf[New] & 0xC0) == 0x80)
+                                                --New;
+                                        m_InputCursor = New;
+                                }
+                                m_InputSelAnchor = m_InputCursor;
+                                m_InputSelStart = -1;
+                                m_InputSelEnd = -1;
+                        }
+                        InputEnsureCaretVisible();
                         return;
                 }
                 if(Event.m_Key == KEY_RIGHT)
                 {
-                        if(m_InputCursor < m_InputLen)
+                        if(shiftPressed)
                         {
-                                const int Old = m_InputCursor;
-                                int New = m_InputCursor + 1;
-                                while(New < m_InputLen && ((unsigned char)m_InputBuf[New] & 0xC0) == 0x80)
-                                        ++New;
-                                m_InputCursor = New;
-                                if(!shiftPressed)
+                                if(m_InputSelAnchor < 0)
+                                        m_InputSelAnchor = m_InputCursor;
+                                if(m_InputCursor < m_InputLen)
                                 {
-                                        m_InputSelStart = -1;
-                                        m_InputSelEnd = -1;
+                                        int New = m_InputCursor + 1;
+                                        while(New < m_InputLen && ((unsigned char)m_InputBuf[New] & 0xC0) == 0x80)
+                                                ++New;
+                                        m_InputCursor = New;
                                 }
-                                else
-                                {
-                                        if(m_InputSelEnd < 0)
-                                        {
-                                                m_InputSelStart = Old;
-                                                m_InputSelEnd = Old;
-                                        }
-                                        m_InputSelEnd = m_InputCursor;
-                                }
+                                InputUpdateSelFromAnchor();
                         }
+                        else
+                        {
+                                if(m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
+                                        m_InputCursor = m_InputSelEnd;
+                                else if(m_InputCursor < m_InputLen)
+                                {
+                                        int New = m_InputCursor + 1;
+                                        while(New < m_InputLen && ((unsigned char)m_InputBuf[New] & 0xC0) == 0x80)
+                                                ++New;
+                                        m_InputCursor = New;
+                                }
+                                m_InputSelAnchor = m_InputCursor;
+                                m_InputSelStart = -1;
+                                m_InputSelEnd = -1;
+                        }
+                        InputEnsureCaretVisible();
                         return;
                 }
                 if(Event.m_Key == KEY_HOME)
                 {
-                        m_InputCursor = 0;
-                        if(!shiftPressed)
+                        if(shiftPressed)
                         {
+                                if(m_InputSelAnchor < 0)
+                                        m_InputSelAnchor = m_InputCursor;
+                                m_InputCursor = 0;
+                                InputUpdateSelFromAnchor();
+                        }
+                        else
+                        {
+                                m_InputCursor = 0;
+                                m_InputSelAnchor = 0;
                                 m_InputSelStart = -1;
                                 m_InputSelEnd = -1;
                         }
+                        InputEnsureCaretVisible();
                         return;
                 }
                 if(Event.m_Key == KEY_END)
                 {
-                        m_InputCursor = m_InputLen;
-                        if(!shiftPressed)
+                        if(shiftPressed)
                         {
+                                if(m_InputSelAnchor < 0)
+                                        m_InputSelAnchor = m_InputCursor;
+                                m_InputCursor = m_InputLen;
+                                InputUpdateSelFromAnchor();
+                        }
+                        else
+                        {
+                                m_InputCursor = m_InputLen;
+                                m_InputSelAnchor = m_InputCursor;
                                 m_InputSelStart = -1;
                                 m_InputSelEnd = -1;
                         }
+                        InputEnsureCaretVisible();
                         return;
                 }
         }
 
         // Text input (FLAG_TEXT): insert at cursor, replacing selection.
         if(Event.m_Flags & IInput::FLAG_TEXT)
-        {
-                const char *pText = Event.m_aText;
-                if(pText && pText[0])
-                {
-                        // Delete existing selection first.
-                        DeleteSelection();
-                        int textLen = (int)str_length(pText);
-                        if(m_InputLen + textLen < INPUT_BUF_SIZE - 1)
-                        {
-                                // Shift chars after cursor right.
-                                for(int i = m_InputLen; i >= m_InputCursor; --i)
-                                        m_InputBuf[i + textLen] = m_InputBuf[i];
-                                mem_copy(m_InputBuf + m_InputCursor, pText, textLen);
-                                m_InputLen += textLen;
-                                m_InputBuf[m_InputLen] = 0;
-                                m_InputCursor += textLen;
-                        }
-                }
-        }
+                InsertText(Event.m_aText);
 }
 
 // v6.17: zone hit-test for one child-bearing Custom row — returns the zone
@@ -15612,6 +16703,12 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
         // shifted row positions in the render loop.
         outSubChild = -1;
         const vec2 ppos = m_aPanelPosValid[panelIdx] ? m_aPanelPos[panelIdx] : PanelHomePos(panelIdx);
+	const float BodyLeft = std::max(0.0f, ppos.x);
+	const float BodyTop = std::max(0.0f, ppos.y + HEADER_HEIGHT);
+	const float BodyRight = std::min(VScreenWidth(), ppos.x + PANEL_WIDTH);
+	const float BodyBottom = std::min(VScreenHeight(), ppos.y + m_aPanelCurrentHeight[panelIdx]);
+	if(!PointInRect(mousePos, BodyLeft, BodyTop, BodyRight - BodyLeft, BodyBottom - BodyTop))
+		return false;
         const float bodyX = ppos.x + BODY_PADDING;
         float cursorY = ppos.y + HEADER_HEIGHT + BODY_PADDING - m_aPanelScroll[panelIdx];
 
@@ -15627,6 +16724,8 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
 		if(str_comp(g_Panels[panelIdx].pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r))
 			continue;
 		if((str_comp(g_Panels[panelIdx].pTitle, "TAS") == 0 && !TasRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)) || (str_comp(g_Panels[panelIdx].pTitle, "Dummy Manager") == 0 && !DummyManagerRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)))
+			continue;
+		if(!SearchKeepsRow(row))
 			continue;
                 const float rh = RowHeightForRow(row);
                 const float rw = PANEL_WIDTH - BODY_PADDING * 2;
@@ -15664,12 +16763,17 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
                         outRowH = rh;
                         return true;
                 }
+		const float ChildrenTop = cursorY + rh;
                 cursorY += rh + ROW_GAP + RowContainerBottomPad(g_Panels[panelIdx].pRows, r);
-                // v1.56.286: search auto-expand — children of a parent with
-                // matching children stay hit-testable while the search forces
-                // them visible (m_SearchChildMatch is false when inactive).
-                if(row.type == ERowType::Expandable && (row.expanded || row.m_SearchChildMatch) && row.pChildren)
+                if(row.type == ERowType::Expandable && row.pChildren && row.m_AnimExpand > 0.0f)
                 {
+			const float ChildrenStart = cursorY;
+			// Children keep their full layout positions while the block is cropped.
+			// Defer the hit until its total height, and thus the clip, is known.
+			const float ChildIndent = SUB_LIST_INDENT + (ContMember ? CONT_INNER_INDENT : 0.0f);
+			const float ChildW = rw - ChildIndent - (ContMember ? CONT_PAD_R : 0.0f);
+			int HitChild = -1;
+			float HitY = 0.0f, HitH = 0.0f;
                         for(int c = 0; c < row.childCount; ++c)
                         {
                                 SRow &child = row.pChildren[c];
@@ -15700,55 +16804,58 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 if(!SearchKeepsChild(child))
                                         continue;
                                 const float crh = RowHeightForRow(child);
-                                // v6.17: children of a member expandable nest one
-                                // level deeper and share the member's right inset.
-                                const float cInd = SUB_LIST_INDENT + (ContMember ? CONT_INNER_INDENT : 0.0f);
-                                const float crw = rw - cInd - (ContMember ? CONT_PAD_R : 0.0f);
-                                if(PointInRect(mousePos, bodyX + cInd, cursorY, crw, crh))
-                                {
-                                        // v6.17: a Custom row nested in an expandable
-                                        // resolves clicks one level deeper — into its
-                                        // own zones (outChild = the Custom row,
-                                        // outSubChild = the zone child).
-                                        outSubChild = -1;
-                                        int ZoneChild = -1;
-                                        float zx = 0.0f, zw = 0.0f;
-                                        if(child.type == ERowType::Custom && CustomZoneHit(child, mousePos.x - bodyX - cInd, crw, ZoneChild, zx, zw) &&
-                                                child.pChildren[ZoneChild].type != ERowType::Label &&
-                                                child.pChildren[ZoneChild].type != ERowType::Expandable)
-                                        {
-                                                outRow = r;
-                                                outChild = c;
-                                                outSubChild = ZoneChild;
-                                                outRowX = bodyX + cInd + zx;
-                                                outRowY = cursorY;
-                                                outRowW = zw;
-                                                outRowH = crh;
-                                                return true;
-                                        }
-                                        outRow = r;
-                                        outChild = c;
-                                        outRowX = bodyX + cInd;
-                                        outRowY = cursorY;
-                                        outRowW = crw;
-                                        outRowH = crh;
-                                        return true;
-                                }
+				if(PointInRect(mousePos, bodyX + ChildIndent, cursorY, ChildW, crh))
+				{
+					HitChild = c;
+					HitY = cursorY;
+					HitH = crh;
+				}
                                 cursorY += crh + ROW_GAP;
                         }
+			const float ChildrenBlockH = cursorY - ChildrenStart;
+			const float ChildrenClipH = ChildrenBlockH * row.m_AnimExpand;
+			const float ChildClipTop = std::max(ChildrenTop, BodyTop);
+			const float ChildClipBottom = std::min(ChildrenTop + ChildrenClipH, BodyBottom);
+			if(row.m_AnimExpand < 1.0f)
+				cursorY -= ChildrenBlockH * (1.0f - row.m_AnimExpand);
+			const bool ChildVisible = row.m_AnimExpand >= 1.0f ||
+				(ChildrenClipH > 0.5f && ChildClipBottom - ChildClipTop > 0.5f &&
+					mousePos.y >= ChildClipTop && mousePos.y < ChildClipBottom);
+			if(HitChild >= 0 && ChildVisible)
+			{
+				SRow &child = row.pChildren[HitChild];
+				// Custom children resolve one level deeper, into their visible zones.
+				int ZoneChild = -1;
+				float zx = 0.0f, zw = 0.0f;
+				if(child.type == ERowType::Custom && CustomZoneHit(child, mousePos.x - bodyX - ChildIndent, ChildW, ZoneChild, zx, zw) &&
+					child.pChildren[ZoneChild].type != ERowType::Label &&
+					child.pChildren[ZoneChild].type != ERowType::Expandable)
+				{
+					outRow = r;
+					outChild = HitChild;
+					outSubChild = ZoneChild;
+					outRowX = bodyX + ChildIndent + zx;
+					outRowY = HitY;
+					outRowW = zw;
+					outRowH = HitH;
+					return true;
+				}
+				outRow = r;
+				outChild = HitChild;
+				outRowX = bodyX + ChildIndent;
+				outRowY = HitY;
+				outRowW = ChildW;
+				outRowH = HitH;
+				return true;
+			}
                 }
         }
         return false;
 }
 
-// v1.56.170 BUG8: unified input commit handler. Applies pRow->m_aInputBuf to the
-// corresponding config/botnet field. Called from BOTH:
-//   - HandleMouseDown (focus loss / click elsewhere) — was the only path applying
-//     Spoofer/Block/Binds/Dist fields before this fix.
-//   - HandleTextInput CommitToRow lambda (Enter/Escape) — was only applying
-//     ClickGUI Color + Line color before this fix.
-// Consolidating here guarantees both paths apply the SAME set of fields.
-// pRow is void* because SRow is in an anonymous namespace (not visible in .h).
+// Apply a field's buffer to its config/botnet binding. InputStopEditing uses
+// this for focus loss, Enter/Escape and closing ClickGUI. SRow is private to
+// this translation unit, so the header exposes a void pointer.
 void CClickGui::ApplyInputCommit(void *pRowVoid)
 {
         SRow *pRow = (SRow *)pRowVoid;
@@ -16704,10 +17811,14 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         ContBottom = ry + rh;
                 }
 
+                // The graphics scissor hides offscreen rows, but without this
+                // CPU-side test their text/layout and controls are still built.
+                const bool RowIntersectsBodyClip = ry + rh > bodyY && ry < bodyY + visibleBodyHeight;
+
                 // Hover highlight: the same subtle rounded tint as the Agent rows.
                 // v6.15: Info version labels highlight only the label part, not
                 // the icon zone (label x = 4 + IconShift, see the Label case).
-                if(PointInRect(m_MousePos, rx, ry, rw, rh))
+                if(RowIntersectsBodyClip && PointInRect(m_MousePos, rx, ry, rw, rh))
                 {
                         const bool InfoLbl = str_comp(panel.pTitle, "Info") == 0 &&
                                 (row.pName == g_InfoDyn_Kx || row.pName == g_InfoDyn_Ddnet);
@@ -16721,6 +17832,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // (previously only child rows were recorded, so headers and
                 // top-level toggles never showed a tooltip). Children are
                 // processed later in the same iteration and override this.
+                if(RowIntersectsBodyClip)
                 {
                         const char *pTT = row.pToolTip;
                         // v6.15: child-bearing Custom rows show the tooltip of the
@@ -16762,12 +17874,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // (max/mid/min), name centered below the graph.
                 const size_t GraphWantPts = (size_t)std::max(10, row.GraphPoints);
                 const float GraphH = 20.0f; // graph height (name takes the rest)
-                auto DrawGraph = [&](float x, float w, KxGraphSeries *pSeries, const char *pName) {
+                auto DrawGraph = [&](float x, float y, float w, KxGraphSeries *pSeries, const char *pName) {
                         const ColorRGBA GraphTextCol = Colors.Text(0xffb8b8c8, true).WithAlpha(alpha);
                         const float GutterW = 20.0f; // Y-labels gutter on the left
                         const float Gx = x + 4.0f + GutterW;
                         const float Gw = w - 8.0f - GutterW;
-                        const float Gy = ry + 2.0f;
+                        const float Gy = y + 2.0f;
                         const float Gh = GraphH;
                         if(pSeries && pSeries->vVals.size() >= 2 && Gw > 4.0f)
                         {
@@ -16853,7 +17965,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
 
                         // name centered below the graph (mid anchor)
                         const float Nw = TextRender()->TextWidth(16.0f, pName);
-                        DrawText(x + (w - Nw) * 0.5f, ry + 25.0f, 16.0f, pName, GraphTextCol);
+                        DrawText(x + (w - Nw) * 0.5f, y + 25.0f, 16.0f, pName, GraphTextCol);
                 };
 
                 // v6.17: THE renderer for child-bearing Custom rows. Children are
@@ -16865,7 +17977,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // formulas the click paths use, so hit-testing stays exact. Shared
                 // by the top-level row switch and the expandable child switch below.
                 auto RenderCustomChildren = [&](SRow &Row, const char *pPanelTitle, const char *pSection,
-                        float rx, float ry, float rw, float rh) {
+                        float rx, float ry, float rw, float rh, float ClipY, float ClipH) {
                         if(!Row.pChildren || Row.childCount <= 0)
                                 return;
                         ColorRGBA aCol[16];
@@ -16888,7 +18000,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         CustomChildStyle(Client(), *this, GameClient()->m_BotNet, GameClient()->m_Tas,
                                                 pPanelTitle, pSection, Row, Child, aCol[i], apLabel[i], aAccent[i]);
                                 else if(Child.type == ERowType::Graph)
-                                        Child.visible = true;
+                                {
+                                        // v6.24: an empty/one-point series draws
+                                        // no line — hide the graph zone until
+                                        // there is something to plot.
+                                        Child.visible = Child.pGraph != nullptr && Child.pGraph->vVals.size() >= 2;
+                                }
                         }
                         int aIdx[16];
                         float aX[16], aW[16];
@@ -16925,7 +18042,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         break;
                                 }
                                 case ERowType::Graph:
-                                        DrawGraph(zx, zw, Child.pGraph, Child.pName);
+                                        DrawGraph(zx, ry, zw, Child.pGraph, Child.pName);
                                         break;
                                 case ERowType::Toggle:
                                 {
@@ -16942,7 +18059,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         // Same layout/geometry as a real Slider row,
                                         // squeezed into the zone (click + drag derive
                                         // the track from the zone rect the same way).
-                                        DrawText(zx + 2.0f, ry + 5.0f, 17.0f, Child.pName, cText);
                                         const float Shown = SnapSliderStep(Child);
                                         const int Dec = SliderStepDecimals(Child);
                                         char vbuf[32];
@@ -16967,6 +18083,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         const char *pVText = Child.pValueLabel ? Child.pValueLabel : vbuf;
                                         const float vw = TextRender()->TextWidth(17.0f, pVText) + 10.0f;
                                         const float vx = zx + zw - vw - 2.0f;
+                                        float LabelSize = 17.0f;
+                                        if(Row.pChildren == g_PfPerformanceChildren || Row.pChildren == g_RtPerformanceChildren)
+                                        {
+                                                while(LabelSize > 11.0f && TextRender()->TextWidth(LabelSize, Child.pName) > vx - zx - 6.0f)
+                                                        LabelSize -= 1.0f;
+                                        }
+                                        DrawText(zx + 2.0f, ry + 5.0f, LabelSize, Child.pName, cText);
                                         DrawRoundedRect(vx, ry + 1.0f, vw, 18.0f, 2.0f,
                                                 IGraphics::CORNER_ALL,
                                                 Colors.Control(COL_VALUE_BG, 0.86f).WithAlpha(alpha));
@@ -17016,57 +18139,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         const float ix = zx + zw - iw - 2.0f;
                                         const float iy = ry + 2.0f;
                                         const float ih = rh - 4.0f;
-                                        if(!Child.m_InputInitialized)
-                                        {
-                                                if(Child.pInputValue)
-                                                        str_copy(Child.m_aInputBuf, Child.pInputValue, sizeof(Child.m_aInputBuf));
-                                                Child.m_InputInitialized = true;
-                                        }
-                                        const bool editingChild = m_InputEditing &&
-                                                (SRow *)GetEditingInputRowPtr() == &Child;
-                                        DrawRoundedRect(ix, iy, iw, ih, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                                        DrawRoundedRect(ix - 1.0f, iy - 1.0f, iw + 2.0f, ih + 2.0f, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
-                                        const char *pT;
-                                        ColorRGBA ic;
-                                        if(editingChild)
-                                        {
-                                                pT = m_InputBuf;
-                                                ic = cText;
-                                        }
-                                        else
-                                        {
-                                                pT = (Child.m_aInputBuf[0]) ? Child.m_aInputBuf : Child.pPlaceholder;
-                                                ic = (Child.m_aInputBuf[0])
-                                                        ? cText
-                                                        : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
-                                        }
-                                        float ScrollOff = 0.0f;
-                                        if(editingChild)
-                                        {
-                                                char tmp[256];
-                                                const int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                const float CaretPx = 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                const float ViewW = iw - 8.0f;
-                                                if(CaretPx > ViewW)
-                                                        ScrollOff = CaretPx - ViewW;
-                                        }
-                                        if(pT)
-                                                DrawText(ix + 4.0f - ScrollOff, iy + 3.0f, 17.0f, pT, ic);
-                                        if(editingChild)
-                                        {
-                                                char tmp[256];
-                                                const int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                const float cursorX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                                DrawRoundedRect(cursorX, iy + 3.0f, 1.5f, ih - 6.0f, 0.0f,
-                                                        IGraphics::CORNER_NONE,
-                                                        ColorRGBA(0xffffffff, true).WithAlpha(alpha * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
-                                        }
+                                        RenderInputField(&Child, CScreenRect(ix, iy, iw, ih),
+                                                CScreenRect(bodyX, ClipY, bodyW, ClipH), cText, alpha, 3.0f);
                                         break;
                                 }
                                 case ERowType::Dropdown:
@@ -17115,6 +18189,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         }
                 };
 
+                if(RowIntersectsBodyClip || (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild < 0))
+                {
                 switch(row.type)
                 {
                 case ERowType::Toggle:
@@ -17219,92 +18295,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const float inX = rx + rw - inW - 2.0f; // v1.56.89: align to right edge of panel (like dropdown)
                         const float inY = ry + 2.0f;
                         const float inH = rh - 4.0f;
-                        // Highlight border if this input is being edited.
-                        const bool editingThis = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild < 0);
-                        DrawRoundedRect(inX, inY, inW, inH, 2.0f,
-                                IGraphics::CORNER_ALL,
-                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                        DrawRoundedRect(inX - 1.0f, inY - 1.0f, inW + 2.0f, inH + 2.0f, 2.0f,
-                                IGraphics::CORNER_ALL,
-                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
-                        // Lazy-init the row's mutable buffer.
-                        if(!row.m_InputInitialized)
-                        {
-                                if(row.pInputValue)
-                                        str_copy(row.m_aInputBuf, row.pInputValue, sizeof(row.m_aInputBuf));
-                                row.m_InputInitialized = true;
-                        }
-                        // Show edit buffer if editing, else stored mutable buffer / placeholder.
-                        const char *pText;
-                        ColorRGBA inCol;
-                        if(editingThis)
-                        {
-                                pText = m_InputBuf;
-                                inCol = textCol;
-                        }
-                        else
-                        {
-                                pText = (row.m_aInputBuf[0]) ? row.m_aInputBuf : row.pPlaceholder;
-                                inCol = (row.m_aInputBuf[0])
-                                        ? textCol
-                                        : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
-                        }
-                        // Horizontal scroll: keep the caret inside the field.
-                        float ScrollOff = 0.0f;
-                        if(editingThis)
-                        {
-                                char tmp[256];
-                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                const float CaretPx = 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                const float ViewW = inW - 8.0f;
-                                if(CaretPx > ViewW)
-                                        ScrollOff = CaretPx - ViewW;
-                        }
-                        // ClipEnable is a single global state, not a stack: intersect the field
-                        // rect with the panel body, otherwise a field row below the visible body
-                        // replaces the body clip and its text is drawn outside the panel.
-                        {
-                                const float fx0 = std::max(inX + 2.0f, bodyX);
-                                const float fy0 = std::max(inY + 1.0f, bodyY);
-                                const float fx1 = std::min(inX + inW - 2.0f, bodyX + bodyW);
-                                const float fy1 = std::min(inY + inH - 1.0f, bodyY + visibleBodyHeight);
-                                ClipEnableVirtual(fx0, fy0, std::max(0.0f, fx1 - fx0), std::max(0.0f, fy1 - fy0));
-                        }
-                        // Draw selection highlight (if editing and selection active).
-                        if(editingThis && m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
-                        {
-                                // Measure width up to selStart and selEnd.
-                                char tmp[256];
-                                int n = std::min(m_InputSelStart, (int)sizeof(tmp) - 1);
-                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                float selStartX = inX + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                n = std::min(m_InputSelEnd, (int)sizeof(tmp) - 1);
-                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                float selEndX = inX + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                DrawRoundedRect(selStartX, inY + 3.0f, selEndX - selStartX, inH - 6.0f, 1.0f,
-                                        IGraphics::CORNER_NONE,
-                                        ColorRGBA(m_AccentColorRGBA, true).WithAlpha(alpha * 0.5f * m_MainOpacity));
-                        }
-                        if(pText)
-                                DrawText(inX + 4.0f - ScrollOff, inY + 4.0f, 17.0f, pText, inCol);
-                        // Hard-blinking caret at m_InputCursor.
-                        if(editingThis)
-                        {
-                                char tmp[256];
-                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                const float cursorX = inX + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                DrawRoundedRect(cursorX, inY + 4.0f, 1.5f, inH - 8.0f, 0.0f,
-                                        IGraphics::CORNER_NONE,
-                                        ColorRGBA(0xffffffff, true).WithAlpha(alpha * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
-                        }
-                        Graphics()->ClipDisable();
-                        ClipEnableVirtual(bodyX, bodyY, bodyW, visibleBodyHeight);
-                        // Focus = bottom accent line (the field itself keeps its look).
-                        if(editingThis)
-                                DrawRoundedRect(inX + 1.0f, inY + inH - 2.5f, inW - 2.0f, 1.5f, 0.0f,
-                                        IGraphics::CORNER_NONE, KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
+                        RenderInputField(&row, CScreenRect(inX, inY, inW, inH),
+                                CScreenRect(bodyX, bodyY, bodyW, visibleBodyHeight), textCol, alpha, 4.0f);
                         break;
                 }
                 case ERowType::ToggleInput: // v1.56.282: [✕] [name] [input box]
@@ -17316,69 +18308,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const float inX = rx + rw - inW - 2.0f;
                         const float inY = ry + 2.0f;
                         const float inH = rh - 4.0f;
-                        const bool editingThis = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild < 0);
-                        DrawRoundedRect(inX, inY, inW, inH, 2.0f,
-                                IGraphics::CORNER_ALL,
-                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                        DrawRoundedRect(inX - 1.0f, inY - 1.0f, inW + 2.0f, inH + 2.0f, 2.0f,
-                                IGraphics::CORNER_ALL,
-                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
-                        if(!row.m_InputInitialized)
-                        {
-                                if(row.pInputValue)
-                                        str_copy(row.m_aInputBuf, row.pInputValue, sizeof(row.m_aInputBuf));
-                                row.m_InputInitialized = true;
-                        }
-                        const char *pText;
-                        ColorRGBA inCol;
-                        if(editingThis)
-                        {
-                                pText = m_InputBuf;
-                                inCol = textCol;
-                        }
-                        else
-                        {
-                                pText = (row.m_aInputBuf[0]) ? row.m_aInputBuf : row.pPlaceholder;
-                                inCol = (row.m_aInputBuf[0]) ? textCol : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
-                        }
-                        float ScrollOff = 0.0f;
-                        if(editingThis)
-                        {
-                                char tmp[256];
-                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                const float CaretPx = 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                const float ViewW = inW - 8.0f;
-                                if(CaretPx > ViewW)
-                                        ScrollOff = CaretPx - ViewW;
-                        }
-                        // ClipEnable is a single global state, not a stack: intersect the field
-                        // rect with the panel body, otherwise a field row below the visible body
-                        // replaces the body clip and its text is drawn outside the panel.
-                        {
-                                const float fx0 = std::max(inX + 2.0f, bodyX);
-                                const float fy0 = std::max(inY + 1.0f, bodyY);
-                                const float fx1 = std::min(inX + inW - 2.0f, bodyX + bodyW);
-                                const float fy1 = std::min(inY + inH - 1.0f, bodyY + visibleBodyHeight);
-                                ClipEnableVirtual(fx0, fy0, std::max(0.0f, fx1 - fx0), std::max(0.0f, fy1 - fy0));
-                        }
-                        if(pText)
-                                DrawText(inX + 4.0f - ScrollOff, inY + 4.0f, 17.0f, pText, inCol);
-                        if(editingThis)
-                        {
-                                char tmp[256];
-                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                const float cursorX = inX + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                DrawRoundedRect(cursorX, inY + 4.0f, 1.5f, inH - 8.0f, 0.0f,
-                                        IGraphics::CORNER_NONE,
-                                        ColorRGBA(0xffffffff, true).WithAlpha(alpha * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
-                        }
-                        Graphics()->ClipDisable();
-                        ClipEnableVirtual(bodyX, bodyY, bodyW, visibleBodyHeight);
-                        if(editingThis)
-                                DrawRoundedRect(inX + 1.0f, inY + inH - 2.5f, inW - 2.0f, 1.5f, 0.0f,
-                                        IGraphics::CORNER_NONE, KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
+                        RenderInputField(&row, CScreenRect(inX, inY, inW, inH),
+                                CScreenRect(bodyX, bodyY, bodyW, visibleBodyHeight), textCol, alpha, 4.0f);
                         break;
                 }
                 case ERowType::Dropdown:
@@ -17554,7 +18485,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         // controls). The former bespoke exception rows — TPS |
                         // Pause, GitHub Load | Download, Dummy Connect rows —
                         // are plain child rows now.
-                        RenderCustomChildren(row, panel.pTitle, nullptr, rx, ry, rw, rh);
+                        RenderCustomChildren(row, panel.pTitle, nullptr, rx, ry, rw, rh, bodyY, visibleBodyHeight);
                         break;
                 }
                 case ERowType::Label:
@@ -17626,8 +18557,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 {
                         // v6.15: sparkline — non-interactive, drawn by the shared
                         // DrawGraph above (grid + line + area + Y labels + name).
-                        DrawGraph(rx, rw, row.pGraph, row.pName);
+                        DrawGraph(rx, ry, rw, row.pGraph, row.pName);
                         break;
+                }
                 }
                 }
 
@@ -17738,6 +18670,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         if(useChildClip && childClipH > 0.5f)
                                 ClipEnableVirtual(bodyX, childClipY, bodyW, childClipH);
 
+                        const float ChildVisTop = useChildClip ? childClipY : bodyY;
+                        const float ChildVisBottom = useChildClip ? (childClipY + childClipH) : (bodyY + visibleBodyHeight);
+
                         // v1.56.118: merged children background + left stripe.
                         float childBlockTop = -1.0f, childBlockBottom = -1.0f;
                         int preIdx = rowIdx;
@@ -17767,7 +18702,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 childBlockBottom = py2 + ph2;
                                 ++preIdx;
                         }
-                        if(childBlockTop >= 0.0f && childBlockBottom > childBlockTop)
+                        if(childBlockTop >= 0.0f && childBlockBottom > childBlockTop &&
+                                childBlockBottom > ChildVisTop && childBlockTop < ChildVisBottom)
                         {
                                 // v6.17: for a member expandable the children
                                 // block sits one level deeper (double indent);
@@ -17829,6 +18765,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 if(ContEndIdx != -1 && row.m_AnimExpand >= 1.0f)
                                         ContBottom = std::max(ContBottom, cry + crh);
 
+                                // Advance Yoga traversal above, then skip all
+                                // paint, text layout, and hover work offscreen.
+                                if((cry + crh <= ChildVisTop || cry >= ChildVisBottom) &&
+                                        !(m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild == c))
+                                        continue;
+
                                 // Hover highlight for children (same tint as Agent rows).
                                 if(PointInRect(m_MousePos, crx, cry, crw, crh))
                                         DrawRoundedRect(crx - 2.0f, cry - 1.0f, crw + 4.0f, crh + 2.0f, 3.0f,
@@ -17853,8 +18795,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         m_MousePos.x >= crx + crw * 0.5f)
                                         pTT = child.pToolTip2;
                                 // Clipped-away children must not show a tooltip.
-                                const float ChildVisTop = useChildClip ? childClipY : bodyY;
-                                const float ChildVisBottom = useChildClip ? (childClipY + childClipH) : (bodyY + visibleBodyHeight);
                                 const bool ChildVisible = m_MousePos.y >= ChildVisTop && m_MousePos.y <= ChildVisBottom;
                                 if(pTT && ChildVisible && PointInRect(m_MousePos, crx, cry, crw, crh))
                                 {
@@ -17936,189 +18876,18 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         break;
                                 }
                                 case ERowType::Input:
+                                case ERowType::ToggleInput:
                                 {
-                                        DrawText(crx + 2.0f, cry + 5.0f, 17.0f, child.pName, cText);
-                                        // Same fixed width / right alignment as top-level
-                                        // input rows, so child fields aren't narrower.
-                                        const float iw = (PANEL_WIDTH - BODY_PADDING * 2) * 0.5f;
+                                        const bool Toggle = child.type == ERowType::ToggleInput;
+                                        if(Toggle)
+                                                DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
+                                        DrawText(crx + (Toggle ? ToggleLabelOffset : 2.0f), cry + 5.0f, 17.0f, child.pName, cText);
+                                        const float iw = Toggle ? crw * 0.5f : (PANEL_WIDTH - BODY_PADDING * 2) * 0.5f;
                                         const float ix = crx + crw - iw - 2.0f;
                                         const float iy = cry + 2.0f;
                                         const float ih = crh - 4.0f;
-                                        if(!child.m_InputInitialized)
-                                        {
-                                                if(child.pInputValue)
-                                                        str_copy(child.m_aInputBuf, child.pInputValue, sizeof(child.m_aInputBuf));
-                                                child.m_InputInitialized = true;
-                                        }
-                                        const bool editingChild = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild == c);
-                                        DrawRoundedRect(ix, iy, iw, ih, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                                        DrawRoundedRect(ix - 1.0f, iy - 1.0f, iw + 2.0f, ih + 2.0f, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
-                                        const char *pT;
-                                        ColorRGBA ic;
-                                        if(editingChild)
-                                        {
-                                                pT = m_InputBuf;
-                                                ic = cText;
-                                        }
-                                        else
-                                        {
-                                                pT = (child.m_aInputBuf[0]) ? child.m_aInputBuf : child.pPlaceholder;
-                                                ic = (child.m_aInputBuf[0])
-                                                        ? cText
-                                                        : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
-                                        }
-                                        if(editingChild && m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
-                                        {
-                                                char tmp[256];
-                                                int n = std::min(m_InputSelStart, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                float selStartX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                n = std::min(m_InputSelEnd, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                float selEndX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                DrawRoundedRect(selStartX, iy + 3.0f, selEndX - selStartX, ih - 6.0f, 1.0f,
-                                                        IGraphics::CORNER_NONE,
-                                                        ColorRGBA(m_AccentColorRGBA, true).WithAlpha(alpha * 0.5f * m_MainOpacity));
-                                        }
-                                        float ScrollOff = 0.0f;
-                                        if(editingChild)
-                                        {
-                                                char tmp[256];
-                                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                const float CaretPx = 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                const float ViewW = iw - 8.0f;
-                                                if(CaretPx > ViewW)
-                                                        ScrollOff = CaretPx - ViewW;
-                                        }
-                                        // Intersect with the enclosing (child or body) clip: ClipEnable
-                                        // is a single global state, so a field row below the visible
-                                        // block must not replace that clip and draw outside it.
-                                        {
-                                                const float EnclY = (useChildClip && childClipH > 0.5f) ? childClipY : bodyY;
-                                                const float EnclH = (useChildClip && childClipH > 0.5f) ? childClipH : visibleBodyHeight;
-                                                const float fx0 = std::max(ix + 2.0f, bodyX);
-                                                const float fy0 = std::max(iy + 1.0f, EnclY);
-                                                const float fx1 = std::min(ix + iw - 2.0f, bodyX + bodyW);
-                                                const float fy1 = std::min(iy + ih - 1.0f, EnclY + EnclH);
-                                                ClipEnableVirtual(fx0, fy0, std::max(0.0f, fx1 - fx0), std::max(0.0f, fy1 - fy0));
-                                        }
-                                        if(pT)
-                                                DrawText(ix + 4.0f - ScrollOff, iy + 3.0f, 17.0f, pT, ic);
-                                        if(editingChild)
-                                        {
-                                                char tmp[256];
-                                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                const float cursorX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                                DrawRoundedRect(cursorX, iy + 3.0f, 1.5f, ih - 6.0f, 0.0f,
-                                                        IGraphics::CORNER_NONE,
-                                                        ColorRGBA(0xffffffff, true).WithAlpha(alpha * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
-                                        }
-                                        Graphics()->ClipDisable();
-                                        if(useChildClip && childClipH > 0.5f)
-                                                ClipEnableVirtual(bodyX, childClipY, bodyW, childClipH);
-                                        else
-                                                ClipEnableVirtual(bodyX, bodyY, bodyW, visibleBodyHeight);
-                                        if(editingChild)
-                                                DrawRoundedRect(ix + 1.0f, iy + ih - 2.5f, iw - 2.0f, 1.5f, 0.0f,
-                                                        IGraphics::CORNER_NONE, KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
-                                        break;
-                                }
-                                case ERowType::ToggleInput: // v1.56.282: [✕] [name] [input box]
-                                {
-                                        DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
-                                        DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
-
-                                        const float iw = crw / 2.0f;
-                                        const float ix = crx + crw - iw - 2.0f;
-                                        const float iy = cry + 2.0f;
-                                        const float ih = crh - 4.0f;
-                                        if(!child.m_InputInitialized)
-                                        {
-                                                if(child.pInputValue)
-                                                        str_copy(child.m_aInputBuf, child.pInputValue, sizeof(child.m_aInputBuf));
-                                                child.m_InputInitialized = true;
-                                        }
-                                        const bool editingChild = (m_InputEditing && m_InputPanel == panelIdx && m_InputRow == r && m_InputChild == c);
-                                        DrawRoundedRect(ix, iy, iw, ih, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                                        DrawRoundedRect(ix - 1.0f, iy - 1.0f, iw + 2.0f, ih + 2.0f, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BORDER, 0.75f).WithAlpha(alpha * 0.5f));
-                                        const char *pT;
-                                        ColorRGBA ic;
-                                        if(editingChild)
-                                        {
-                                                pT = m_InputBuf;
-                                                ic = cText;
-                                        }
-                                        else
-                                        {
-                                                pT = (child.m_aInputBuf[0]) ? child.m_aInputBuf : child.pPlaceholder;
-                                                ic = (child.m_aInputBuf[0]) ? cText : Colors.Text(0xff8a8aa8, true).WithAlpha(alpha);
-                                        }
-                                        if(editingChild && m_InputSelStart >= 0 && m_InputSelEnd > m_InputSelStart)
-                                        {
-                                                char tmp[256];
-                                                int n = std::min(m_InputSelStart, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                float selStartX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                n = std::min(m_InputSelEnd, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                float selEndX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                DrawRoundedRect(selStartX, iy + 3.0f, selEndX - selStartX, ih - 6.0f, 1.0f,
-                                                        IGraphics::CORNER_NONE,
-                                                        ColorRGBA(m_AccentColorRGBA, true).WithAlpha(alpha * 0.5f * m_MainOpacity));
-                                        }
-                                        float ScrollOff = 0.0f;
-                                        if(editingChild)
-                                        {
-                                                char tmp[256];
-                                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                const float CaretPx = 4.0f + TextRender()->TextWidth(17.0f, tmp);
-                                                const float ViewW = iw - 8.0f;
-                                                if(CaretPx > ViewW)
-                                                        ScrollOff = CaretPx - ViewW;
-                                        }
-                                        // Intersect with the enclosing (child or body) clip: ClipEnable
-                                        // is a single global state, so a field row below the visible
-                                        // block must not replace that clip and draw outside it.
-                                        {
-                                                const float EnclY = (useChildClip && childClipH > 0.5f) ? childClipY : bodyY;
-                                                const float EnclH = (useChildClip && childClipH > 0.5f) ? childClipH : visibleBodyHeight;
-                                                const float fx0 = std::max(ix + 2.0f, bodyX);
-                                                const float fy0 = std::max(iy + 1.0f, EnclY);
-                                                const float fx1 = std::min(ix + iw - 2.0f, bodyX + bodyW);
-                                                const float fy1 = std::min(iy + ih - 1.0f, EnclY + EnclH);
-                                                ClipEnableVirtual(fx0, fy0, std::max(0.0f, fx1 - fx0), std::max(0.0f, fy1 - fy0));
-                                        }
-                                        if(pT)
-                                                DrawText(ix + 4.0f - ScrollOff, iy + 3.0f, 17.0f, pT, ic);
-                                        if(editingChild)
-                                        {
-                                                char tmp[256];
-                                                int n = std::min(m_InputCursor, (int)sizeof(tmp) - 1);
-                                                mem_copy(tmp, m_InputBuf, n); tmp[n] = 0;
-                                                const float cursorX = ix + 4.0f + TextRender()->TextWidth(17.0f, tmp) - ScrollOff;
-                                                DrawRoundedRect(cursorX, iy + 3.0f, 1.5f, ih - 6.0f, 0.0f,
-                                                        IGraphics::CORNER_NONE,
-                                                        ColorRGBA(0xffffffff, true).WithAlpha(alpha * (std::fmod(LocalTime(), 1.0f) < 0.5f ? 1.0f : 0.0f)));
-                                        }
-                                        Graphics()->ClipDisable();
-                                        if(useChildClip && childClipH > 0.5f)
-                                                ClipEnableVirtual(bodyX, childClipY, bodyW, childClipH);
-                                        else
-                                                ClipEnableVirtual(bodyX, bodyY, bodyW, visibleBodyHeight);
-                                        if(editingChild)
-                                                DrawRoundedRect(ix + 1.0f, iy + ih - 2.5f, iw - 2.0f, 1.5f, 0.0f,
-                                                        IGraphics::CORNER_NONE, KxColorWithAlpha(m_AccentColorRGBA, alpha * m_MainOpacity));
+                                        RenderInputField(&child, CScreenRect(ix, iy, iw, ih),
+                                                CScreenRect(bodyX, ChildVisTop, bodyW, std::max(0.0f, ChildVisBottom - ChildVisTop)), cText, alpha, 3.0f);
                                         break;
                                 }
                                 case ERowType::Dropdown:
@@ -18283,7 +19052,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         // v6.17: the same shared zone renderer as the
                                         // top-level case. The section (for the ArrayList
                                         // editor family) is the parent expandable's name.
-                                        RenderCustomChildren(child, panel.pTitle, row.pName, crx, cry, crw, crh);
+                                        RenderCustomChildren(child, panel.pTitle, row.pName, crx, cry, crw, crh,
+                                                ChildVisTop, std::max(0.0f, ChildVisBottom - ChildVisTop));
                                         break;
                                 }
                                 }

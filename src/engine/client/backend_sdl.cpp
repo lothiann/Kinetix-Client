@@ -483,6 +483,10 @@ static int IsVersionSupportedGlew(EBackendType BackendType, int VersionMajor, in
 		{
 			return -1;
 		}
+		else if(VersionMajor == 4 && GlewMajor == 4 && GlewMinor < VersionMinor)
+		{
+			return -1;
+		}
 		else if(VersionMajor >= 3 && GlewMajor < 3)
 		{
 			return -1;
@@ -613,7 +617,7 @@ void CGraphicsBackend_SDL_GL::ClampDriverVersion(EBackendType BackendType)
 {
 	if(BackendType == BACKEND_TYPE_OPENGL)
 	{
-		// clamp the versions to existing versions(only for OpenGL major <= 3)
+		// Clamp OpenGL versions to the ranges supported by this backend.
 		if(g_Config.m_GfxGLMajor == 1)
 		{
 			g_Config.m_GfxGLMinor = std::clamp(g_Config.m_GfxGLMinor, 1, 5);
@@ -632,6 +636,12 @@ void CGraphicsBackend_SDL_GL::ClampDriverVersion(EBackendType BackendType)
 			g_Config.m_GfxGLMinor = std::clamp(g_Config.m_GfxGLMinor, 0, 3);
 			if(g_Config.m_GfxGLMinor < 3)
 				g_Config.m_GfxGLMinor = 0;
+			g_Config.m_GfxGLPatch = 0;
+		}
+		else if(g_Config.m_GfxGLMajor >= 4)
+		{
+			g_Config.m_GfxGLMajor = 4;
+			g_Config.m_GfxGLMinor = std::clamp(g_Config.m_GfxGLMinor, 0, 6);
 			g_Config.m_GfxGLPatch = 0;
 		}
 	}
@@ -657,8 +667,11 @@ void CGraphicsBackend_SDL_GL::ClampDriverVersion(EBackendType BackendType)
 	else if(BackendType == BACKEND_TYPE_VULKAN)
 	{
 #if defined(CONF_BACKEND_VULKAN)
-		g_Config.m_GfxGLMajor = BACKEND_VULKAN_VERSION_MAJOR;
-		g_Config.m_GfxGLMinor = BACKEND_VULKAN_VERSION_MINOR;
+		if(g_Config.m_GfxGLMajor != 1 || (g_Config.m_GfxGLMinor != 1 && g_Config.m_GfxGLMinor != 4))
+		{
+			g_Config.m_GfxGLMajor = BACKEND_VULKAN_VERSION_MAJOR;
+			g_Config.m_GfxGLMinor = BACKEND_VULKAN_VERSION_MINOR;
+		}
 		g_Config.m_GfxGLPatch = 0;
 #endif
 	}
@@ -777,6 +790,20 @@ bool CGraphicsBackend_SDL_GL::GetDriverVersion(EGraphicsDriverAgeType DriverAgeT
 			Patch = 0;
 			return true;
 		}
+		else if(DriverAgeType == GRAPHICS_DRIVER_AGE_TYPE_OPENGL_45)
+		{
+			Major = 4;
+			Minor = 5;
+			Patch = 0;
+			return true;
+		}
+		else if(DriverAgeType == GRAPHICS_DRIVER_AGE_TYPE_OPENGL_46)
+		{
+			Major = 4;
+			Minor = 6;
+			Patch = 0;
+			return true;
+		}
 #endif
 	}
 	else if(BackendType == BACKEND_TYPE_OPENGL_ES)
@@ -817,6 +844,13 @@ bool CGraphicsBackend_SDL_GL::GetDriverVersion(EGraphicsDriverAgeType DriverAgeT
 		{
 			Major = BACKEND_VULKAN_VERSION_MAJOR;
 			Minor = BACKEND_VULKAN_VERSION_MINOR;
+			Patch = 0;
+			return true;
+		}
+		else if(DriverAgeType == GRAPHICS_DRIVER_AGE_TYPE_VULKAN_14)
+		{
+			Major = 1;
+			Minor = 4;
 			Patch = 0;
 			return true;
 		}
@@ -1034,7 +1068,7 @@ int CGraphicsBackend_SDL_GL::Init(const char *pName, int *pScreen, int *pWidth, 
 	default:
 		dbg_assert_failed("Invalid m_BackendType: %d", m_BackendType);
 	}
-	log_info("gfx", "Created %s %d.%d context", pBackendName, g_Config.m_GfxGLMajor, g_Config.m_GfxGLMinor);
+	log_info("gfx", "Initializing %s %d.%d context", pBackendName, g_Config.m_GfxGLMajor, g_Config.m_GfxGLMinor);
 
 	if(m_BackendType == BACKEND_TYPE_OPENGL)
 	{

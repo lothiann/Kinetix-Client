@@ -22,7 +22,45 @@
 #include <game/mapitems.h>
 
 #include <algorithm>
+#include <array>
+#include <typeinfo>
 #include <utility>
+
+namespace
+{
+	size_t SimulationEntitySize(const CEntity *pEntity, int Type)
+	{
+		// Check the dynamic type too: slicing an unimplemented subclass would
+		// otherwise turn a successful capture into a different simulation.
+		switch(Type)
+		{
+		case CGameWorld::ENTTYPE_PROJECTILE: return typeid(*pEntity) == typeid(CProjectile) ? sizeof(CProjectile) : 0;
+		case CGameWorld::ENTTYPE_LASER: return typeid(*pEntity) == typeid(CLaser) ? sizeof(CLaser) : 0;
+		case CGameWorld::ENTTYPE_DOOR: return typeid(*pEntity) == typeid(CDoor) ? sizeof(CDoor) : 0;
+		case CGameWorld::ENTTYPE_DRAGGER: return typeid(*pEntity) == typeid(CDragger) ? sizeof(CDragger) : 0;
+		case CGameWorld::ENTTYPE_PLASMA: return typeid(*pEntity) == typeid(CPlasma) ? sizeof(CPlasma) : 0;
+		case CGameWorld::ENTTYPE_PICKUP: return typeid(*pEntity) == typeid(CPickup) ? sizeof(CPickup) : 0;
+		case CGameWorld::ENTTYPE_CHARACTER: return typeid(*pEntity) == typeid(CCharacter) ? sizeof(CCharacter) : 0;
+		default: return 0;
+		}
+	}
+}
+
+struct CGameWorld::SSimulationData
+{
+	explicit SSimulationData(SPredictionConfig PredictionConfig) :
+		m_PredictionConfig(PredictionConfig)
+	{
+	}
+
+	const SPredictionConfig m_PredictionConfig;
+	CCollision m_Collision;
+	using TTuning = std::array<CTuningParams, TuneZone::NUM>;
+	std::shared_ptr<TTuning> m_pSnapshotTuning;
+	std::unique_ptr<TTuning> m_pMutableTuning;
+	CMapBugs m_MapBugs;
+	CPrng m_Prng;
+};
 
 //////////////////////////////////////////////////
 // game world
@@ -32,9 +70,13 @@ CGameWorld::CGameWorld()
 	std::fill(std::begin(m_apFirstEntityTypes), std::end(m_apFirstEntityTypes), nullptr);
 	std::fill(std::begin(m_apCharacters), std::end(m_apCharacters), nullptr);
 	m_pCollision = nullptr;
+	m_pTuningList = nullptr;
+	m_pMapBugs = nullptr;
 	m_GameTick = 0;
 	m_pParent = nullptr;
 	m_pChild = nullptr;
+	m_IsValidCopy = false;
+	m_LocalClientId = -1;
 }
 
 CGameWorld::~CGameWorld()
@@ -54,6 +96,23 @@ void CGameWorld::Init(CCollision *pCollision, CTuningParams *pTuningList, const 
 	m_pCollision = pCollision;
 	m_pTuningList = pTuningList;
 	m_pMapBugs = pMapBugs;
+}
+
+CGameWorld::SPredictionConfig CGameWorld::CapturePredictionConfig()
+{
+	return {
+		g_Config.m_SvDeepfly,
+		g_Config.m_SvFreezeDelay,
+		g_Config.m_SvHit,
+		g_Config.m_SvDraggerRange,
+		g_Config.m_ClAntiPingPlayers,
+		g_Config.m_ClPredictEvents,
+		g_Config.m_SndEnable};
+}
+
+CGameWorld::SPredictionConfig CGameWorld::PredictionConfig() const
+{
+	return m_pSimulationData ? m_pSimulationData->m_PredictionConfig : CapturePredictionConfig();
 }
 
 CEntity *CGameWorld::FindFirst(int Type)
@@ -405,7 +464,7 @@ void CGameWorld::CreateExplosion(vec2 Pos, int Owner, int Weapon, bool NoDamage,
 
 		float Dmg = Strength * l;
 		if((int)Dmg)
-			if((pOwnerChar ? !pOwnerChar->GrenadeHitDisabled() : g_Config.m_SvHit || NoDamage) || Owner == pChar->GetCid())
+			if((pOwnerChar ? !pOwnerChar->GrenadeHitDisabled() : PredictionConfig().m_SvHit || NoDamage) || Owner == pChar->GetCid())
 			{
 				if(Owner != -1 && !pChar->CanCollide(Owner))
 					continue;
@@ -416,7 +475,7 @@ void CGameWorld::CreateExplosion(vec2 Pos, int Owner, int Weapon, bool NoDamage,
 				{
 					pOwnerChar->AntiPingInterference(pChar->GetCid());
 				}
-				if(pOwnerChar ? pOwnerChar->GrenadeHitDisabled() : !g_Config.m_SvHit || NoDamage)
+				if(pOwnerChar ? pOwnerChar->GrenadeHitDisabled() : !PredictionConfig().m_SvHit || NoDamage)
 					break;
 			}
 	}
@@ -697,6 +756,21 @@ void CGameWorld::CopyWorld(CGameWorld *pFrom)
 {
 	if(pFrom == this || !pFrom)
 		return;
+	if(pFrom->m_pSimulationData)
+	{
+		// Preserve owned resources and captured settings for simulation sources.
+		CopyWorldForSimulation(*pFrom);
+		return;
+	}
+	if(m_pSimulationData)
+	{
+		// Destroy simulated doors against their owned collision before switching
+		// back to the ordinary world's shared resources.
+		Clear();
+		if(m_Core.m_pPrng == &m_pSimulationData->m_Prng)
+			m_Core.m_pPrng = nullptr;
+		m_pSimulationData.reset();
+	}
 	m_IsValidCopy = false;
 	m_pParent = pFrom;
 	if(m_pParent->m_pChild && m_pParent->m_pChild != this)
@@ -755,6 +829,18 @@ void CGameWorld::CopyWorldIsolated(const CGameWorld *pFrom)
 {
 	if(!pFrom || pFrom == this)
 		return;
+	if(pFrom->m_pSimulationData)
+	{
+		CopyWorldForSimulation(*pFrom);
+		return;
+	}
+	if(m_pSimulationData)
+	{
+		Clear();
+		if(m_Core.m_pPrng == &m_pSimulationData->m_Prng)
+			m_Core.m_pPrng = nullptr;
+		m_pSimulationData.reset();
+	}
 	CGameWorld *pSource = const_cast<CGameWorld *>(pFrom);
 	m_IsValidCopy = false;
 	m_pParent = nullptr;
@@ -807,6 +893,325 @@ void CGameWorld::CopyWorldIsolated(const CGameWorld *pFrom)
 		}
 	}
 	m_IsValidCopy = true;
+}
+
+bool CGameWorld::CopyWorldForSimulation(const CGameWorld &From)
+{
+	return CopyWorldForSimulation(From, false);
+}
+
+bool CGameWorld::RestoreWorldForSimulation(const CGameWorld &From)
+{
+	if(&From == this)
+		return m_pSimulationData != nullptr;
+	if(m_pNextTraverseEntity || From.m_pNextTraverseEntity)
+		return false;
+	if(!m_pSimulationData || !From.m_pSimulationData ||
+		!m_pSimulationData->m_pMutableTuning || m_pParent || m_pChild ||
+		m_pCollision != &m_pSimulationData->m_Collision ||
+		m_pTuningList != m_pSimulationData->m_pMutableTuning->data() ||
+		m_pMapBugs != &m_pSimulationData->m_MapBugs ||
+		m_pSimulationData->m_PredictionConfig != From.PredictionConfig())
+		return CopyWorldForSimulation(From);
+	if(!From.m_pCollision || !From.m_pTuningList || !From.m_pMapBugs)
+		return false;
+
+	// Validate before any destination writes, and map the actual lookup slots
+	// independently: absent slots and duplicate character ids are meaningful.
+	std::array<CCharacter *, MAX_CLIENTS> apCharacters{};
+	std::array<CCharacterCore *, MAX_CLIENTS> apCores{};
+	for(int Type = 0; Type < NUM_ENTTYPES; ++Type)
+	{
+		const CEntity *pSource = From.m_apFirstEntityTypes[Type];
+		CEntity *pDestination = m_apFirstEntityTypes[Type];
+		for(; pSource && pDestination; pSource = pSource->m_pNextTypeEntity, pDestination = pDestination->m_pNextTypeEntity)
+		{
+			if(!SimulationEntitySize(pSource, Type))
+				return false;
+			if(!SimulationEntitySize(pDestination, Type) || pDestination->m_pParent || pDestination->m_pChild)
+				return CopyWorldForSimulation(From);
+			if(Type == ENTTYPE_CHARACTER)
+			{
+				const auto *pSourceCharacter = static_cast<const CCharacter *>(pSource);
+				auto *pDestinationCharacter = static_cast<CCharacter *>(pDestination);
+				for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+				{
+					if(From.m_apCharacters[Id] == pSourceCharacter)
+						apCharacters[Id] = pDestinationCharacter;
+					if(From.m_Core.m_apCharacters[Id] == &pSourceCharacter->m_Core)
+						apCores[Id] = &pDestinationCharacter->m_Core;
+				}
+			}
+		}
+		if(pSource || pDestination)
+			return CopyWorldForSimulation(From);
+	}
+	for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+	{
+		if((From.m_apCharacters[Id] && !apCharacters[Id]) ||
+			(From.m_Core.m_apCharacters[Id] && !apCores[Id]))
+			return false;
+	}
+
+	// CopyForSimulation validates before replacing collision. From this point
+	// no fallible validation remains, and the existing entities have no links
+	// to other worlds or entity destructors to run against replaced resources.
+	auto &Data = *m_pSimulationData;
+	if(!Data.m_Collision.CopyForSimulation(*From.m_pCollision))
+		return false;
+	m_IsValidCopy = false;
+	// Keep writable tuning private, and copy the source's actual values even
+	// when a branch changed them since its immutable tuning model was made.
+	Data.m_pSnapshotTuning = From.m_pSimulationData->m_pSnapshotTuning;
+	std::copy_n(From.m_pTuningList, TuneZone::NUM, Data.m_pMutableTuning->begin());
+	Data.m_MapBugs = *From.m_pMapBugs;
+	if(From.m_Core.m_pPrng)
+		Data.m_Prng = *From.m_Core.m_pPrng;
+	m_Core.m_pPrng = From.m_Core.m_pPrng ? &Data.m_Prng : nullptr;
+	m_GameTick = From.m_GameTick;
+	m_WorldConfig = From.m_WorldConfig;
+	m_Teams = From.m_Teams;
+	m_Core.m_vSwitchers = From.m_Core.m_vSwitchers;
+	m_PredictedEvents = From.m_PredictedEvents;
+	m_LocalClientId = From.m_LocalClientId;
+
+	for(int Type = 0; Type < NUM_ENTTYPES; ++Type)
+	{
+		const CEntity *pSource = From.m_apFirstEntityTypes[Type];
+		CEntity *pDestination = m_apFirstEntityTypes[Type];
+		CEntity *pPrevious = nullptr;
+		while(pSource)
+		{
+			CEntity *pNext = pDestination->m_pNextTypeEntity;
+			// Whole-object assignment retains all native weapon, input-history,
+			// projectile, lifetime and subclass state; never hand-pick fields.
+			switch(Type)
+			{
+			case ENTTYPE_PROJECTILE: *static_cast<CProjectile *>(pDestination) = *static_cast<const CProjectile *>(pSource); break;
+			case ENTTYPE_LASER: *static_cast<CLaser *>(pDestination) = *static_cast<const CLaser *>(pSource); break;
+			case ENTTYPE_DOOR: *static_cast<CDoor *>(pDestination) = *static_cast<const CDoor *>(pSource); break;
+			case ENTTYPE_DRAGGER: *static_cast<CDragger *>(pDestination) = *static_cast<const CDragger *>(pSource); break;
+			case ENTTYPE_PLASMA: *static_cast<CPlasma *>(pDestination) = *static_cast<const CPlasma *>(pSource); break;
+			case ENTTYPE_PICKUP: *static_cast<CPickup *>(pDestination) = *static_cast<const CPickup *>(pSource); break;
+			case ENTTYPE_CHARACTER: *static_cast<CCharacter *>(pDestination) = *static_cast<const CCharacter *>(pSource); break;
+			default: dbg_assert_failed("Unsupported simulation entity type: %d", Type);
+			}
+			pDestination->m_pGameWorld = this;
+			pDestination->m_pPrevTypeEntity = pPrevious;
+			pDestination->m_pNextTypeEntity = pNext;
+			pDestination->m_pParent = nullptr;
+			pDestination->m_pChild = nullptr;
+			if(Type == ENTTYPE_CHARACTER)
+				static_cast<CCharacter *>(pDestination)->SetCoreWorld(this);
+			pPrevious = pDestination;
+			pDestination = pNext;
+			pSource = pSource->m_pNextTypeEntity;
+		}
+	}
+	std::copy(apCharacters.begin(), apCharacters.end(), std::begin(m_apCharacters));
+	std::copy(apCores.begin(), apCores.end(), std::begin(m_Core.m_apCharacters));
+	// Preserve captured overlapping-door resolution instead of restamping it.
+	m_IsValidCopy = true;
+	return true;
+}
+
+bool CGameWorld::CopyWorldForSimulation(const CGameWorld &From, bool ForSnapshot)
+{
+	if(&From == this)
+		return m_pSimulationData != nullptr;
+	if(!From.m_pCollision || !From.m_pTuningList || !From.m_pMapBugs || From.m_pNextTraverseEntity)
+		return false;
+
+	// Validate the complete source before touching the destination. LIGHT,
+	// GUN and FLAG have enum slots but no client prediction implementation.
+	std::vector<const CCharacter *> vpCharacters;
+	for(int Type = 0; Type < NUM_ENTTYPES; ++Type)
+	{
+		for(const CEntity *pEntity = From.m_apFirstEntityTypes[Type]; pEntity; pEntity = pEntity->m_pNextTypeEntity)
+		{
+			if(!SimulationEntitySize(pEntity, Type))
+			{
+				dbg_msg("prediction", "simulation snapshot: unsupported populated entity type %d", Type);
+				return false;
+			}
+			if(Type == ENTTYPE_CHARACTER)
+				vpCharacters.push_back(static_cast<const CCharacter *>(pEntity));
+		}
+	}
+	for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+	{
+		bool CharacterFound = From.m_apCharacters[Id] == nullptr;
+		bool CoreFound = From.m_Core.m_apCharacters[Id] == nullptr;
+		for(const CCharacter *pCharacter : vpCharacters)
+		{
+			CharacterFound |= From.m_apCharacters[Id] == pCharacter;
+			CoreFound |= From.m_Core.m_apCharacters[Id] == &pCharacter->m_Core;
+		}
+		if(!CharacterFound || !CoreFound)
+		{
+			dbg_msg("prediction", "simulation snapshot: character slot %d refers outside the entity list", Id);
+			return false;
+		}
+	}
+
+	auto pData = std::make_unique<SSimulationData>(From.PredictionConfig());
+	if(!pData->m_Collision.CopyForSimulation(*From.m_pCollision))
+		return false;
+	// Workers keep writable tuning separate from the immutable model. A
+	// checkpoint reuses that model only if all current tuning values match it.
+	bool ReuseTuning = From.m_pSimulationData && From.m_pSimulationData->m_pSnapshotTuning;
+	if(ReuseTuning)
+	{
+		const auto &ModelTuning = *From.m_pSimulationData->m_pSnapshotTuning;
+		for(int Zone = 0; Zone < TuneZone::NUM && ReuseTuning; ++Zone)
+			ReuseTuning = std::equal(From.m_pTuningList[Zone].NetworkArray(),
+				From.m_pTuningList[Zone].NetworkArray() + CTuningParams::Num(), ModelTuning[Zone].NetworkArray());
+	}
+	if(ReuseTuning)
+		pData->m_pSnapshotTuning = From.m_pSimulationData->m_pSnapshotTuning;
+	else
+	{
+		pData->m_pSnapshotTuning = std::make_shared<SSimulationData::TTuning>();
+		std::copy_n(From.m_pTuningList, TuneZone::NUM, pData->m_pSnapshotTuning->begin());
+	}
+	pData->m_MapBugs = *From.m_pMapBugs;
+	if(From.m_Core.m_pPrng)
+		pData->m_Prng = *From.m_Core.m_pPrng;
+
+	// Entity destructors must still see the old collision/tuning/PRNG. Detach
+	// old prediction links before replacing any owned resources.
+	m_IsValidCopy = false;
+	OnModified();
+	if(m_pParent && m_pParent->m_pChild == this)
+		m_pParent->m_pChild = nullptr;
+	if(m_pChild && m_pChild->m_pParent == this)
+		m_pChild->m_pParent = nullptr;
+	m_pParent = nullptr;
+	m_pChild = nullptr;
+	Clear();
+	m_pNextTraverseEntity = nullptr;
+	if(!ForSnapshot)
+	{
+		// Repeated restores keep the worker's tuning allocation, but overwrite
+		// every value so branch-local tuning edits cannot survive a rollback.
+		if(m_pSimulationData && m_pSimulationData->m_pMutableTuning)
+		{
+			pData->m_pMutableTuning = std::move(m_pSimulationData->m_pMutableTuning);
+			*pData->m_pMutableTuning = *pData->m_pSnapshotTuning;
+		}
+		else
+			pData->m_pMutableTuning = std::make_unique<SSimulationData::TTuning>(*pData->m_pSnapshotTuning);
+	}
+	m_pSimulationData = std::move(pData);
+	m_pCollision = &m_pSimulationData->m_Collision;
+	m_pTuningList = ForSnapshot ? m_pSimulationData->m_pSnapshotTuning->data() : m_pSimulationData->m_pMutableTuning->data();
+	m_pMapBugs = &m_pSimulationData->m_MapBugs;
+	m_Core.m_pPrng = From.m_Core.m_pPrng ? &m_pSimulationData->m_Prng : nullptr;
+	m_GameTick = From.m_GameTick;
+	m_WorldConfig = From.m_WorldConfig;
+	m_Teams = From.m_Teams;
+	m_Core.m_vSwitchers = From.m_Core.m_vSwitchers;
+	m_PredictedEvents = From.m_PredictedEvents;
+	m_LocalClientId = From.m_LocalClientId;
+	std::fill(std::begin(m_apCharacters), std::end(m_apCharacters), nullptr);
+	std::fill(std::begin(m_Core.m_apCharacters), std::end(m_Core.m_apCharacters), nullptr);
+
+	std::vector<std::pair<const CCharacter *, CCharacter *>> vCharacterCopies;
+	vCharacterCopies.reserve(vpCharacters.size());
+	for(int Type = 0; Type < NUM_ENTTYPES; ++Type)
+	{
+		// Inserting backwards preserves the complete per-type tick order. Copy
+		// constructors only copy state; InsertEntity is called exactly once and
+		// rebinds character cores and their callbacks to this world.
+		const CEntity *pLast = From.m_apFirstEntityTypes[Type];
+		while(pLast && pLast->m_pNextTypeEntity)
+			pLast = pLast->m_pNextTypeEntity;
+		for(const CEntity *pEntity = pLast; pEntity; pEntity = pEntity->m_pPrevTypeEntity)
+		{
+			CEntity *pCopy = nullptr;
+			switch(Type)
+			{
+			case ENTTYPE_PROJECTILE: pCopy = new CProjectile(*static_cast<const CProjectile *>(pEntity)); break;
+			case ENTTYPE_LASER: pCopy = new CLaser(*static_cast<const CLaser *>(pEntity)); break;
+			case ENTTYPE_DOOR: pCopy = new CDoor(*static_cast<const CDoor *>(pEntity)); break;
+			case ENTTYPE_DRAGGER: pCopy = new CDragger(*static_cast<const CDragger *>(pEntity)); break;
+			case ENTTYPE_PLASMA: pCopy = new CPlasma(*static_cast<const CPlasma *>(pEntity)); break;
+			case ENTTYPE_PICKUP: pCopy = new CPickup(*static_cast<const CPickup *>(pEntity)); break;
+			case ENTTYPE_CHARACTER:
+				pCopy = new CCharacter(*static_cast<const CCharacter *>(pEntity));
+				vCharacterCopies.emplace_back(static_cast<const CCharacter *>(pEntity), static_cast<CCharacter *>(pCopy));
+				break;
+			default: dbg_assert_failed("Unsupported simulation entity type: %d", Type);
+			}
+			pCopy->m_pParent = nullptr;
+			pCopy->m_pChild = nullptr;
+			// InsertEntity rebinds character callbacks to the new character and
+			// this world. Keep branch-local antiping state transitions intact.
+			InsertEntity(pCopy);
+		}
+	}
+	// Preserve the actual lookup tables, including deliberately absent slots
+	// and any duplicate character ids, rather than inferring them from order.
+	std::fill(std::begin(m_apCharacters), std::end(m_apCharacters), nullptr);
+	std::fill(std::begin(m_Core.m_apCharacters), std::end(m_Core.m_apCharacters), nullptr);
+	for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+	{
+		for(const auto &Copy : vCharacterCopies)
+		{
+			if(From.m_apCharacters[Id] == Copy.first)
+				m_apCharacters[Id] = Copy.second;
+			if(From.m_Core.m_apCharacters[Id] == &Copy.first->m_Core)
+				m_Core.m_apCharacters[Id] = &Copy.second->m_Core;
+		}
+	}
+	// Do not rebuild doors here: overlapping door tiles already contain the
+	// exact captured resolution, which need not match a fresh map-order stamp.
+	m_IsValidCopy = true;
+	return true;
+}
+
+size_t CGameWorld::SimulationMemoryUsage(bool IncludeShared) const
+{
+	size_t Bytes = sizeof(*this) + m_Core.m_vSwitchers.capacity() * sizeof(SSwitchers) + m_PredictedEvents.capacity() * sizeof(CPredictedEvent);
+	if(m_pSimulationData)
+	{
+		Bytes += sizeof(*m_pSimulationData) + m_pSimulationData->m_Collision.SimulationMemoryUsage(IncludeShared) - sizeof(CCollision);
+		if(m_pSimulationData->m_pMutableTuning)
+			Bytes += sizeof(SSimulationData::TTuning);
+		if(IncludeShared)
+			Bytes += sizeof(SSimulationData::TTuning);
+	}
+	for(int Type = 0; Type < NUM_ENTTYPES; ++Type)
+	{
+		for(const CEntity *pEntity = m_apFirstEntityTypes[Type]; pEntity; pEntity = pEntity->m_pNextTypeEntity)
+		{
+			Bytes += SimulationEntitySize(pEntity, Type);
+			if(Type == ENTTYPE_CHARACTER)
+			{
+				const auto *pCharacter = static_cast<const CCharacter *>(pEntity);
+				// Container-node bookkeeping is a conservative portable estimate;
+				// object sizes and contiguous buffer capacities are exact.
+				constexpr size_t NodeBytes = (sizeof(int) + 5 * sizeof(void *) - 1) / sizeof(void *) * sizeof(void *);
+				Bytes += (pCharacter->m_Core.m_AttachedPlayers.size() + 1) * NodeBytes;
+			}
+		}
+	}
+	return Bytes;
+}
+
+size_t CGameWorld::SimulationMemoryUsageComparedTo(const CGameWorld &Model) const
+{
+	if(!m_pSimulationData || !Model.m_pSimulationData)
+		return SimulationMemoryUsage();
+	const auto &Data = *m_pSimulationData;
+	const auto &ModelData = *Model.m_pSimulationData;
+	size_t Bytes = SimulationMemoryUsage(false);
+	Bytes += Data.m_Collision.SimulationMemoryUsageComparedTo(ModelData.m_Collision) - Data.m_Collision.SimulationMemoryUsage(false);
+	// Tuning models are individually allocated with make_shared; equal owned
+	// pointers identify the same allocation, regardless of other checkpoints.
+	if(Data.m_pSnapshotTuning != ModelData.m_pSnapshotTuning)
+		Bytes += sizeof(SSimulationData::TTuning);
+	return Bytes;
 }
 
 CEntity *CGameWorld::FindMatch(int ObjId, int ObjType, const void *pObjData)
@@ -908,7 +1313,7 @@ bool CGameWorld::EmulateBug(int Bug) const
 
 void CGameWorld::CreatePredictedEvent(const CPredictedEvent &NewEvent)
 {
-	if(!g_Config.m_ClPredictEvents || !m_WorldConfig.m_PredictEvents)
+	if(!m_WorldConfig.m_PredictEvents || !PredictionConfig().m_ClPredictEvents)
 		return;
 
 	// prediction is ran multiple times per tick, check if event already exists
@@ -950,7 +1355,7 @@ bool CGameWorld::CheckPredictedEventHandled(const CPredictedEvent &CheckEvent)
 
 void CGameWorld::CreatePredictedSound(vec2 Pos, int SoundId, int Id)
 {
-	if(!g_Config.m_SndEnable)
+	if(!m_WorldConfig.m_PredictEvents || !PredictionConfig().m_SndEnable)
 		return;
 
 	CPredictedEvent Event(NETEVENTTYPE_SOUNDWORLD, Pos, Id, GameTick(), SoundId);

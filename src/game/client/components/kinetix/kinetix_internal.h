@@ -83,6 +83,10 @@ struct PfChunkResult
         int endJumped = 0;
         int endJumpedTotal = 0;
         vec2 endPos, endVel;
+        // Native RT replay metadata. Legacy and ordinary packages leave these empty.
+        std::vector<CBotNet::PfAState> states;
+        std::vector<int> freezes;
+        std::vector<int> hookTicks;
 };
 
 // =========================================================

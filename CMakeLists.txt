@@ -2568,6 +2568,7 @@ set(LIBS
 add_library(engine-gfx EXCLUDE_FROM_ALL OBJECT ${ENGINE_GFX})
 target_include_directories(engine-gfx PRIVATE ${PNG_INCLUDE_DIRS})
 add_library(engine-shared EXCLUDE_FROM_ALL OBJECT ${ENGINE_INTERFACE} ${ENGINE_SHARED} ${ENGINE_UUID_SHARED} ${BASE})
+target_compile_definitions(engine-shared PRIVATE "CLIENT_EXEC=\"${CLIENT_EXECUTABLE}\"")
 add_library(game-shared EXCLUDE_FROM_ALL OBJECT ${GAME_SHARED} ${GAME_GENERATED_SHARED})
 # game-shared compiles src/generated/data_types.h, so the Xcode generator needs
 # generate_content_types to be a dependency of it, not just of its consumers.
@@ -2794,6 +2795,11 @@ if(CLIENT)
     components/kinetix/pathfinder/pathfinder_astar.cpp
     components/kinetix/pathfinder/pathfinder_tab.cpp
     components/kinetix/pathfinder/pathfinder_tunnel.cpp
+    components/kinetix/rt_pathfinder/rt_pathfinder_controller.cpp
+    components/kinetix/rt_pathfinder/rt_pathfinder_incremental.cpp
+    components/kinetix/rt_pathfinder/rt_pathfinder_simulation.cpp
+    components/kinetix/rt_pathfinder/rt_pathfinder_simulation.h
+    components/kinetix/rt_pathfinder/rt_pathfinder_worker.cpp
     components/local_server.cpp
     components/local_server.h
     components/mapimages.cpp
@@ -3133,6 +3139,7 @@ if(CLIENT)
   set_property(TARGET game-client
       PROPERTY OUTPUT_NAME ${CLIENT_EXECUTABLE}
   )
+  target_compile_definitions(game-client PRIVATE "CLIENT_EXEC=\"${CLIENT_EXECUTABLE}\"")
   target_link_libraries(game-client ${LIBS_CLIENT})
 
   if(TARGET_OS STREQUAL "ios")

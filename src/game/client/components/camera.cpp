@@ -396,7 +396,7 @@ void CCamera::OnRender()
                         m_Center = GameClient()->m_LocalCharacterPos + m_aDyncamCurrentCameraOffset[g_Config.m_ClDummy];
         }
 
-	if(m_ForceFreeview && m_CamType == CAMTYPE_SPEC)
+	if(!RtFreeCam && m_ForceFreeview && m_CamType == CAMTYPE_SPEC)
 	{
 		GameClient()->m_Controls.m_aMouseInputType[g_Config.m_ClDummy] = CControls::EMouseInputType::AUTOMATED;
 		m_Center = GameClient()->m_Controls.m_aMousePos[g_Config.m_ClDummy] = m_ForceFreeviewPos;
@@ -448,12 +448,12 @@ void CCamera::OnRender()
                 m_CameraSmoothing = true;
         }
 
-        if(m_CameraSmoothing)
+        if(!RtFreeCam && m_CameraSmoothing)
                 m_Center = m_CameraSmoothingCenter;
 
         // TAS fake world: camera follows the fake tee while joined. In /spec the
         // anchor is skipped so the normal spectator/free camera takes over.
-        if(GameClient()->m_Tas.IsJoined() && !GameClient()->m_Tas.IsDead() &&
+        if(!RtFreeCam && GameClient()->m_Tas.IsJoined() && !GameClient()->m_Tas.IsDead() &&
                 !GameClient()->m_Tas.IsSpec() &&
                 !GameClient()->m_Snap.m_SpecInfo.m_Active)
         {

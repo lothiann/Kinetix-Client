@@ -420,11 +420,14 @@ void CClient::SendInput()
                 return;
 
         bool Force = false;
-        const bool KxBufferEnabled = g_Config.m_KxNetworkBuffer > 0;
 
         // Send input for the active connection (real player input)
         {
                 int Conn = g_Config.m_ClDummy;
+                const bool ExactTicks = GameClient()->RequiresExactInputTicks();
+                const bool KxBufferEnabled = g_Config.m_KxNetworkBuffer > 0 && !ExactTicks;
+                if(ExactTicks)
+                        m_KxInputBuffer[Conn].m_Size = 0;
                 int Size = GameClient()->OnSnapInput(m_aInputs[Conn][m_aCurrentInput[Conn]].m_aData, Conn, Force);
 
                 if(Size)
@@ -982,6 +985,7 @@ void CClient::DisconnectWithReason(const char *pReason)
         m_CurrentServerPingBasicToken = -1;
         m_CurrentServerPingToken = -1;
         mem_zero(&m_CurrentServerPingUuid, sizeof(m_CurrentServerPingUuid));
+        m_CurrentServerPing = -1;
         m_CurrentServerCurrentPingTime = -1;
         m_CurrentServerNextPingTime = -1;
 
@@ -1236,6 +1240,7 @@ void CClient::ServerInfoRequest()
 {
         m_CurrentServerInfo = {};
         m_CurrentServerInfoRequestTime = 0;
+        m_CurrentServerPing = -1;
 }
 
 void CClient::SetCurrentServerInfo(const CServerInfo &ServerInfo)
@@ -1937,12 +1942,13 @@ void CClient::ProcessServerInfo(int RawType, NETADDR *pFrom, const void *pData, 
                         {
                                 int LatencyMs = (time_get() - m_CurrentServerCurrentPingTime) * 1000 / time_freq();
                                 m_ServerBrowser.SetCurrentServerPing(ServerAddress(), LatencyMs);
+                                m_CurrentServerPing = LatencyMs;
                                 m_CurrentServerPingInfoType = SavedType;
                                 m_CurrentServerCurrentPingTime = -1;
 
                                 char aBuf[64];
                                 str_format(aBuf, sizeof(aBuf), "got pong from current server, latency=%dms", LatencyMs);
-                                m_pConsole->Print(IConsole::OUTPUT_LEVEL_STANDARD, "client", aBuf);
+                                m_pConsole->Print(IConsole::OUTPUT_LEVEL_DEBUG, "client", aBuf);
                         }
                 }
         }
@@ -2334,12 +2340,13 @@ void CClient::ProcessServerPacket(CNetChunk *pPacket, int Conn, bool Dummy)
                         {
                                 int LatencyMs = (time_get() - m_CurrentServerCurrentPingTime) * 1000 / time_freq();
                                 m_ServerBrowser.SetCurrentServerPing(ServerAddress(), LatencyMs);
+                                m_CurrentServerPing = LatencyMs;
                                 m_CurrentServerCurrentPingTime = -1;
 
 
                                 char aBuf[64];
                                 str_format(aBuf, sizeof(aBuf), "got pong from current server, latency=%dms", LatencyMs);
-                                m_pConsole->Print(IConsole::OUTPUT_LEVEL_STANDARD, "client", aBuf);
+                                m_pConsole->Print(IConsole::OUTPUT_LEVEL_DEBUG, "client", aBuf);
                         }
                 }
                 else if(Msg == NETMSG_CHECKSUM_REQUEST)
@@ -3465,24 +3472,32 @@ void CClient::Update()
                         {
                                 int64_t NowPing = time_get();
                                 int64_t Freq = time_freq();
-
-                                char aBuf[64];
-                                str_format(aBuf, sizeof(aBuf), "pinging current server%s", !m_ServerCapabilities.m_PingEx ? ", using fallback via server info" : "");
-                                m_pConsole->Print(IConsole::OUTPUT_LEVEL_ADDINFO, "client", aBuf);
-
-                                m_CurrentServerPingUuid = RandomUuid();
-                                if(!m_ServerCapabilities.m_PingEx)
+                                const bool PingTimedOut = m_CurrentServerCurrentPingTime >= 0 &&
+                                        NowPing - m_CurrentServerCurrentPingTime >= 3 * Freq;
+                                if(PingTimedOut)
+                                        m_CurrentServerPing = -1;
+                                // Keep one probe in flight so a delayed pong cannot be
+                                // mistaken for the RTT of a newer request.
+                                if(m_CurrentServerCurrentPingTime < 0 || PingTimedOut)
                                 {
-                                        m_ServerBrowser.RequestCurrentServerWithRandomToken(ServerAddress(), &m_CurrentServerPingBasicToken, &m_CurrentServerPingToken);
+                                        char aBuf[64];
+                                        str_format(aBuf, sizeof(aBuf), "pinging current server%s", !m_ServerCapabilities.m_PingEx ? ", using fallback via server info" : "");
+                                        m_pConsole->Print(IConsole::OUTPUT_LEVEL_DEBUG, "client", aBuf);
+
+                                        m_CurrentServerPingUuid = RandomUuid();
+                                        if(!m_ServerCapabilities.m_PingEx)
+                                        {
+                                                m_ServerBrowser.RequestCurrentServerWithRandomToken(ServerAddress(), &m_CurrentServerPingBasicToken, &m_CurrentServerPingToken);
+                                        }
+                                        else
+                                        {
+                                                CMsgPacker Msg(NETMSG_PINGEX, true);
+                                                Msg.AddRaw(&m_CurrentServerPingUuid, sizeof(m_CurrentServerPingUuid));
+                                                SendMsg(CONN_MAIN, &Msg, MSGFLAG_FLUSH);
+                                        }
+                                        m_CurrentServerCurrentPingTime = NowPing;
                                 }
-                                else
-                                {
-                                        CMsgPacker Msg(NETMSG_PINGEX, true);
-                                        Msg.AddRaw(&m_CurrentServerPingUuid, sizeof(m_CurrentServerPingUuid));
-                                        SendMsg(CONN_MAIN, &Msg, MSGFLAG_FLUSH);
-                                }
-                                m_CurrentServerCurrentPingTime = NowPing;
-                                m_CurrentServerNextPingTime = NowPing + 600 * Freq; // ping every 10 minutes
+                                m_CurrentServerNextPingTime = NowPing + Freq; // refresh RTT once per second
                         }
                 }
 

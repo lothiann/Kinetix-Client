@@ -24,6 +24,9 @@
 #endif
 #include <engine/gfx/image_manipulation.h>
 
+#include <algorithm>
+#include <array>
+
 #if defined(CONF_PLATFORM_EMSCRIPTEN)
 // WebGL2 defines the type of a buffer at the first bind to a buffer target
 // this is different to GLES 3 (https://www.khronos.org/registry/webgl/specs/latest/2.0/#5.1)
@@ -1134,6 +1137,27 @@ void CCommandProcessorFragment_OpenGL3_3::Cmd_RenderTileLayer(const CCommandBuff
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_QuadDrawIndexBufferId);
 		BufferContainer.m_LastIndexBufferBound = m_QuadDrawIndexBufferId;
 	}
+#if !defined(BACKEND_AS_OPENGL_ES) && !defined(CONF_PLATFORM_EMSCRIPTEN)
+	if(g_Config.m_GfxOptimizeTileDrawCalls && pCommand->m_IndicesDrawNum > 1)
+	{
+		// Avoid a per-layer heap allocation while batching larger visible ranges.
+		constexpr size_t MAX_MULTI_DRAWS = 64;
+		std::array<GLsizei, MAX_MULTI_DRAWS> aDrawCounts{};
+		std::array<const void *, MAX_MULTI_DRAWS> aIndices{};
+		for(int Start = 0; Start < pCommand->m_IndicesDrawNum;)
+		{
+			const int BatchCount = std::min<int>(pCommand->m_IndicesDrawNum - Start, MAX_MULTI_DRAWS);
+			for(int i = 0; i < BatchCount; ++i)
+			{
+				aDrawCounts[i] = static_cast<GLsizei>(pCommand->m_pDrawCount[Start + i]);
+				aIndices[i] = pCommand->m_pIndicesOffsets[Start + i];
+			}
+			glMultiDrawElements(GL_TRIANGLES, aDrawCounts.data(), GL_UNSIGNED_INT, aIndices.data(), BatchCount);
+			Start += BatchCount;
+		}
+		return;
+	}
+#endif
 	for(int i = 0; i < pCommand->m_IndicesDrawNum; ++i)
 	{
 		glDrawElements(GL_TRIANGLES, pCommand->m_pDrawCount[i], GL_UNSIGNED_INT, pCommand->m_pIndicesOffsets[i]);

@@ -654,6 +654,7 @@ public:
 	void OnActivateEditor() override;
 	void OnDummySwap() override;
 	int OnSnapInput(int *pData, int Conn, bool Force) override;
+	bool RequiresExactInputTicks() const override;
 
 	// v1.56.246: Auto Fly Predict — full one-tick physics prediction of two
 	// tees' positions. Copies the prediction world, advances it exactly one

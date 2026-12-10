@@ -290,6 +290,8 @@ public:
 
 	// server info
 	virtual const class CServerInfo &ServerInfo() const = 0;
+	// Most recent current-server round-trip time in milliseconds, or -1 before a pong.
+	virtual int CurrentServerPing() const = 0;
 	virtual bool ServerCapAnyPlayerFlag() const = 0;
 
         virtual int GetPredictionTime() = 0;
@@ -443,6 +445,7 @@ public:
         virtual void OnWindowResize() = 0;
 
         virtual int OnSnapInput(int *pData, int Conn, bool Force) = 0;
+        virtual bool RequiresExactInputTicks() const { return false; }
         virtual void OnDummySwap() = 0;
         virtual void SendDummyInfo(bool Start, int Dummy = 1) = 0;
 

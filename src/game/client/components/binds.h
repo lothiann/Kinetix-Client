@@ -8,6 +8,7 @@
 
 #include <game/client/component.h>
 
+#include <cstdint>
 #include <vector>
 
 class IConfigManager;
@@ -75,6 +76,9 @@ public:
 	void Bind(int KeyId, const char *pStr, bool FreeOnly = false, int ModifierCombination = KeyModifier::NONE);
 	void SetDefaults();
 	void UnbindAll();
+	// Incremented whenever the bind table changes. Consumers that display bind
+	// names can use this to avoid rescanning the complete table every frame.
+	uint64_t GetGeneration() const { return m_BindGeneration; }
 	const char *Get(int KeyId, int ModifierCombination) const;
 	const char *Get(const CBindSlot &BindSlot) const;
 	void GetKey(const char *pBindStr, char *pBuf, size_t BufSize) const;
@@ -102,6 +106,7 @@ private:
 	bool m_aEdgeKeys[KEY_LAST] = {};
 	double m_aEdgePressTime[KEY_LAST] = {};
 	char m_aEdgeButtonsCache[256] = {};
+	uint64_t m_BindGeneration = 0;
 	void UpdateEdgeKeys();
 };
 #endif

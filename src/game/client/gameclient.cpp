@@ -821,6 +821,12 @@ bool CGameClient::DummyHammerCanHit(int DummyD, int ActiveD, vec2 *pAim)
         return true;
 }
 
+bool CGameClient::RequiresExactInputTicks() const
+{
+        return m_BotNet.m_RtPfState == 1 && m_BotNet.m_RtPfLocalID == m_Snap.m_LocalClientId &&
+               !m_Snap.m_SpecInfo.m_Active && !m_Tas.IsJoined() && !m_Tas.IsRealPlaying();
+}
+
 int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
 {
         // The sandbox samples physical controls itself; do not run the network
@@ -1460,9 +1466,43 @@ void CGameClient::OnRender()
 
         UpdateSpectatorCursor();
 
-        // render all systems
+        // Render Test measures CPU-side component work, grouped by the kind
+        // of work rather than GPU execution time.
+        const bool MeasureRender = m_ClickGui.RenderTestRunning();
         for(auto &pComponent : m_vpAll)
+        {
+                if(!MeasureRender)
+                {
+                        pComponent->OnRender();
+                        continue;
+                }
+                const auto RenderStart = time_get_nanoseconds();
                 pComponent->OnRender();
+                const char *pCategory = "Other";
+                if(pComponent == &m_Background || pComponent == &m_MapLayersBackground ||
+                        pComponent == &m_MapLayersForeground || pComponent == &m_MapImages || pComponent == &m_MapSounds)
+                        pCategory = "Map";
+                else if(pComponent == &m_BotNet || pComponent == &m_Tas || pComponent == &m_AimBot ||
+                        pComponent == &m_AvoidFreeze || pComponent == &m_Esp || pComponent == &m_Trajectory ||
+                        pComponent == &m_KinetixLines)
+                        pCategory = "Kinetix";
+                else if(pComponent == &m_Items || pComponent == &m_Players || pComponent == &m_Ghost ||
+                        pComponent == &m_Particles || pComponent == &m_Particles.m_RenderTrail ||
+                        pComponent == &m_Particles.m_RenderTrailExtra || pComponent == &m_Particles.m_RenderExplosions ||
+                        pComponent == &m_Particles.m_RenderExtra || pComponent == &m_Particles.m_RenderGeneral)
+                        pCategory = "World";
+                else if(pComponent == &m_Hud || pComponent == &m_NamePlates || pComponent == &m_FreezeBars ||
+                        pComponent == &m_DamageInd || pComponent == &m_Spectator || pComponent == &m_Emoticon ||
+                        pComponent == &m_InfoMessages || pComponent == &m_Broadcast || pComponent == &m_ImportantAlert ||
+                        pComponent == &m_DebugHud || pComponent == &m_TouchControls)
+                        pCategory = "HUD";
+                else if(pComponent == &m_Menus || pComponent == &m_ClickGui || pComponent == &m_GameConsole ||
+                        pComponent == &m_KeyBinder || pComponent == &m_Scoreboard || pComponent == &m_Statboard ||
+                        pComponent == &m_Motd || pComponent == &m_CodeExec || pComponent == &m_Agent)
+                        pCategory = "Interface";
+                m_ClickGui.RecordRenderUsage(pCategory, (time_get_nanoseconds() - RenderStart).count());
+        }
+        m_ClickGui.RecordRenderFrame(Client()->RenderFrameTime());
         Ui()->OnRenderTooltip();
 
         // clear all events/input for this frame
@@ -3381,6 +3421,14 @@ void CGameClient::ApplyPreInputs(int Tick, bool Direct, CGameWorld &GameWorld)
 
 void CGameClient::OnPredict()
 {
+        const bool MeasurePrediction = m_ClickGui.PerformanceTestRunning();
+        const auto PredictionStart = MeasurePrediction ? time_get_nanoseconds() : std::chrono::nanoseconds::zero();
+        auto RecordPrediction = [&]() {
+                if(MeasurePrediction)
+                        m_ClickGui.RecordPredictionMeasurement((time_get_nanoseconds() - PredictionStart).count());
+        };
+        int64_t PredictionStageStartNs = MeasurePrediction ? time_get_nanoseconds().count() : 0;
+
         // store the previous values so we can detect prediction errors
         CCharacterCore BeforePrevChar = m_PredictedPrevChar;
         CCharacterCore BeforeChar = m_PredictedChar;
@@ -3403,7 +3451,10 @@ void CGameClient::OnPredict()
         // Needs a solution that does NOT touch OnPredict / CEntity lifetime.
         // we can't predict without our own id or own character
         if(m_Snap.m_LocalClientId == -1 || !m_Snap.m_aCharacters[m_Snap.m_LocalClientId].m_Active)
+        {
+                RecordPrediction();
                 return;
+        }
 
         // don't predict anything if we are paused
         if(m_Snap.m_pGameInfoObj && m_Snap.m_pGameInfoObj->m_GameStateFlags & GAMESTATEFLAG_PAUSED)
@@ -3418,6 +3469,7 @@ void CGameClient::OnPredict()
                         m_PredictedPrevChar.Read(m_Snap.m_pLocalPrevCharacter);
                         m_PredictedPrevChar.m_ActiveWeapon = m_Snap.m_pLocalPrevCharacter->m_Weapon;
                 }
+                RecordPrediction();
                 return;
         }
 
@@ -3454,7 +3506,18 @@ void CGameClient::OnPredict()
 
         CCharacter *pLocalChar = m_PredictedWorld.GetCharacterById(m_Snap.m_LocalClientId);
         if(!pLocalChar)
+        {
+                if(MeasurePrediction)
+                        m_ClickGui.RecordPredictionUsage("World Setup", (time_get_nanoseconds().count() - PredictionStageStartNs));
+                RecordPrediction();
                 return;
+        }
+        if(MeasurePrediction)
+        {
+                const int64_t Now = time_get_nanoseconds().count();
+                m_ClickGui.RecordPredictionUsage("World Setup", Now - PredictionStageStartNs);
+                PredictionStageStartNs = Now;
+        }
 
         // Collect all dummy characters for prediction
         // When on a non-zero dummy, also include D=0 (main player) as a predicted dummy
@@ -3479,7 +3542,7 @@ void CGameClient::OnPredict()
         // Fast Input: predict one extra tick so the locally prepared input
         // reaches the screen a tick earlier. The extra tick consumes the input
         // SnapInput built ahead of prediction (see CBotNet::UpdateFastInput).
-        const bool FastInput = g_Config.m_KxFastInput != 0;
+        const bool FastInput = g_Config.m_KxFastInput != 0 && !RequiresExactInputTicks();
         const int EndTick = Client()->PredGameTick(g_Config.m_ClDummy) + (FastInput ? 1 : 0);
         int PredictionTick = FastInput ? Client()->PredGameTick(g_Config.m_ClDummy) + (g_Config.m_KxFastInputOthers ? 1 : 0) : Client()->GetPredictionTick();
         // predict
@@ -3579,6 +3642,14 @@ void CGameClient::OnPredict()
                 for(int i = 0; i < NumEntries; i++)
                         aEntries[i].m_pChar->OnDirectInput(aEntries[i].m_pInput);
 
+                if(MeasurePrediction)
+                {
+                        const int64_t Now = time_get_nanoseconds().count();
+                        m_ClickGui.RecordPredictionUsage("Input Preparation", Now - PredictionStageStartNs);
+                        PredictionStageStartNs = Now;
+                }
+
+                const int64_t TickInputStartNs = MeasurePrediction ? time_get_nanoseconds().count() : 0;
                 ApplyPreInputs(Tick, true, m_PredictedWorld);
 
                 m_PredictedWorld.m_GameTick = Tick;
@@ -3587,8 +3658,13 @@ void CGameClient::OnPredict()
                         aEntries[i].m_pChar->OnPredictedInput(aEntries[i].m_pInput);
 
                 ApplyPreInputs(Tick, false, m_PredictedWorld);
+                if(MeasurePrediction)
+                        m_ClickGui.RecordPredictionUsage("Tick Input", time_get_nanoseconds().count() - TickInputStartNs);
 
+                const int64_t TickStartNs = MeasurePrediction ? time_get_nanoseconds().count() : 0;
                 m_PredictedWorld.Tick();
+                if(MeasurePrediction)
+                        m_ClickGui.RecordPredictionUsage("World Tick", time_get_nanoseconds().count() - TickStartNs);
 
                 // fetch the current characters
                 if(Tick == PredictionTick)
@@ -3668,6 +3744,8 @@ void CGameClient::OnPredict()
 
                 HandlePredictedEvents(Tick);
         }
+
+        const int64_t FinalizeStartNs = MeasurePrediction ? time_get_nanoseconds().count() : 0;
 
         // detect mispredictions of other players and make corrections smoother when possible
         if(g_Config.m_ClAntiPingSmooth && Predict() && AntiPingPlayers() && m_NewTick && m_PredictedTick >= MIN_TICK && absolute(m_PredictedTick - Client()->PredGameTick(g_Config.m_ClDummy)) <= 1 && absolute(Client()->GameTick(g_Config.m_ClDummy) - Client()->PrevGameTick(g_Config.m_ClDummy)) <= 2)
@@ -3767,6 +3845,11 @@ void CGameClient::OnPredict()
 
         if(m_NewPredictedTick)
                 m_Ghost.OnNewPredictedSnapshot();
+        if(MeasurePrediction)
+                m_ClickGui.RecordPredictionUsage("Prediction Finalization", time_get_nanoseconds().count() - FinalizeStartNs);
+        RecordPrediction();
+        if(m_BotNet.m_RtPfState == 1)
+                m_BotNet.UpdateRtPathfinder(true);
 }
 
 void CGameClient::OnActivateEditor()

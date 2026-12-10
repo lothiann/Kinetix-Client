@@ -152,6 +152,7 @@ public:
 			m_Input.m_TargetY = m_LatestInput.m_TargetY = -1;
 		}
 	}
+	const CNetObj_PlayerInput &GetCurrentInput() const { return m_Input; }
 	int GetJumped() const { return m_Core.m_Jumped; }
 	int GetAttackTick() const { return m_AttackTick; }
 	void SetAttackTick(int AttackTick) { m_AttackTick = AttackTick; }

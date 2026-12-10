@@ -21,6 +21,7 @@ class CAvoidFreeze : public CComponent
 public:
 	struct SBlatantSettings
 	{
+		int m_Mode = 0;
 		bool m_AvoidFreeze = true;
 		bool m_AvoidTeleport = false;
 		bool m_AvoidDeath = false;
@@ -31,10 +32,6 @@ public:
 		int m_AfkProtectionMs = 0;
 		int m_CheckTicks = 26;
 		int m_KickTicks = 26;
-		bool m_Hook = true;
-		bool m_Fire = false;
-		bool m_Direction = true;
-		bool m_Jump = false;
 		bool m_Aim = false;
 		int m_Angles = 5;
 		int m_Fov = 90;
@@ -63,7 +60,7 @@ private:
 		CWorld &operator=(const CWorld &Other) = delete;
 
 		bool Valid() const { return m_pLocal != nullptr; }
-		void CopyFrom(const CGameWorld &Source, int LocalId, CGameClient *pGame, bool PredictPlayers);
+		void CopyFrom(const CGameWorld &Source, int LocalId, CGameClient *pGame, bool PredictPlayers, bool Ultra);
 		void Tick(const CNetObj_PlayerInput &Input);
 		bool Frozen() const;
 		bool OnUnfreezeTile() const;
@@ -71,17 +68,15 @@ private:
 		float HookLength() const;
 		std::optional<vec2> HookPoint(vec2 Aim) const;
 		// Parallel greedy search is only safe without shared-collision writers:
-		// laser bounces temporarily patch the collision grid, so an existing
-		// laser and a local shot that could spawn a new one both forbid
-		// concurrency. Remote characters never receive OnDirectInput in the
-		// speculative world, so their m_NumInputs stays 0 and FireWeapon()
-		// returns before spawning anything — only the local tee can fire.
+		// laser bounces temporarily patch the collision grid. Base has no
+		// synthetic remote inputs; Ultra does, so it always runs serially.
 		bool ParallelSearchSafe(int NumInputs, bool LocalFires);
 		IEngine *JobEngine() const { return m_pJobEngine; }
 
 		bool m_AvoidFreeze = true;
 		bool m_AvoidTeleport = false;
 		bool m_AvoidDeath = false;
+		bool m_Ultra = false;
 
 	private:
 		CGameWorld m_World;

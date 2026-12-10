@@ -6,6 +6,13 @@
 class CPrng
 {
 public:
+	struct SState
+	{
+		uint64_t m_State = 0;
+		uint64_t m_Increment = 0;
+		bool m_Seeded = false;
+	};
+
 	// Creates an unseeded instance.
 	CPrng();
 
@@ -16,6 +23,8 @@ public:
 	// sequence obtained by calling `RandomBits()` repeatedly is guaranteed
 	// to be the same for the same seed.
 	void Seed(uint64_t aSeed[2]);
+	SState SaveState() const;
+	void LoadState(const SState &State);
 
 	// Generates 32 random bits. `Seed()` must be called before calling
 	// this function.

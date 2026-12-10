@@ -114,24 +114,11 @@ float CPlayers::GetPlayerTargetAngle(
                 if(GameClient()->m_Tas.FakeAimOffset(&TasAim) && TasAim != vec2(0.0f, 0.0f))
                         return angle(TasAim);
         }
-        bool IsDummyId = false;
-        int MatchingDummy = -1;
-        if(GameClient()->PredictDummy())
-        {
-                for(int D = 0; D < MAX_DUMMIES; D++)
-                {
-                        if(D == g_Config.m_ClDummy)
-                                continue;
-                        if(D != 0 && !GameClient()->Client()->DummyConnected(D))
-                                continue;
-                        if(GameClient()->m_aLocalIds[D] == ClientId)
-                        {
-                                IsDummyId = true;
-                                MatchingDummy = D;
-                                break;
-                        }
-                }
-        }
+        const int MatchingDummy = m_DummyRenderLookupReady && m_PredictDummyForRender &&
+                                                  ClientId >= 0 && ClientId < MAX_CLIENTS
+                                        ? m_aOtherDummySlotByClientId[ClientId]
+                                        : -1;
+        const bool IsDummyId = MatchingDummy >= 0;
         if(IsDummyId)
         {
                 // Auto Fly: before the first hit of a cl_dummy_hammer session the
@@ -152,22 +139,9 @@ float CPlayers::GetPlayerTargetAngle(
                 return angle(vec2(Input.m_TargetX, Input.m_TargetY));
         }
 
-        bool IsDummyCopyId = false;
-        if(GameClient()->PredictDummy() && g_Config.m_ClDummyCopyMoves)
-        {
-                for(int D = 0; D < MAX_DUMMIES; D++)
-                {
-                        if(D == g_Config.m_ClDummy)
-                                continue;
-                        if(D != 0 && !GameClient()->Client()->DummyConnected(D))
-                                continue;
-                        if(GameClient()->m_aLocalIds[D] == ClientId)
-                        {
-                                IsDummyCopyId = true;
-                                break;
-                        }
-                }
-        }
+        const bool IsDummyCopyId = m_DummyRenderLookupReady && m_PredictDummyForRender &&
+                                   g_Config.m_ClDummyCopyMoves && ClientId >= 0 &&
+                                   ClientId < MAX_CLIENTS && m_aOtherDummySlotByClientId[ClientId] >= 0;
         if((GameClient()->m_Snap.m_LocalClientId == ClientId || IsDummyCopyId) &&
                 !GameClient()->m_Snap.m_SpecInfo.m_Active && Client()->State() != IClient::STATE_DEMOPLAYBACK)
         {
@@ -262,64 +236,28 @@ void CPlayers::RenderHookCollLine(
         bool Aim = (Player.m_PlayerFlags & PLAYERFLAG_AIM);
         if(!Client()->ServerCapAnyPlayerFlag())
         {
-                for(int i = 0; i < MAX_DUMMIES; i++)
-                {
-                        if(ClientId == GameClient()->m_aLocalIds[i])
-                        {
-                                Aim = GameClient()->m_Controls.m_aShowHookColl[i];
-                                break;
-                        }
-                }
+                const int Dummy = m_DummyRenderLookupReady && ClientId >= 0 && ClientId < MAX_CLIENTS
+                                          ? m_aLocalDummySlotByClientId[ClientId]
+                                          : -1;
+                if(Dummy >= 0)
+                        Aim = GameClient()->m_Controls.m_aShowHookColl[Dummy];
         }
 
-        {
-                bool IsDummyCopyClientId = false;
-                if(GameClient()->PredictDummy() && g_Config.m_ClDummyCopyMoves)
-                {
-                        for(int D = 0; D < MAX_DUMMIES; D++)
-                        {
-                                if(D == g_Config.m_ClDummy)
-                                        continue;
-                                if(D != 0 && !GameClient()->Client()->DummyConnected(D))
-                                        continue;
-                                if(GameClient()->m_aLocalIds[D] == ClientId)
-                                {
-                                        IsDummyCopyClientId = true;
-                                        break;
-                                }
-                        }
-                }
-                if(IsDummyCopyClientId)
-                        Aim = false; // don't use unpredicted with copy moves
-        }
+        const bool IsDummyCopyClientId = g_Config.m_ClDummyCopyMoves && m_DummyRenderLookupReady &&
+                                         m_PredictDummyForRender && ClientId >= 0 &&
+                                         ClientId < MAX_CLIENTS && m_aOtherDummySlotByClientId[ClientId] >= 0;
+        if(IsDummyCopyClientId)
+                Aim = false; // don't use unpredicted with copy moves
 
         bool AlwaysRenderHookColl = (Local ? g_Config.m_ClShowHookCollOwn : g_Config.m_ClShowHookCollOther) == 2;
         bool RenderHookCollPlayer = Aim && (Local ? g_Config.m_ClShowHookCollOwn : g_Config.m_ClShowHookCollOther) > 0;
         if(Local && Client()->State() != IClient::STATE_DEMOPLAYBACK)
                 RenderHookCollPlayer = GameClient()->m_Controls.m_aShowHookColl[g_Config.m_ClDummy] && g_Config.m_ClShowHookCollOwn > 0;
 
+        if(IsDummyCopyClientId && GameClient()->m_Controls.m_aShowHookColl[g_Config.m_ClDummy] &&
+                Client()->State() != IClient::STATE_DEMOPLAYBACK)
         {
-                bool IsDummyCopyClientId2 = false;
-                if(GameClient()->PredictDummy() && g_Config.m_ClDummyCopyMoves)
-                {
-                        for(int D = 0; D < MAX_DUMMIES; D++)
-                        {
-                                if(D == g_Config.m_ClDummy)
-                                        continue;
-                                if(D != 0 && !GameClient()->Client()->DummyConnected(D))
-                                        continue;
-                                if(GameClient()->m_aLocalIds[D] == ClientId)
-                                {
-                                        IsDummyCopyClientId2 = true;
-                                        break;
-                                }
-                        }
-                }
-                if(IsDummyCopyClientId2 && GameClient()->m_Controls.m_aShowHookColl[g_Config.m_ClDummy] &&
-                        Client()->State() != IClient::STATE_DEMOPLAYBACK)
-                {
-                        RenderHookCollPlayer = g_Config.m_ClShowHookCollOther > 0;
-                }
+                RenderHookCollPlayer = g_Config.m_ClShowHookCollOther > 0;
         }
 
         if(!AlwaysRenderHookColl && !RenderHookCollPlayer)
@@ -1136,6 +1074,38 @@ inline bool CPlayers::IsPlayerInfoAvailable(int ClientId) const
 
 void CPlayers::OnRender()
 {
+        // Resolve local client IDs once per frame. The old per-player scans did
+        // up to MAX_CLIENTS * MAX_DUMMIES checks, even when no dummies were active.
+        for(int ClientId = 0; ClientId < MAX_CLIENTS; ++ClientId)
+        {
+                m_aLocalDummySlotByClientId[ClientId] = -1;
+                m_aOtherDummySlotByClientId[ClientId] = -1;
+                m_aConnectedLocalClient[ClientId] = false;
+        }
+        m_PredictDummyForRender = false;
+        m_DummyRenderLookupReady = false;
+
+        const bool CanPredictDummy = g_Config.m_ClPredictDummy && GameClient()->m_Snap.m_LocalClientId >= 0;
+        for(int D = 0; D < MAX_DUMMIES; ++D)
+        {
+                const int LocalId = GameClient()->m_aLocalIds[D];
+                if(LocalId >= 0 && LocalId < MAX_CLIENTS && m_aLocalDummySlotByClientId[LocalId] < 0)
+                        m_aLocalDummySlotByClientId[LocalId] = D;
+
+                if(LocalId < 0 || LocalId >= MAX_CLIENTS || (D != 0 && !Client()->DummyConnected(D)))
+                        continue;
+
+                m_aConnectedLocalClient[LocalId] = true;
+                if(!CanPredictDummy || D == g_Config.m_ClDummy)
+                        continue;
+
+                if(m_aOtherDummySlotByClientId[LocalId] < 0)
+                        m_aOtherDummySlotByClientId[LocalId] = D;
+                if(!GameClient()->m_aClients[LocalId].m_Paused)
+                        m_PredictDummyForRender = true;
+        }
+        m_DummyRenderLookupReady = true;
+
         if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
                 return;
 
@@ -1148,20 +1118,28 @@ void CPlayers::OnRender()
         const bool IsTeamPlay = GameClient()->IsTeamPlay();
         for(int i = 0; i < MAX_CLIENTS; ++i)
         {
-                aRenderInfo[i] = GameClient()->m_aClients[i].m_RenderInfo;
+                const CTeeRenderInfo &SourceRenderInfo = GameClient()->m_aClients[i].m_RenderInfo;
+                CTeeRenderInfo &RenderInfo = aRenderInfo[i];
+                // CTeeRenderInfo has per-dummy sixup render data. Copying the
+                // whole object here copies all MAX_DUMMIES slots for every
+                // client every frame, but rendering below only reads the
+                // currently selected dummy's slot.
+                RenderInfo.m_OriginalRenderSkin = SourceRenderInfo.m_OriginalRenderSkin;
+                RenderInfo.m_ColorableRenderSkin = SourceRenderInfo.m_ColorableRenderSkin;
+                RenderInfo.m_SkinMetrics = SourceRenderInfo.m_SkinMetrics;
+                RenderInfo.m_CustomColoredSkin = SourceRenderInfo.m_CustomColoredSkin;
+                RenderInfo.m_BloodColor = SourceRenderInfo.m_BloodColor;
+                RenderInfo.m_ColorBody = SourceRenderInfo.m_ColorBody;
+                RenderInfo.m_ColorFeet = SourceRenderInfo.m_ColorFeet;
+                RenderInfo.m_Size = SourceRenderInfo.m_Size;
+                RenderInfo.m_GotAirJump = SourceRenderInfo.m_GotAirJump;
+                RenderInfo.m_FeetFlipped = SourceRenderInfo.m_FeetFlipped;
+                RenderInfo.m_aSixup[g_Config.m_ClDummy] = SourceRenderInfo.m_aSixup[g_Config.m_ClDummy];
                 aRenderInfo[i].m_TeeRenderFlags = 0;
 
                 // predict freeze skin only for local players
                 bool Frozen = false;
-                bool IsLocalPlayer = false;
-                for(int D = 0; D < MAX_DUMMIES; D++)
-                {
-                        if((D == 0 || Client()->DummyConnected(D)) && i == GameClient()->m_aLocalIds[D])
-                        {
-                                IsLocalPlayer = true;
-                                break;
-                        }
-                }
+                const bool IsLocalPlayer = m_aConnectedLocalClient[i];
                 if(IsLocalPlayer)
                 {
                         if(GameClient()->m_aClients[i].m_Predicted.m_FreezeEnd != 0)

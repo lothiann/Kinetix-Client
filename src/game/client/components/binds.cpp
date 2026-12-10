@@ -70,6 +70,7 @@ void CBinds::Bind(int KeyId, const char *pStr, bool FreeOnly, int ModifierCombin
 		str_copy(m_aapKeyBindings[ModifierCombination][KeyId], pStr, Size);
 		log_info_color(BIND_PRINT_COLOR, "binds", "bound %s = %s", aBindName, m_aapKeyBindings[ModifierCombination][KeyId]);
 	}
+	++m_BindGeneration;
 }
 
 int CBinds::GetModifierMask(IInput *pInput)
@@ -326,6 +327,7 @@ void CBinds::UnbindAll()
 			pKeyBinding = nullptr;
 		}
 	}
+	++m_BindGeneration;
 }
 
 const char *CBinds::Get(int KeyId, int ModifierCombination) const

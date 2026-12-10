@@ -7,12 +7,14 @@
 #include <game/teamscore.h>
 
 #include <list>
+#include <memory>
 #include <vector>
 
 class CCollision;
 class CCharacter;
 class CEntity;
 class CMapBugs;
+class CRtPfSimulationSnapshot;
 
 class CGameWorld
 {
@@ -38,6 +40,24 @@ public:
 	CGameWorld();
 	~CGameWorld();
 	void Init(CCollision *pCollision, CTuningParams *pTuningList, const CMapBugs *pMapBugs);
+
+	struct SPredictionConfig
+	{
+		int m_SvDeepfly = 0;
+		int m_SvFreezeDelay = 0;
+		int m_SvHit = 0;
+		int m_SvDraggerRange = 0;
+		int m_ClAntiPingPlayers = 0;
+		int m_ClPredictEvents = 0;
+		int m_SndEnable = 0;
+
+		bool operator==(const SPredictionConfig &) const = default;
+	};
+
+	// Reads global settings; call on the main thread.
+	static SPredictionConfig CapturePredictionConfig();
+	// Ordinary worlds read current settings; simulation worlds return their capture.
+	SPredictionConfig PredictionConfig() const;
 
 	CEntity *FindFirst(int Type);
 	CEntity *FindLast(int Type);
@@ -111,6 +131,20 @@ public:
 	void NetObjEnd();
 	void CopyWorld(CGameWorld *pFrom);
 	void CopyWorldIsolated(const CGameWorld *pFrom);
+	// Independent, runnable branch with owned collision, tuning, map bugs and
+	// PRNG. Includes doors; fails before changing the destination if any
+	// populated entity type cannot be copied. Capture only between world ticks.
+	// Ordinary sources capture global settings on the main thread; simulation
+	// sources preserve their settings and can be copied by the worker.
+	bool CopyWorldForSimulation(const CGameWorld &From);
+	// Same runnable, independent result as CopyWorldForSimulation. Reuses this
+	// world's allocations when both simulation worlds have matching entity
+	// types/counts and captured settings, otherwise performs the full copy.
+	// Both worlds must be between ticks; false leaves the destination unchanged.
+	bool RestoreWorldForSimulation(const CGameWorld &From);
+	size_t SimulationMemoryUsage(bool IncludeShared = true) const;
+	// Private bytes plus shared allocations not retained by the epoch model.
+	size_t SimulationMemoryUsageComparedTo(const CGameWorld &Model) const;
 	CEntity *FindMatch(int ObjId, int ObjType, const void *pObjData);
 	void Clear();
 
@@ -155,6 +189,13 @@ public:
 	void CreatePredictedDamageIndEvent(vec2 Pos, float Angle, int Amount, int Id = -1);
 
 private:
+	friend class CRtPfSimulationSnapshot;
+	// Snapshot worlds are private to CRtPfSimulationSnapshot and never ticked:
+	// their immutable tuning can be shared with the epoch's other checkpoints.
+	bool CopyWorldForSimulation(const CGameWorld &From, bool ForSnapshot);
+	struct SSimulationData;
+	std::unique_ptr<SSimulationData> m_pSimulationData;
+
 	void RemoveEntities();
 
 	CEntity *m_pNextTraverseEntity = nullptr;

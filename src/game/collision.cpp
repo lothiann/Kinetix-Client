@@ -15,6 +15,77 @@
 #include <game/mapitems.h>
 
 #include <cmath>
+#include <limits>
+#include <utility>
+
+namespace
+{
+	template<typename T>
+	std::shared_ptr<std::vector<T>> CopySimulationLayer(const T *pTiles, size_t Count)
+	{
+		return pTiles ? std::make_shared<std::vector<T>>(pTiles, pTiles + Count) : nullptr;
+	}
+
+	template<typename T>
+	void WriteSimulationLayer(std::shared_ptr<std::vector<T>> &pLayer, T *&pTiles, size_t Count)
+	{
+		if(!pLayer)
+			pLayer = std::make_shared<std::vector<T>>(Count);
+		else if(pLayer.use_count() != 1)
+			pLayer = std::make_shared<std::vector<T>>(*pLayer);
+		pTiles = pLayer->data();
+	}
+
+	template<typename T>
+	size_t SimulationLayerMemory(const std::shared_ptr<std::vector<T>> &pLayer)
+	{
+		return pLayer ? sizeof(*pLayer) + pLayer->capacity() * sizeof(T) : 0;
+	}
+
+	template<typename T>
+	size_t SimulationLayerMemoryComparedTo(const std::shared_ptr<std::vector<T>> &pLayer, const std::shared_ptr<std::vector<T>> &pModelLayer)
+	{
+		// Each shared vector has its own make_shared allocation; compare that
+		// identity rather than values or a changing reference count.
+		return pLayer == pModelLayer ? 0 : SimulationLayerMemory(pLayer);
+	}
+
+	size_t TeleDataMemory(const std::map<int, std::vector<vec2>> &Data)
+	{
+		// Tree layouts are implementation-specific. Include a sentinel and
+		// aligned link/color storage rather than counting only value payloads.
+		constexpr size_t NodeBytes = (sizeof(std::map<int, std::vector<vec2>>::value_type) + 5 * sizeof(void *) - 1) / sizeof(void *) * sizeof(void *);
+		size_t Bytes = (Data.size() + 1) * NodeBytes;
+		for(const auto &Entry : Data)
+			Bytes += Entry.second.capacity() * sizeof(vec2);
+		return Bytes;
+	}
+
+	const std::vector<vec2> &ReadTeleData(const std::map<int, std::vector<vec2>> &Data, int Number)
+	{
+		static const std::vector<vec2> s_vEmpty;
+		const auto It = Data.find(Number);
+		return It != Data.end() ? It->second : s_vEmpty;
+	}
+}
+
+struct CCollision::SSimulationData
+{
+	bool m_OldTeleportHook = false;
+	bool m_OldTeleportWeapons = false;
+	std::shared_ptr<std::vector<CTile>> m_pTiles;
+	std::shared_ptr<std::vector<CTeleTile>> m_pTele;
+	std::shared_ptr<std::vector<CSpeedupTile>> m_pSpeedup;
+	std::shared_ptr<std::vector<CTile>> m_pFront;
+	std::shared_ptr<std::vector<CSwitchTile>> m_pSwitch;
+	std::shared_ptr<std::vector<CTuneTile>> m_pTune;
+	std::shared_ptr<std::vector<CDoorTile>> m_pDoor;
+	struct STeleData
+	{
+		std::map<int, std::vector<vec2>> m_aTele[4];
+	};
+	std::shared_ptr<STeleData> m_pTeleData;
+};
 
 vec2 ClampVel(int MoveRestriction, vec2 Vel)
 {
@@ -46,6 +117,154 @@ CCollision::CCollision()
 CCollision::~CCollision()
 {
 	Unload();
+}
+
+bool CCollision::CopyForSimulation(const CCollision &From)
+{
+	if(&From == this)
+		return m_pSimulationData != nullptr;
+	if(From.m_Width <= 0 || From.m_Height <= 0 || !From.m_pTiles ||
+		static_cast<size_t>(From.m_Width) > std::numeric_limits<size_t>::max() / static_cast<size_t>(From.m_Height))
+		return false;
+
+	const size_t Count = static_cast<size_t>(From.m_Width) * From.m_Height;
+	auto pData = std::make_unique<SSimulationData>();
+	if(From.m_pSimulationData)
+		*pData = *From.m_pSimulationData;
+	else
+	{
+		// Live roots are captured on the main thread. Worker checkpoints and
+		// restores inherit these flags above without reading the global config.
+		pData->m_OldTeleportHook = g_Config.m_SvOldTeleportHook != 0;
+		pData->m_OldTeleportWeapons = g_Config.m_SvOldTeleportWeapons != 0;
+		pData->m_pTiles = CopySimulationLayer(From.m_pTiles, Count);
+		pData->m_pTele = CopySimulationLayer(From.m_pTele, Count);
+		pData->m_pSpeedup = CopySimulationLayer(From.m_pSpeedup, Count);
+		pData->m_pFront = CopySimulationLayer(From.m_pFront, Count);
+		pData->m_pSwitch = CopySimulationLayer(From.m_pSwitch, Count);
+		pData->m_pTune = CopySimulationLayer(From.m_pTune, Count);
+		pData->m_pDoor = CopySimulationLayer(From.m_pDoor, Count);
+		pData->m_pTeleData = std::make_shared<SSimulationData::STeleData>();
+		for(int Type = 0; Type < 4; ++Type)
+			pData->m_pTeleData->m_aTele[Type] = From.TeleData(Type);
+	}
+
+	Unload();
+	m_pSimulationData = std::move(pData);
+	m_Width = From.m_Width;
+	m_Height = From.m_Height;
+	m_HighestSwitchNumber = From.m_HighestSwitchNumber;
+	m_HasHookTeleIns = From.m_HasHookTeleIns;
+	m_pTiles = m_pSimulationData->m_pTiles->data();
+	m_pTele = m_pSimulationData->m_pTele ? m_pSimulationData->m_pTele->data() : nullptr;
+	m_pSpeedup = m_pSimulationData->m_pSpeedup ? m_pSimulationData->m_pSpeedup->data() : nullptr;
+	m_pFront = m_pSimulationData->m_pFront ? m_pSimulationData->m_pFront->data() : nullptr;
+	m_pSwitch = m_pSimulationData->m_pSwitch ? m_pSimulationData->m_pSwitch->data() : nullptr;
+	m_pTune = m_pSimulationData->m_pTune ? m_pSimulationData->m_pTune->data() : nullptr;
+	m_pDoor = m_pSimulationData->m_pDoor ? m_pSimulationData->m_pDoor->data() : nullptr;
+	return true;
+}
+
+size_t CCollision::SimulationMemoryUsage(bool IncludeShared) const
+{
+	size_t Bytes = sizeof(*this) + TeleDataMemory(m_TeleIns) + TeleDataMemory(m_TeleOuts) + TeleDataMemory(m_TeleCheckOuts) + TeleDataMemory(m_TeleOthers);
+	if(m_pSimulationData)
+	{
+		const auto &Data = *m_pSimulationData;
+		Bytes += sizeof(Data);
+		if(IncludeShared)
+		{
+			Bytes += SimulationLayerMemory(Data.m_pTiles) + SimulationLayerMemory(Data.m_pTele) + SimulationLayerMemory(Data.m_pSpeedup) + SimulationLayerMemory(Data.m_pFront) + SimulationLayerMemory(Data.m_pSwitch) + SimulationLayerMemory(Data.m_pTune) + SimulationLayerMemory(Data.m_pDoor);
+			Bytes += sizeof(*Data.m_pTeleData);
+			for(const auto &Tele : Data.m_pTeleData->m_aTele)
+				Bytes += TeleDataMemory(Tele);
+		}
+	}
+	return Bytes;
+}
+
+size_t CCollision::SimulationMemoryUsageComparedTo(const CCollision &Model) const
+{
+	if(!m_pSimulationData || !Model.m_pSimulationData)
+		return SimulationMemoryUsage();
+	const auto &Data = *m_pSimulationData;
+	const auto &ModelData = *Model.m_pSimulationData;
+	size_t Bytes = SimulationMemoryUsage(false);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pTiles, ModelData.m_pTiles);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pTele, ModelData.m_pTele);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pSpeedup, ModelData.m_pSpeedup);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pFront, ModelData.m_pFront);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pSwitch, ModelData.m_pSwitch);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pTune, ModelData.m_pTune);
+	Bytes += SimulationLayerMemoryComparedTo(Data.m_pDoor, ModelData.m_pDoor);
+	if(Data.m_pTeleData != ModelData.m_pTeleData)
+	{
+		Bytes += sizeof(*Data.m_pTeleData);
+		for(const auto &Tele : Data.m_pTeleData->m_aTele)
+			Bytes += TeleDataMemory(Tele);
+	}
+	return Bytes;
+}
+
+const std::map<int, std::vector<vec2>> &CCollision::TeleData(int Type) const
+{
+	if(m_pSimulationData)
+		return m_pSimulationData->m_pTeleData->m_aTele[Type];
+	switch(Type)
+	{
+	case 0: return m_TeleIns;
+	case 1: return m_TeleOuts;
+	case 2: return m_TeleCheckOuts;
+	default: return m_TeleOthers;
+	}
+}
+
+std::map<int, std::vector<vec2>> &CCollision::MutableTeleData(int Type)
+{
+	if(m_pSimulationData)
+	{
+		auto &pData = m_pSimulationData->m_pTeleData;
+		if(pData.use_count() != 1)
+			pData = std::make_shared<SSimulationData::STeleData>(*pData);
+		return pData->m_aTele[Type];
+	}
+	switch(Type)
+	{
+	case 0: return m_TeleIns;
+	case 1: return m_TeleOuts;
+	case 2: return m_TeleCheckOuts;
+	default: return m_TeleOthers;
+	}
+}
+
+const std::vector<vec2> &CCollision::TeleIns(int Number)
+{
+	return m_pSimulationData ? ReadTeleData(TeleData(0), Number) : m_TeleIns[Number];
+}
+
+const std::vector<vec2> &CCollision::TeleOuts(int Number)
+{
+	return m_pSimulationData ? ReadTeleData(TeleData(1), Number) : m_TeleOuts[Number];
+}
+
+const std::vector<vec2> &CCollision::TeleCheckOuts(int Number)
+{
+	return m_pSimulationData ? ReadTeleData(TeleData(2), Number) : m_TeleCheckOuts[Number];
+}
+
+const std::vector<vec2> &CCollision::TeleOthers(int Number)
+{
+	return m_pSimulationData ? ReadTeleData(TeleData(3), Number) : m_TeleOthers[Number];
+}
+
+bool CCollision::OldTeleportHook() const
+{
+	return m_pSimulationData ? m_pSimulationData->m_OldTeleportHook : g_Config.m_SvOldTeleportHook != 0;
+}
+
+bool CCollision::OldTeleportWeapons() const
+{
+	return m_pSimulationData ? m_pSimulationData->m_OldTeleportWeapons : g_Config.m_SvOldTeleportWeapons != 0;
 }
 
 void CCollision::Init(class CLayers *pLayers)
@@ -147,10 +366,14 @@ void CCollision::Init(class CLayers *pLayers)
 
 void CCollision::RebuildTeleData()
 {
-	m_TeleIns.clear();
-	m_TeleOuts.clear();
-	m_TeleCheckOuts.clear();
-	m_TeleOthers.clear();
+	auto &TeleIns = MutableTeleData(0);
+	auto &TeleOuts = MutableTeleData(1);
+	auto &TeleCheckOuts = MutableTeleData(2);
+	auto &TeleOthers = MutableTeleData(3);
+	TeleIns.clear();
+	TeleOuts.clear();
+	TeleCheckOuts.clear();
+	TeleOthers.clear();
 	m_HasHookTeleIns = false;
 	if(!m_pTele)
 		return;
@@ -163,19 +386,19 @@ void CCollision::RebuildTeleData()
 			const vec2 TelePos = vec2(i % m_Width * 32.0f + 16.0f, i / m_Width * 32.0f + 16.0f);
 			if(Type == TILE_TELEIN)
 			{
-				m_TeleIns[Number - 1].push_back(TelePos);
+				TeleIns[Number - 1].push_back(TelePos);
 			}
 			else if(Type == TILE_TELEOUT)
 			{
-				m_TeleOuts[Number - 1].push_back(TelePos);
+				TeleOuts[Number - 1].push_back(TelePos);
 			}
 			else if(Type == TILE_TELECHECKOUT)
 			{
-				m_TeleCheckOuts[Number - 1].push_back(TelePos);
+				TeleCheckOuts[Number - 1].push_back(TelePos);
 			}
 			else
 			{
-				m_TeleOthers[Number - 1].push_back(TelePos);
+				TeleOthers[Number - 1].push_back(TelePos);
 				if(Type == TILE_TELEINHOOK)
 					m_HasHookTeleIns = true;
 			}
@@ -206,8 +429,11 @@ void CCollision::Unload()
 	m_pFront = nullptr;
 	m_pSwitch = nullptr;
 	m_pTune = nullptr;
-	delete[] m_pDoor;
+	if(!m_pSimulationData)
+		delete[] m_pDoor;
 	m_pDoor = nullptr;
+	m_pSimulationData.reset();
+	m_HasHookTeleIns = false;
 }
 
 void CCollision::FillAntibot(CAntibotMapData *pMapData) const
@@ -414,7 +640,7 @@ int CCollision::IntersectLineTeleHook(vec2 Pos0, vec2 Pos1, vec2 *pOutCollision,
 		int Index = GetPureMapIndex(Pos);
 		if(pTeleNr)
 		{
-			if(g_Config.m_SvOldTeleportHook)
+			if(OldTeleportHook())
 				*pTeleNr = IsTeleport(Index);
 			else
 				*pTeleNr = IsTeleportHook(Index);
@@ -486,7 +712,7 @@ int CCollision::IntersectLineTeleHookFast(vec2 Pos0, vec2 Pos1, vec2 *pOutCollis
 		const int Index = GetPureMapIndex(Pos);
 		if(pTeleNr)
 		{
-			if(g_Config.m_SvOldTeleportHook)
+			if(OldTeleportHook())
 				*pTeleNr = IsTeleport(Index);
 			else
 				*pTeleNr = IsTeleportHook(Index);
@@ -559,7 +785,7 @@ int CCollision::IntersectLineTeleWeapon(vec2 Pos0, vec2 Pos1, vec2 *pOutCollisio
 		int Index = GetPureMapIndex(Pos);
 		if(pTeleNr)
 		{
-			if(g_Config.m_SvOldTeleportWeapons)
+			if(OldTeleportWeapons())
 				*pTeleNr = IsTeleport(Index);
 			else
 				*pTeleNr = IsTeleportWeapon(Index);
@@ -956,7 +1182,7 @@ int CCollision::MoverSpeed(int x, int y, vec2 *pSpeed) const
 
 bool CCollision::HasHookTeleIns() const
 {
-	return m_HasHookTeleIns || (g_Config.m_SvOldTeleportHook && !m_TeleIns.empty());
+	return m_HasHookTeleIns || (OldTeleportHook() && !TeleData(0).empty());
 }
 
 int CCollision::GetPureMapIndex(float x, float y) const
@@ -1247,6 +1473,8 @@ void CCollision::SetCollisionAt(float x, float y, int Index)
 	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
 	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
 
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pTiles, m_pTiles, static_cast<size_t>(m_Width) * m_Height);
 	m_pTiles[Ny * m_Width + Nx].m_Index = Index;
 }
 
@@ -1254,6 +1482,8 @@ void CCollision::SetTuneZoneAt(float x, float y, int Zone)
 {
 	if(!m_pTune)
 		return;
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pTune, m_pTune, static_cast<size_t>(m_Width) * m_Height);
 	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
 	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
 
@@ -1275,6 +1505,8 @@ void CCollision::RestoreTuneTileAt(float x, float y, int Type, int Number)
 {
 	if(!m_pTune)
 		return;
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pTune, m_pTune, static_cast<size_t>(m_Width) * m_Height);
 	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
 	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
 
@@ -1285,6 +1517,8 @@ void CCollision::RestoreTuneTileAt(float x, float y, int Type, int Number)
 
 void CCollision::SetTeleTileAt(float x, float y, int Type, int Number)
 {
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pTele, m_pTele, static_cast<size_t>(m_Width) * m_Height);
 	// Maps without a tele layer have no m_pTele at all — allocate a zeroed
 	// fallback buffer so spawned teleports work on any map.
 	if(!m_pTele)
@@ -1319,6 +1553,8 @@ void CCollision::RestoreTeleTileAt(float x, float y, int Type, int Number)
 {
 	if(!m_pTele)
 		return;
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pTele, m_pTele, static_cast<size_t>(m_Width) * m_Height);
 	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
 	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
 
@@ -1330,6 +1566,8 @@ void CCollision::RestoreTeleTileAt(float x, float y, int Type, int Number)
 
 void CCollision::SetSpeedupAt(float x, float y, int Force, int MaxSpeed, int Angle)
 {
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pSpeedup, m_pSpeedup, static_cast<size_t>(m_Width) * m_Height);
 	// Maps without a speedup layer have no m_pSpeedup at all — allocate a
 	// zeroed fallback buffer so the physics (IsSpeedup/GetSpeedup) still sees
 	// the spawned tile.
@@ -1382,6 +1620,8 @@ void CCollision::RestoreSpeedupAt(float x, float y, int Type, int Force, int Max
 {
 	if(!m_pSpeedup)
 		return;
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pSpeedup, m_pSpeedup, static_cast<size_t>(m_Width) * m_Height);
 	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
 	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
 
@@ -1396,6 +1636,8 @@ void CCollision::SetDoorCollisionAt(float x, float y, unsigned char Type, unsign
 {
 	if(!m_pDoor)
 		return;
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pDoor, m_pDoor, static_cast<size_t>(m_Width) * m_Height);
 	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
 	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
 
@@ -1566,31 +1808,12 @@ int CCollision::IsFrontTimeCheckpoint(int Index) const
 
 vec2 CCollision::TeleAllGet(int Number, size_t Offset)
 {
-	if(m_TeleIns.contains(Number))
+	for(int Type = 0; Type < 4; ++Type)
 	{
-		if(m_TeleIns[Number].size() > Offset)
-			return m_TeleIns[Number][Offset];
-		else
-			Offset -= m_TeleIns[Number].size();
-	}
-	if(m_TeleOuts.contains(Number))
-	{
-		if(m_TeleOuts[Number].size() > Offset)
-			return m_TeleOuts[Number][Offset];
-		else
-			Offset -= m_TeleOuts[Number].size();
-	}
-	if(m_TeleCheckOuts.contains(Number))
-	{
-		if(m_TeleCheckOuts[Number].size() > Offset)
-			return m_TeleCheckOuts[Number][Offset];
-		else
-			Offset -= m_TeleCheckOuts[Number].size();
-	}
-	if(m_TeleOthers.contains(Number))
-	{
-		if(m_TeleOthers[Number].size() > Offset)
-			return m_TeleOthers[Number][Offset];
+		const auto &vPositions = ReadTeleData(TeleData(Type), Number);
+		if(Offset < vPositions.size())
+			return vPositions[Offset];
+		Offset -= vPositions.size();
 	}
 	return vec2(-1, -1);
 }
@@ -1598,13 +1821,7 @@ vec2 CCollision::TeleAllGet(int Number, size_t Offset)
 size_t CCollision::TeleAllSize(int Number)
 {
 	size_t Total = 0;
-	if(m_TeleIns.contains(Number))
-		Total += m_TeleIns[Number].size();
-	if(m_TeleOuts.contains(Number))
-		Total += m_TeleOuts[Number].size();
-	if(m_TeleCheckOuts.contains(Number))
-		Total += m_TeleCheckOuts[Number].size();
-	if(m_TeleOthers.contains(Number))
-		Total += m_TeleOthers[Number].size();
+	for(int Type = 0; Type < 4; ++Type)
+		Total += ReadTeleData(TeleData(Type), Number).size();
 	return Total;
 }

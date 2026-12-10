@@ -251,6 +251,7 @@ class CClient : public IClient, public CDemoPlayer::IListener
         int m_CurrentServerPingBasicToken = -1;
         int m_CurrentServerPingToken = -1;
         CUuid m_CurrentServerPingUuid = UUID_ZEROED;
+        int m_CurrentServerPing = -1; // last measured RTT in ms
         int64_t m_CurrentServerCurrentPingTime = -1; // >= 0 request running
         int64_t m_CurrentServerNextPingTime = -1; // >= 0 should request
 
@@ -387,6 +388,7 @@ public:
         int DummyLimit() const override { return m_DummyLimit; }
 
 	const CServerInfo &ServerInfo() const override;
+	int CurrentServerPing() const override { return m_CurrentServerPing; }
 
         void ServerInfoRequest();
         void SetCurrentServerInfo(const CServerInfo &ServerInfo);

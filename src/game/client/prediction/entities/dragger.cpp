@@ -3,8 +3,6 @@
 
 #include "character.h"
 
-#include <engine/shared/config.h>
-
 #include <generated/protocol.h>
 
 #include <game/client/laser_data.h>
@@ -31,7 +29,7 @@ void CDragger::LookForPlayersToDrag()
 	std::fill(std::begin(apPlayersInRange), std::end(apPlayersInRange), nullptr);
 
 	int NumPlayersInRange = GameWorld()->FindEntities(m_Pos,
-		g_Config.m_SvDraggerRange - CCharacterCore::PhysicalSize(),
+		GameWorld()->PredictionConfig().m_SvDraggerRange - CCharacterCore::PhysicalSize(),
 		apPlayersInRange, MAX_CLIENTS, CGameWorld::ENTTYPE_CHARACTER);
 
 	// The closest player (within range) in a team is selected as the target
@@ -113,7 +111,7 @@ void CDragger::DraggerBeamTick()
 	}
 
 	// When the dragger can no longer reach the target player, the dragger beam dissolves
-	if(distance(pTarget->m_Pos, m_Pos) >= g_Config.m_SvDraggerRange ||
+	if(distance(pTarget->m_Pos, m_Pos) >= GameWorld()->PredictionConfig().m_SvDraggerRange ||
 		(m_IgnoreWalls ?
 				Collision()->IntersectNoLaserNoWalls(m_Pos, pTarget->m_Pos, nullptr, nullptr) :
 				Collision()->IntersectNoLaser(m_Pos, pTarget->m_Pos, nullptr, nullptr)))

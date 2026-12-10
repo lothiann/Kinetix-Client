@@ -28,6 +28,7 @@
 #include <base/color.h>
 #include <base/vmath.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,13 @@ public:
         bool OnInput(const IInput::CEvent &Event) override;
         bool OnCursorMove(float x, float y, IInput::ECursorType CursorType) override;
         bool OnTouchState(std::vector<IInput::CTouchFingerState> &vTouchFingerStates) override;
+
+        bool PerformanceTestRunning() const;
+        bool RenderTestRunning() const;
+        void RecordPredictionMeasurement(int64_t DurationNs);
+        void RecordPredictionUsage(const char *pCategory, int64_t DurationNs);
+        void RecordRenderUsage(const char *pCategory, int64_t DurationNs);
+        void RecordRenderFrame(float FrameTime);
 
         static constexpr int NUM_PANELS = 11; // v1.56.286: + Search (last panel)
 
@@ -221,6 +229,18 @@ private:
         int m_InputCursor = 0; // cursor position (0..m_InputLen)
         int m_InputSelStart = -1; // selection start (-1 = no selection)
         int m_InputSelEnd = -1; // selection end
+        // Byte offset of the fixed end; selection bounds stay sorted.
+        int m_InputSelAnchor = -1;
+        bool m_InputMouseSelecting = false;
+        vec2 m_InputFieldPos = vec2(0.0f, 0.0f);
+        vec2 m_InputFieldSize = vec2(0.0f, 0.0f);
+        CScreenRect m_InputFieldClip = CScreenRect(0.0f, 0.0f, 0.0f, 0.0f);
+        float m_InputTextOffsetY = 4.0f;
+        // Retain the visible slice when clicking inside long text.
+        float m_InputScroll = 0.0f;
+        const void *m_pInputLastClickRow = nullptr;
+        float m_InputLastClickTime = -100.0f;
+        vec2 m_InputLastClickPos = vec2(0.0f, 0.0f);
 
         // Smooth drag: target position lerps to mouse, panel position lerps to target.
         vec2 m_aPanelTarget[NUM_PANELS] = {};
@@ -622,6 +642,17 @@ private:
         // avoid forward-declaring the anonymous-namespace SRow in the header.
         void *GetEditingInputRowPtr();
         void HandleTextInput(const IInput::CEvent &Event);
+
+        // Input rendering and hit-testing share text metrics and clipping.
+        void RenderInputField(void *pRow, const CScreenRect &Rect, const CScreenRect &Clip, ColorRGBA TextColor, float Alpha, float TextOffsetY);
+        vec2 InputCaretPosition(const char *pText, int ByteOffset, vec2 TextPos, float FontSize = 17.0f);
+        int InputCaretFromX(const char *pText, vec2 TextPos, float MouseX, float FontSize = 17.0f);
+        void InputStopEditing(bool Commit = true);
+        void InputEnsureCaretVisible();
+        void InputUpdateSelFromAnchor();
+        void InputSetCaret(int Pos, bool ExtendSelection);
+        void InputApplyMouseCaret(vec2 MousePos, bool ExtendSelection);
+        void InputFieldMousePress(vec2 MousePos);
 
         // v1.56.170 BUG8: unified input commit. Applies the row's m_aInputBuf
         // to the corresponding config/botnet field. Called from BOTH the

@@ -2053,6 +2053,14 @@ void CAgent::OnReset()
 
 void CAgent::RefreshModels()
 {
+	if(!m_ModelsDirty &&
+		str_comp(m_aLastModelsConfig, g_Config.m_KxArrayAgentModels) == 0 &&
+		str_comp(m_aLastEndpointConfig, g_Config.m_KxArrayAgentEndpoint) == 0)
+		return;
+
+	m_ModelsDirty = false;
+	str_copy(m_aLastModelsConfig, g_Config.m_KxArrayAgentModels, sizeof(m_aLastModelsConfig));
+	str_copy(m_aLastEndpointConfig, g_Config.m_KxArrayAgentEndpoint, sizeof(m_aLastEndpointConfig));
 	m_vModels.clear();
 	int CustomCount = 0;
 	const char *pCursor = g_Config.m_KxArrayAgentModels;
@@ -2164,7 +2172,10 @@ void CAgent::UpdatePollinationsModels()
 		}
 		json_value_free(pRoot);
 		if(!vFetched.empty())
+		{
 			m_vPollinationsModels = std::move(vFetched);
+			m_ModelsDirty = true;
+		}
 		return;
 	}
 	if(Now < m_NextModelsFetch)

@@ -41,6 +41,18 @@ void CPrng::Seed(uint64_t aSeed[2])
 	RandomBits();
 }
 
+CPrng::SState CPrng::SaveState() const
+{
+	return {m_Seeded ? m_State : 0, m_Seeded ? m_Increment : 0, m_Seeded};
+}
+
+void CPrng::LoadState(const SState &State)
+{
+	m_State = State.m_Seeded ? State.m_State : 0;
+	m_Increment = State.m_Seeded ? State.m_Increment : 0;
+	m_Seeded = State.m_Seeded;
+}
+
 unsigned int CPrng::RandomBits()
 {
 	dbg_assert(m_Seeded, "prng needs to be seeded before it can generate random numbers");

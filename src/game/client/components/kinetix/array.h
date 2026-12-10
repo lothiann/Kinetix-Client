@@ -236,7 +236,8 @@ private:
 	std::vector<SAgentModel> m_vModels;
 	// v6.19: built-in Pollinations models. Seeded with the current
 	// anonymous-tier model and refreshed from the public /models endpoint (no
-	// key needed); RefreshModels merges the list into m_vModels every frame.
+	// key needed); RefreshModels merges it into m_vModels when the config or
+	// fetched model list changes.
 	std::vector<SAgentModel> m_vPollinationsModels;
 	std::shared_ptr<IHttpRequest> m_pModelsRequest;
 	std::chrono::steady_clock::time_point m_NextModelsFetch;
@@ -249,6 +250,9 @@ private:
 	std::chrono::steady_clock::time_point m_NextAttempt;
 	std::chrono::steady_clock::time_point m_ScheduledAt;
 	std::chrono::steady_clock::time_point m_LastBuiltinRequest;
+	char m_aLastModelsConfig[512] = "";
+	char m_aLastEndpointConfig[256] = "";
+	bool m_ModelsDirty = true;
 };
 
 // The Agent chat state is rendered/interacted with by CClickGui

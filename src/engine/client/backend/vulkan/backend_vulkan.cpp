@@ -335,7 +335,7 @@ class CCommandProcessorFragment_Vulkan : public CCommandProcessorFragment_GLBase
 	template<size_t Id>
 	struct SMemoryImageBlock : public SMemoryBlock<Id>
 	{
-		uint32_t m_ImageMemoryBits;
+		uint64_t m_ImageMemoryCacheKey;
 	};
 
 	template<size_t Id>
@@ -901,7 +901,7 @@ class CCommandProcessorFragment_Vulkan : public CCommandProcessorFragment_GLBase
 	SMemoryBlockCache<STAGING_BUFFER_CACHE_ID> m_StagingBufferCache;
 	SMemoryBlockCache<STAGING_BUFFER_IMAGE_CACHE_ID> m_StagingBufferCacheImage;
 	SMemoryBlockCache<VERTEX_BUFFER_CACHE_ID> m_VertexBufferCache;
-	std::map<uint32_t, SMemoryBlockCache<IMAGE_BUFFER_CACHE_ID>> m_ImageBufferCaches;
+	std::map<uint64_t, SMemoryBlockCache<IMAGE_BUFFER_CACHE_ID>> m_ImageBufferCaches;
 
 	std::vector<VkMappedMemoryRange> m_vNonFlushedStagingBufferRange;
 
@@ -1022,6 +1022,7 @@ private:
 
 	VkInstance m_VKInstance;
 	VkPhysicalDevice m_VKGPU;
+	uint32_t m_RequestedApiVersion = VK_API_VERSION_1_1;
 	uint32_t m_VKGraphicsQueueIndex = std::numeric_limits<uint32_t>::max();
 	VkDevice m_VKDevice;
 	VkQueue m_VKGraphicsQueue, m_VKPresentQueue;
@@ -1038,6 +1039,10 @@ private:
 	// fault information (faulting GPU addresses and vendor specific fault codes).
 	bool m_DeviceFaultAvailable = false;
 	PFN_vkGetDeviceFaultInfoEXT m_pfnGetDeviceFaultInfoEXT = nullptr;
+#endif
+#ifdef VK_EXT_multi_draw
+	PFN_vkCmdDrawMultiIndexedEXT m_pfnCmdDrawMultiIndexedEXT = nullptr;
+	uint32_t m_MaxMultiDrawCount = 1;
 #endif
 
 	VkDescriptorSetLayout m_StandardTexturedDescriptorSetLayout;
@@ -1888,12 +1893,12 @@ protected:
 	// good approximation of 1024x1024 image with mipmaps
 	static constexpr int64_t IMAGE_SIZE_1024X1024_APPROXIMATION = (1024 * 1024 * 4) * 2;
 
-	[[nodiscard]] bool GetImageMemoryImpl(VkDeviceSize RequiredSize, uint32_t RequiredMemoryTypeBits, SDeviceMemoryBlock &BufferMemory, VkMemoryPropertyFlags BufferProperties)
+	[[nodiscard]] bool GetImageMemoryImpl(VkDeviceSize RequiredSize, uint32_t RequiredMemoryTypeBits, SDeviceMemoryBlock &BufferMemory, VkMemoryPropertyFlags BufferProperties, VkMemoryPropertyFlags PreferredProperties = 0)
 	{
 		VkMemoryAllocateInfo MemAllocInfo{};
 		MemAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 		MemAllocInfo.allocationSize = RequiredSize;
-		MemAllocInfo.memoryTypeIndex = FindMemoryType(m_VKGPU, RequiredMemoryTypeBits, BufferProperties);
+		MemAllocInfo.memoryTypeIndex = FindMemoryType(m_VKGPU, RequiredMemoryTypeBits, BufferProperties, PreferredProperties);
 
 		BufferMemory.m_Size = RequiredSize;
 		m_pTextureMemoryUsage->store(m_pTextureMemoryUsage->load(std::memory_order_relaxed) + RequiredSize, std::memory_order_relaxed);
@@ -1916,7 +1921,7 @@ protected:
 
 	template<size_t Id,
 		int64_t MemoryBlockSize, size_t BlockCount>
-	[[nodiscard]] bool GetImageMemoryBlockImpl(SMemoryImageBlock<Id> &RetBlock, SMemoryBlockCache<Id> &MemoryCache, VkMemoryPropertyFlags BufferProperties, VkDeviceSize RequiredSize, VkDeviceSize RequiredAlignment, uint32_t RequiredMemoryTypeBits)
+	[[nodiscard]] bool GetImageMemoryBlockImpl(SMemoryImageBlock<Id> &RetBlock, SMemoryBlockCache<Id> &MemoryCache, VkMemoryPropertyFlags BufferProperties, VkDeviceSize RequiredSize, VkDeviceSize RequiredAlignment, uint32_t RequiredMemoryTypeBits, VkMemoryPropertyFlags PreferredProperties, uint64_t CacheKey)
 	{
 		auto &&CreateCacheBlock = [&]() -> bool {
 			bool FoundAllocation = false;
@@ -1938,7 +1943,7 @@ protected:
 			{
 				typename SMemoryBlockCache<Id>::SMemoryCacheType::SMemoryCacheHeap *pNewHeap = new SMemoryBlockCache<Id>::SMemoryCacheType::SMemoryCacheHeap();
 
-				if(!GetImageMemoryImpl(MemoryBlockSize * BlockCount, RequiredMemoryTypeBits, TmpBufferMemory, BufferProperties))
+				if(!GetImageMemoryImpl(MemoryBlockSize * BlockCount, RequiredMemoryTypeBits, TmpBufferMemory, BufferProperties, PreferredProperties))
 				{
 					delete pNewHeap;
 					return false;
@@ -1978,7 +1983,7 @@ protected:
 		else
 		{
 			SDeviceMemoryBlock TmpBufferMemory;
-			if(!GetImageMemoryImpl(RequiredSize, RequiredMemoryTypeBits, TmpBufferMemory, BufferProperties))
+			if(!GetImageMemoryImpl(RequiredSize, RequiredMemoryTypeBits, TmpBufferMemory, BufferProperties, PreferredProperties))
 				return false;
 
 			RetBlock.m_Buffer = VK_NULL_HANDLE;
@@ -1991,21 +1996,22 @@ protected:
 			RetBlock.m_UsedSize = RequiredSize;
 		}
 
-		RetBlock.m_ImageMemoryBits = RequiredMemoryTypeBits;
+		RetBlock.m_ImageMemoryCacheKey = CacheKey;
 
 		return true;
 	}
 
-	[[nodiscard]] bool GetImageMemory(SMemoryImageBlock<IMAGE_BUFFER_CACHE_ID> &RetBlock, VkDeviceSize RequiredSize, VkDeviceSize RequiredAlignment, uint32_t RequiredMemoryTypeBits)
+	[[nodiscard]] bool GetImageMemory(SMemoryImageBlock<IMAGE_BUFFER_CACHE_ID> &RetBlock, VkDeviceSize RequiredSize, VkDeviceSize RequiredAlignment, uint32_t RequiredMemoryTypeBits, VkMemoryPropertyFlags PreferredProperties = 0)
 	{
-		auto BufferCacheIterator = m_ImageBufferCaches.find(RequiredMemoryTypeBits);
+		const uint64_t CacheKey = (static_cast<uint64_t>(RequiredMemoryTypeBits) << 32) | PreferredProperties;
+		auto BufferCacheIterator = m_ImageBufferCaches.find(CacheKey);
 		if(BufferCacheIterator == m_ImageBufferCaches.end())
 		{
-			BufferCacheIterator = m_ImageBufferCaches.insert({RequiredMemoryTypeBits, {}}).first;
+			BufferCacheIterator = m_ImageBufferCaches.insert({CacheKey, {}}).first;
 
 			BufferCacheIterator->second.Init(m_SwapChainImageCount);
 		}
-		return GetImageMemoryBlockImpl<IMAGE_BUFFER_CACHE_ID, IMAGE_SIZE_1024X1024_APPROXIMATION, 2>(RetBlock, BufferCacheIterator->second, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, RequiredSize, RequiredAlignment, RequiredMemoryTypeBits);
+		return GetImageMemoryBlockImpl<IMAGE_BUFFER_CACHE_ID, IMAGE_SIZE_1024X1024_APPROXIMATION, 2>(RetBlock, BufferCacheIterator->second, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, RequiredSize, RequiredAlignment, RequiredMemoryTypeBits, PreferredProperties, CacheKey);
 	}
 
 	void FreeImageMemBlock(SMemoryImageBlock<IMAGE_BUFFER_CACHE_ID> &Block)
@@ -2016,7 +2022,7 @@ protected:
 		}
 		else
 		{
-			m_ImageBufferCaches[Block.m_ImageMemoryBits].FreeMemBlock(Block, m_CurImageIndex);
+			m_ImageBufferCaches[Block.m_ImageMemoryCacheKey].FreeMemBlock(Block, m_CurImageIndex);
 		}
 	}
 
@@ -3012,7 +3018,12 @@ protected:
 		VkMemoryRequirements MemRequirements;
 		vkGetImageMemoryRequirements(m_VKDevice, Image, &MemRequirements);
 
-		if(!GetImageMemory(ImageMemory, MemRequirements.size, MemRequirements.alignment, MemRequirements.memoryTypeBits))
+		VkMemoryPropertyFlags PreferredMemoryProperties = 0;
+		if(g_Config.m_GfxOptimizeAaMemory &&
+			(ImageUsage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+			ImageInfo.samples != VK_SAMPLE_COUNT_1_BIT)
+			PreferredMemoryProperties = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+		if(!GetImageMemory(ImageMemory, MemRequirements.size, MemRequirements.alignment, MemRequirements.memoryTypeBits, PreferredMemoryProperties))
 			return false;
 
 		vkBindImageMemory(m_VKDevice, Image, ImageMemory.m_BufferMem.m_Mem, ImageMemory.m_HeapData.m_OffsetToAlign);
@@ -3538,6 +3549,27 @@ protected:
 
 		size_t DrawCount = IndicesDrawNum;
 		vkCmdBindIndexBuffer(CommandBuffer, ExecBuffer.m_IndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+#ifdef VK_EXT_multi_draw
+		if(g_Config.m_GfxOptimizeTileDrawCalls && m_pfnCmdDrawMultiIndexedEXT != nullptr && DrawCount > 1 && m_MaxMultiDrawCount > 1)
+		{
+			std::array<VkMultiDrawIndexedInfoEXT, 64> aDraws{};
+			const uint32_t BatchLimit = std::min<uint32_t>(m_MaxMultiDrawCount, aDraws.size());
+			for(size_t Start = 0; Start < DrawCount;)
+			{
+				const uint32_t BatchCount = static_cast<uint32_t>(std::min<size_t>(DrawCount - Start, BatchLimit));
+				for(uint32_t i = 0; i < BatchCount; ++i)
+				{
+					const size_t DrawIndex = Start + i;
+					aDraws[i].firstIndex = static_cast<uint32_t>((ptrdiff_t)pIndicesOffsets[DrawIndex] / sizeof(uint32_t));
+					aDraws[i].indexCount = pDrawCount[DrawIndex];
+					aDraws[i].vertexOffset = 0;
+				}
+				m_pfnCmdDrawMultiIndexedEXT(CommandBuffer, BatchCount, aDraws.data(), 1, 0, static_cast<uint32_t>(sizeof(VkMultiDrawIndexedInfoEXT)), nullptr);
+				Start += BatchCount;
+			}
+			return true;
+		}
+#endif
 		for(size_t i = 0; i < DrawCount; ++i)
 		{
 			VkDeviceSize IndexOffset = (VkDeviceSize)((ptrdiff_t)pIndicesOffsets[i] / sizeof(uint32_t));
@@ -3664,6 +3696,9 @@ public:
 	{
 		std::set<std::string> OurExt;
 		OurExt.emplace(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef VK_EXT_multi_draw
+		OurExt.emplace(VK_EXT_MULTI_DRAW_EXTENSION_NAME);
+#endif
 #ifdef VK_EXT_device_fault
 		// Only used when actually supported by the device (see device creation);
 		// enables detailed diagnostics after a VK_ERROR_DEVICE_LOST.
@@ -3756,7 +3791,7 @@ public:
 		VKAppInfo.applicationVersion = 1;
 		VKAppInfo.pEngineName = "DDNet-Vulkan";
 		VKAppInfo.engineVersion = 1;
-		VKAppInfo.apiVersion = VK_API_VERSION_1_1;
+		VKAppInfo.apiVersion = m_RequestedApiVersion;
 
 		void *pExt = nullptr;
 #if defined(VK_EXT_validation_features) && VK_EXT_VALIDATION_FEATURES_SPEC_VERSION >= 5
@@ -3785,6 +3820,15 @@ public:
 		bool TryAgain = false;
 
 		VkResult Res = vkCreateInstance(&VKInstanceInfo, nullptr, &m_VKInstance);
+		if(Res == VK_ERROR_INCOMPATIBLE_DRIVER && m_RequestedApiVersion > VK_API_VERSION_1_1)
+		{
+			log_warn("gfx/vulkan", "Creating a Vulkan 1.4 instance failed; retrying with Vulkan 1.1.");
+			m_RequestedApiVersion = VK_API_VERSION_1_1;
+			g_Config.m_GfxGLMajor = 1;
+			g_Config.m_GfxGLMinor = 1;
+			g_Config.m_GfxGLPatch = 0;
+			return CreateVulkanInstance(vVKLayers, vVKExtensions, TryDebugExtensions);
+		}
 		const char *pCritErrorMsg = CheckVulkanCriticalError(Res);
 		if(pCritErrorMsg != nullptr)
 		{
@@ -3939,7 +3983,7 @@ public:
 			int DevApiPatch = (int)VK_API_VERSION_PATCH(DeviceProp.apiVersion);
 
 			auto IsDenied = CCommandProcessorFragment_Vulkan::IsGpuDenied(DeviceProp.vendorID, DeviceProp.driverVersion, DevApiMajor, DevApiMinor, DevApiPatch);
-			if((DevApiMajor > BACKEND_VULKAN_VERSION_MAJOR || (DevApiMajor == BACKEND_VULKAN_VERSION_MAJOR && DevApiMinor >= BACKEND_VULKAN_VERSION_MINOR)) && !IsDenied)
+			if(DeviceProp.apiVersion >= m_RequestedApiVersion && !IsDenied)
 			{
 				STWGraphicGpu::STWGraphicGpuItem NewGpu;
 				str_copy(NewGpu.m_aName, DeviceProp.deviceName);
@@ -3969,8 +4013,29 @@ public:
 			Index++;
 		}
 
+		if(!IsAutoGpu && !UserSelectedGpuChosen && m_RequestedApiVersion > VK_API_VERSION_1_1)
+		{
+			log_warn("gfx/vulkan", "The selected GPU does not support the requested Vulkan API version; falling back to Vulkan 1.1.");
+			m_RequestedApiVersion = VK_API_VERSION_1_1;
+			g_Config.m_GfxGLMajor = 1;
+			g_Config.m_GfxGLMinor = 1;
+			g_Config.m_GfxGLPatch = 0;
+			m_pGpuList->m_vGpus.clear();
+			return SelectGpu(pRendererName, pVendorName, pVersionName);
+		}
+
 		if(m_pGpuList->m_vGpus.empty())
 		{
+			if(m_RequestedApiVersion > VK_API_VERSION_1_1)
+			{
+				log_warn("gfx/vulkan", "No device supports the requested Vulkan API version; falling back to Vulkan 1.1.");
+				m_RequestedApiVersion = VK_API_VERSION_1_1;
+				g_Config.m_GfxGLMajor = 1;
+				g_Config.m_GfxGLMinor = 1;
+				g_Config.m_GfxGLPatch = 0;
+				m_pGpuList->m_vGpus.clear();
+				return SelectGpu(pRendererName, pVendorName, pVersionName);
+			}
 			SetWarning(EGfxWarningType::GFX_WARNING_TYPE_INIT_FAILED_NO_DEVICE_WITH_REQUIRED_VERSION, "No devices with required Vulkan version found.");
 			return false;
 		}
@@ -4076,6 +4141,55 @@ public:
 			}
 		}
 
+#ifdef VK_EXT_multi_draw
+		bool MultiDrawFeatureEnabled = false;
+		VkPhysicalDeviceMultiDrawFeaturesEXT MultiDrawFeatures = {};
+		MultiDrawFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT;
+		bool MultiDrawExtensionRequested = false;
+		for(const char *pDevExt : vDevPropCNames)
+		{
+			if(str_comp(pDevExt, VK_EXT_MULTI_DRAW_EXTENSION_NAME) == 0)
+			{
+				MultiDrawExtensionRequested = true;
+				break;
+			}
+		}
+
+		if(MultiDrawExtensionRequested)
+		{
+			auto pfnGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(m_VKInstance, "vkGetPhysicalDeviceFeatures2");
+			if(pfnGetPhysicalDeviceFeatures2 != nullptr)
+			{
+				VkPhysicalDeviceFeatures2 PhysFeatures2 = {};
+				PhysFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+				PhysFeatures2.pNext = &MultiDrawFeatures;
+				pfnGetPhysicalDeviceFeatures2(m_VKGPU, &PhysFeatures2);
+				MultiDrawFeatureEnabled = MultiDrawFeatures.multiDraw == VK_TRUE;
+			}
+
+			if(MultiDrawFeatureEnabled)
+			{
+				auto pfnGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(m_VKInstance, "vkGetPhysicalDeviceProperties2");
+				if(pfnGetPhysicalDeviceProperties2 != nullptr)
+				{
+					VkPhysicalDeviceMultiDrawPropertiesEXT MultiDrawProperties = {};
+					MultiDrawProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT;
+					VkPhysicalDeviceProperties2 PhysProperties2 = {};
+					PhysProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+					PhysProperties2.pNext = &MultiDrawProperties;
+					pfnGetPhysicalDeviceProperties2(m_VKGPU, &PhysProperties2);
+					m_MaxMultiDrawCount = std::max(1U, MultiDrawProperties.maxMultiDrawCount);
+				}
+			}
+			else
+			{
+				vDevPropCNames.erase(std::remove_if(vDevPropCNames.begin(), vDevPropCNames.end(), [](const char *pName) {
+					return str_comp(pName, VK_EXT_MULTI_DRAW_EXTENSION_NAME) == 0;
+				}), vDevPropCNames.end());
+			}
+		}
+#endif
+
 #ifdef VK_EXT_device_fault
 		bool DeviceFaultRequested = false;
 		for(const char *pDevExt : vDevPropCNames)
@@ -4124,15 +4238,24 @@ public:
 		VKCreateInfo.pEnabledFeatures = nullptr;
 		VKCreateInfo.flags = 0;
 
+		void *pDeviceFeatures = nullptr;
 #ifdef VK_EXT_device_fault
 		if(DeviceFaultRequested && FaultFeatures.deviceFault)
 		{
 			FaultFeatures.pNext = nullptr;
 			// We never read the vendor binary crash dump, so do not opt into generating it.
 			FaultFeatures.deviceFaultVendorBinary = VK_FALSE;
-			VKCreateInfo.pNext = &FaultFeatures;
+			pDeviceFeatures = &FaultFeatures;
 		}
 #endif
+#ifdef VK_EXT_multi_draw
+		if(MultiDrawFeatureEnabled)
+		{
+			MultiDrawFeatures.pNext = pDeviceFeatures;
+			pDeviceFeatures = &MultiDrawFeatures;
+		}
+#endif
+		VKCreateInfo.pNext = pDeviceFeatures;
 
 		if(vkCreateDevice(m_VKGPU, &VKCreateInfo, nullptr, &m_VKDevice) != VK_SUCCESS)
 		{
@@ -4147,6 +4270,17 @@ public:
 			m_DeviceFaultAvailable = m_pfnGetDeviceFaultInfoEXT != nullptr;
 			if(m_DeviceFaultAvailable)
 				log_debug("gfx/vulkan", "VK_EXT_device_fault enabled; detailed fault info will be logged on device loss.");
+		}
+#endif
+#ifdef VK_EXT_multi_draw
+		if(MultiDrawFeatureEnabled)
+		{
+			m_pfnCmdDrawMultiIndexedEXT = (PFN_vkCmdDrawMultiIndexedEXT)vkGetDeviceProcAddr(m_VKDevice, "vkCmdDrawMultiIndexedEXT");
+			if(m_pfnCmdDrawMultiIndexedEXT == nullptr)
+			{
+				m_MaxMultiDrawCount = 1;
+				log_warn("gfx/vulkan", "VK_EXT_multi_draw was enabled but vkCmdDrawMultiIndexedEXT could not be loaded; using individual draws.");
+			}
 		}
 #endif
 
@@ -6482,12 +6616,28 @@ public:
 
 		m_CanvasWidth = CanvasWidth;
 		m_CanvasHeight = CanvasHeight;
+		m_RequestedApiVersion = (g_Config.m_GfxGLMajor == 1 && g_Config.m_GfxGLMinor >= 4) ?
+			VK_MAKE_API_VERSION(0, 1, 4, 0) : VK_API_VERSION_1_1;
 
 		if(!GetVulkanExtensions(pWindow, vVKExtensions))
 			return -1;
 
 		if(!GetVulkanLayers(vVKLayers))
 			return -1;
+
+		uint32_t LoaderApiVersion = VK_API_VERSION_1_0;
+		auto pfnEnumerateInstanceVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+		if(pfnEnumerateInstanceVersion != nullptr && pfnEnumerateInstanceVersion(&LoaderApiVersion) != VK_SUCCESS)
+			LoaderApiVersion = VK_API_VERSION_1_0;
+		if(m_RequestedApiVersion > LoaderApiVersion)
+		{
+			log_warn("gfx/vulkan", "Vulkan loader supports API %u.%u, requested API 1.4; falling back to Vulkan 1.1.",
+				VK_API_VERSION_MAJOR(LoaderApiVersion), VK_API_VERSION_MINOR(LoaderApiVersion));
+			m_RequestedApiVersion = VK_API_VERSION_1_1;
+			g_Config.m_GfxGLMajor = 1;
+			g_Config.m_GfxGLMinor = 1;
+			g_Config.m_GfxGLPatch = 0;
+		}
 
 		if(!CreateVulkanInstance(vVKLayers, vVKExtensions, true))
 			return -1;
@@ -6520,20 +6670,28 @@ public:
 	 * MEMORY MANAGEMENT
 	 ************************/
 
-	uint32_t FindMemoryType(VkPhysicalDevice PhyDevice, uint32_t TypeFilter, VkMemoryPropertyFlags Properties)
+	uint32_t FindMemoryType(VkPhysicalDevice PhyDevice, uint32_t TypeFilter, VkMemoryPropertyFlags Properties, VkMemoryPropertyFlags PreferredProperties = 0)
 	{
 		VkPhysicalDeviceMemoryProperties MemProperties;
 		vkGetPhysicalDeviceMemoryProperties(PhyDevice, &MemProperties);
 
+		uint32_t FallbackType = 0;
+		bool FoundFallback = false;
 		for(uint32_t i = 0; i < MemProperties.memoryTypeCount; i++)
 		{
 			if((TypeFilter & (1 << i)) && (MemProperties.memoryTypes[i].propertyFlags & Properties) == Properties)
 			{
-				return i;
+				if((MemProperties.memoryTypes[i].propertyFlags & PreferredProperties) == PreferredProperties)
+					return i;
+				if(!FoundFallback)
+				{
+					FallbackType = i;
+					FoundFallback = true;
+				}
 			}
 		}
 
-		return 0;
+		return FallbackType;
 	}
 
 	[[nodiscard]] bool CreateBuffer(VkDeviceSize BufferSize, EMemoryBlockUsage MemUsage, VkBufferUsageFlags BufferUsage, VkMemoryPropertyFlags MemoryProperties, VkBuffer &VKBuffer, SDeviceMemoryBlock &VKBufferMemory)

@@ -46,6 +46,15 @@ class CPlayers : public CComponent
         std::shared_ptr<CManagedTeeRenderInfo> m_pNinjaTeeRenderInfo;
         std::shared_ptr<CManagedTeeRenderInfo> m_pSpectatorTeeRenderInfo;
 
+	// Rebuilt once per render frame instead of rescanning all dummy slots for
+	// every player. The first map includes every slot to preserve the
+	// hook-collision lookup; the other two only include connected slots.
+	int m_aLocalDummySlotByClientId[MAX_CLIENTS] = {};
+	int m_aOtherDummySlotByClientId[MAX_CLIENTS] = {};
+	bool m_aConnectedLocalClient[MAX_CLIENTS] = {};
+	bool m_PredictDummyForRender = false;
+	bool m_DummyRenderLookupReady = false;
+
 public:
         float GetPlayerTargetAngle(
                 const CNetObj_Character *pPrevChar,

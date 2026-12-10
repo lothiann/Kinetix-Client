@@ -2,7 +2,12 @@
 #include <game/client/components/kinetix/kinetix_internal.h>
 #include <engine/external/lz4/lz4.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <limits>
+#include <set>
 
 // =========================================================
 // PHYSICS A* — v1.56.245: time-optimal per-tick search.
@@ -246,9 +251,9 @@ CBotNet::AStarNode CBotNet::PfNodeGet(int Idx) { return PfNodeGet(m_PfSearch, Id
 
 // Compress the active tail into a new segment. Called on the worker thread
 // when the tail reaches PF_NODE_SEG_SIZE. Serialization runs outside any
-// lock (nodes are immutable and the renderer reads them under m_PfDataMutex);
-// publishing the segment takes m_PfSearch.m_SegMutex, freeing the tail m_PfDataMutex.
-void CBotNet::PfCompactNodeSegment(PfAStarSearchState &Search)
+// lock (nodes are immutable and readers hold the corresponding data mutex);
+// publishing the segment takes Search.m_SegMutex, freeing the tail DataMutex.
+void CBotNet::PfCompactNodeSegment(PfAStarSearchState &Search, std::mutex &DataMutex)
 {
 	if(Search.m_Nodes.empty())
 		return;
@@ -278,12 +283,14 @@ void CBotNet::PfCompactNodeSegment(PfAStarSearchState &Search)
 	}
 	// The serialized deep copy owns everything now; free the live tail.
 	{
-		std::lock_guard<std::mutex> DataLock(m_PfDataMutex);
+		std::lock_guard<std::mutex> DataLock(DataMutex);
 		Search.m_Nodes.clear();
 	}
 	dbg_msg("pathfinder", "node compaction: %d nodes, %.1f MB -> %.1f MB (%d segments)",
 		Count, RawMB, CompMB, (int)Search.m_Segs.size());
 }
+
+void CBotNet::PfCompactNodeSegment(PfAStarSearchState &Search) { PfCompactNodeSegment(Search, m_PfDataMutex); }
 
 void CBotNet::PfCompactNodeSegment() { PfCompactNodeSegment(m_PfSearch); }
 
@@ -327,17 +334,6 @@ static int PfEffortIndex()
 	return g_Config.m_KxPfEffort < 0 ? 0 : (g_Config.m_KxPfEffort > 5 ? 5 : g_Config.m_KxPfEffort);
 }
 
-int PfEffortBeamWidth()
-{
-	if(g_Config.m_KxPfEffort == 6)
-	{
-		int v = g_Config.m_KxPfBeamWidth;
-		return v < 8 ? 8 : (v > 4096 ? 4096 : v);
-	}
-	static const int s_aBeamWidths[] = {2048, 2048, 4096, 4096, 4096, 4096};
-	return s_aBeamWidths[PfEffortIndex()];
-}
-
 int PfEffortAStarWeight()
 {
 	if(g_Config.m_KxPfEffort == 6)
@@ -347,29 +343,6 @@ int PfEffortAStarWeight()
 	}
 	static const int s_aWeights[] = {200, 150, 130, 120, 110, 100};
 	return s_aWeights[PfEffortIndex()];
-}
-
-int PfEffortRheaPop()
-{
-	static const int s_aPops[] = {12, 12, 24, 48, 96, 128};
-	return s_aPops[PfEffortIndex()];
-}
-
-int PfEffortRheaGens()
-{
-	if(g_Config.m_KxPfEffort == 6)
-	{
-		int v = g_Config.m_KxPfRheaGenerations;
-		return v < 1 ? 1 : (v > 100 ? 100 : v);
-	}
-	static const int s_aGens[] = {5, 5, 10, 10, 10, 15};
-	return s_aGens[PfEffortIndex()];
-}
-
-int PfEffortMctsIters()
-{
-	static const int s_aIters[] = {300, 300, 600, 1200, 2400, 4800};
-	return s_aIters[PfEffortIndex()];
 }
 
 bool PfEffortScoreDist() { return true; }
@@ -451,6 +424,20 @@ static float PfAStarContextHeuristic(const CBotNet::PfAStarRunContext &Context, 
 			return Field * 2.0f;
 	}
 	return distance(Pos, PfAStarContextGoalPos(Context, Pos)) / 16.0f;
+}
+
+static float PfAStarContextPriority(const CBotNet::PfAStarRunContext &Context, const CBotNet::AStarNode &Node, float Weight)
+{
+	const float F = Node.G + Weight * Node.H;
+	if(!Context.pGridPathDistance || Node.H <= 0.0f)
+		return F;
+
+	// MFF A* Grid (Sosvald & Gemrot): favor the coarse path without pruning
+	// departures from it. Keep G as simulated ticks and H as goal progress.
+	const int X = pf_clamp((int)(Node.Core.Pos.x / 32.0f), 0, Context.MapWidth - 1);
+	const int Y = pf_clamp((int)(Node.Core.Pos.y / 32.0f), 0, Context.MapHeight - 1);
+	const int Excess = Context.pGridPathDistance[Y * Context.MapWidth + X] - CBotNet::PfAStarRunContext::GRID_PATH_TOLERANCE;
+	return Excess > 0 ? F + 5.0f + 5.0f * Excess : F;
 }
 
 static int PfAStarContextBeamWidth(const CBotNet::PfAStarRunContext &Context)
@@ -675,19 +662,17 @@ CBotNet::PfAStarRunContext CBotNet::PfMakeAStarRunContext()
 	Context.MapHeight = m_MapHeight;
 	Context.ExactGoal = m_PfUseExactGoal;
 	Context.ExactGoalPos = m_PfExactGoal;
-	Context.Algorithm = g_Config.m_KxPfAlgorithm;
+	Context.Algorithm = 0;
 	Context.Effort = g_Config.m_KxPfEffort;
-	Context.BeamWidth = g_Config.m_KxPfBeamWidth;
 	Context.Weight = g_Config.m_KxPfAStarWeight;
 	Context.NodeBudget = g_Config.m_KxPfAStarNodeBudget;
-	Context.RheaPopulation = PfEffortRheaPop();
-	Context.RheaGenerations = PfEffortRheaGens();
-	Context.MctsIters = PfEffortMctsIters();
 	Context.HookAngles = PfEffortHookAngles();
 	Context.FreezeSupport = PfEffortFreezeSupport() ? 1 : 0;
 	Context.FastSim = g_Config.m_KxPfFastSim;
-	Context.ChunkSize = m_PfAChunkCur;
-	Context.PolishPasses = g_Config.m_KxPfPolish;
+	Context.ChunkSize = m_PfUseExactGoal ? 8 : 1;
+	Context.PolishPasses = m_PfUseExactGoal ? 2 : 0;
+	Context.Threads = m_PfUseExactGoal ? 0 : pf_clamp(g_Config.m_KxPfThreads, 1, 32);
+	Context.Performance = pf_clamp(g_Config.m_KxPfPerf, 1, 100);
 	Context.GoalIdx = m_PfAGoalIdx;
 	Context.pExpandCount = &m_PfAExpandCount;
 	Context.pBestH = &m_PfABestH;
@@ -695,7 +680,7 @@ CBotNet::PfAStarRunContext CBotNet::PfMakeAStarRunContext()
 	Context.pDataMutex = &m_PfDataMutex;
 	Context.pCancel = &m_PfThreadCancel;
 	Context.LegacyPreview = true;
-	Context.SimStartTick = m_PfSimStartTick;
+	Context.SimStartTick = !m_PfUseExactGoal && m_PfBaseWorld ? m_PfBaseWorld->GameTick() : m_PfSimStartTick;
 	return Context;
 }
 
@@ -796,7 +781,7 @@ if(W > 20.0f)
 	root.H = PfAStarContextHeuristic(Context, root.Core.Pos);
 	*Context.pRootH = root.H;
 	Context.pBestH->store(root.H, std::memory_order_relaxed);
-	root.F = root.G + (float)W * root.H;
+	root.F = PfAStarContextPriority(Context, root, W);
 	root.ParentIdx = -1;
 	root.PrimIdx = -1;
 	root.PrimTicks = 0;
@@ -929,7 +914,7 @@ if(W > 20.0f)
 		child.H = PfAStarContextHeuristic(Context, childPos);
 		if(child.H < Context.pBestH->load(std::memory_order_relaxed))
 			Context.pBestH->store(child.H, std::memory_order_relaxed);
-		child.F = child.G + (float)W * child.H;
+		child.F = PfAStarContextPriority(Context, child, W);
 		child.ParentIdx = curIdx;
 		child.PrimIdx = primIdx;
 		child.PrimTicks = ticks;
@@ -1117,22 +1102,16 @@ if(W > 20.0f)
 				Context.TargetValid, Context.TargetPoint, Context.GoalRadius, Context.WholeFinishTile);
 			if(res.died && !res.reachedFinish)
 				continue;
+			const PfChunkResult &Result = res;
 			PfAState endCore = cur.Core;
-			endCore.Pos = res.endPos;
-			endCore.Vel = res.endVel;
-			endCore.HookState = res.endHookState;
-			endCore.HookPos = res.endHookPos;
-			endCore.HookDir = res.endHookDir;
-			endCore.HookTick = res.endHookTick;
-			endCore.Jumped = res.endJumped;
-			endCore.JumpedTotal = res.endJumpedTotal;
+			PfSeqApplyEnd(endCore, Result);
 			// Chunk edges (more than 1 tick) carry their per-tick trajectory +
 			// hook segments so the renderer draws the real arc (old chunk
 			// rendering scheme); 1-tick edges stay exact chords.
-			const bool ChunkEdge = res.ticksSimulated > 1;
-			const std::vector<vec2> &TrajUse = ChunkEdge ? res.traj : emptyTraj;
-			const std::vector<PfHookSeg> &SegsUse = ChunkEdge ? res.hookSegs : emptySegs;
-			fnPushChild(endCore, res.endFreezeTime, emptyInputs, TrajUse, SegsUse, res.ticksSimulated, res.freezeTicks, res.forbiddenTicks, aCandCodes[ci],
+			const bool ChunkEdge = Result.ticksSimulated > 1;
+			const std::vector<vec2> &TrajUse = ChunkEdge ? Result.traj : emptyTraj;
+			const std::vector<PfHookSeg> &SegsUse = ChunkEdge ? Result.hookSegs : emptySegs;
+			fnPushChild(endCore, Result.endFreezeTime, emptyInputs, TrajUse, SegsUse, Result.ticksSimulated, Result.freezeTicks, Result.forbiddenTicks, aCandCodes[ci],
 				aCands[ci].m_TargetX, aCands[ci].m_TargetY);
 		}
 	if(Context.Algorithm == 1)
@@ -1302,6 +1281,12 @@ void CBotNet::PfAStarUpdatePreviewFor(PfAStarRunContext &Context)
 	PfBuildNodePath(Search, bestIdx, vPath, vSegs);
 	if(vPath.empty())
 		return;
+	if(Context.LivePrefix && Context.pOwner)
+	{
+		std::vector<CNetObj_PlayerInput> vInputs;
+		PfBuildNodeInputs(Search, bestIdx, vInputs);
+		Context.pOwner->RtPfPublishLivePrefix(Context, std::move(vInputs));
+	}
 	if(Context.pPreviewMutex)
 	{
 		std::lock_guard<std::mutex> Lock(*Context.pPreviewMutex);
@@ -1311,97 +1296,172 @@ void CBotNet::PfAStarUpdatePreviewFor(PfAStarRunContext &Context)
 		*Context.pPreviewPath = std::move(vPath);
 }
 
-// RT live planning. The full search takes far longer than a tick, but the
-// parent chain of the most promising open node is already a fully simulated,
-// validated path from the root. Publish it as a playable prefix (replacing the
-// unplayed tail) so the tee starts moving right away; when the search reaches
-// the finish, the verified plan replaces whatever of that prefix is unplayed.
-void CBotNet::RtPfPublishLivePrefix(PfAStarRunContext &Context)
+bool CBotNet::RtPfReplayInputs(PfAStarRunContext &Context, const std::vector<CNetObj_PlayerInput> &vInputs, PfChunkResult &Result)
 {
-	if(!Context.pSearch || !Context.pOwner)
-		return;
-	PfAStarSearchState &Search = *Context.pSearch;
-	if(Search.m_Open.empty() || PfNodeTotal(Search) == 0)
-		return;
-
-	int BestIdx = -1;
-	float BestH = 1e18f;
-	for(const KxPfOpenEnt &ent : Search.m_Open)
+	if(vInputs.empty() || PfSearchCancelled(Context))
+		return false;
+	// Search edges restore only the lattice state and are simulated in a
+	// reused world. Playback positions must come from one continuous run
+	// with the entire character and world state of this anchor.
+	CGameWorld World;
+	World.CopyWorldIsolated(Context.pBaseWorld);
+	CCharacter *pChar = World.GetCharacterById(Context.LocalID);
+	if(!pChar)
+		return false;
+	const CNetObj_PlayerInput Previous = pChar->GetLatestInput();
+	std::vector<CNetObj_PlayerInput> vReplay = vInputs;
+	for(auto &Input : vReplay)
 	{
-		if(ent.Idx < 0 || ent.Idx >= PfNodeTotal(Search))
-			continue;
-		if(ent.H < BestH)
-		{
-			BestH = ent.H;
-			BestIdx = ent.Idx;
-		}
+		Input.m_PlayerFlags = PLAYERFLAG_PLAYING;
+		Input.m_Fire = (Previous.m_Fire + (Previous.m_Fire & 1)) & 0x3f;
+		Input.m_NextWeapon = Previous.m_NextWeapon;
+		Input.m_PrevWeapon = Previous.m_PrevWeapon;
+		Input.m_WantedWeapon = 0;
 	}
-	if(BestIdx < 0)
-		return;
+	PfSimulateChunk(&World, Context.LocalID, pChar, vReplay, Context.SimStartTick, Result,
+		Context.pForbiddenGrid, Context.pCustomFinishGrid, false, Context.ExactGoal, Context.ExactGoalPos,
+		Context.TargetValid, Context.TargetPoint, Context.GoalRadius, Context.WholeFinishTile);
+	if(PfSearchCancelled(Context) || Result.died || Result.forbiddenTicks > 0 ||
+		(!Context.FreezeSupport && Result.freezeTicks > 0 && Context.RootFreeze == 0) || Result.traj.size() < 2)
+		return false;
+	Result.inputs.resize(Result.traj.size() - 1);
+	return true;
+}
 
-	std::vector<CNetObj_PlayerInput> vIn;
-	std::vector<vec2> vPath;
-	std::vector<PfHookSeg> vSegs;
-	PfBuildNodeInputs(Search, BestIdx, vIn);
-	PfBuildNodePath(Search, BestIdx, vPath, vSegs);
-	if(vIn.empty() || vPath.size() != vIn.size() + 1)
+// Replace only the future tail, and only with a replay-checked extension
+// of the inputs we already sent.
+void CBotNet::RtPfPublishLivePrefix(PfAStarRunContext &Context, std::vector<CNetObj_PlayerInput> vInputs)
+{
+	if(vInputs.empty())
 		return;
-
+	{
+		std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+		const int Played = m_RtPfPlayIdx;
+		const int End = Context.LiveBufferLimit > 0 ?
+			std::min((int)vInputs.size(), Played + Context.LiveBufferLimit) : (int)vInputs.size();
+		const int BufferedEnd = m_RtPfOutValid && m_RtPfOutTruncateTo >= 0 ?
+			m_RtPfOutTruncateTo + (int)m_RtPfOutInputs.size() : (int)m_RtPfInputs.size();
+		if(End <= std::max(Played, BufferedEnd))
+			return;
+		vInputs.resize(End);
+	}
+	PfChunkResult Replay;
+	if(!RtPfReplayInputs(Context, vInputs, Replay))
+		return;
 	std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
 	if(m_RtPfRebuildPending.load(std::memory_order_relaxed))
 		return;
-	const int Played = m_RtPfPlayIdx;
-	if(Played < 0 || Played > (int)vIn.size() || Played > (int)m_RtPfInputs.size())
+	const int Played = pf_clamp(m_RtPfPlayIdx, 0, (int)m_RtPfInputs.size());
+	const int End = (int)Replay.inputs.size();
+	if(End <= Played || End <= (int)m_RtPfInputs.size())
 		return;
-	// Never contradict a tick the tee already played.
-	for(int i = 0; i < Played; i++)
+	for(int I = 0; I < Played; ++I)
 	{
-		const CNetObj_PlayerInput &A = m_RtPfInputs[i];
-		const CNetObj_PlayerInput &B = vIn[i];
+		const auto &A = m_RtPfInputs[I];
+		const auto &B = Replay.inputs[I];
 		if(A.m_Direction != B.m_Direction || A.m_Jump != B.m_Jump || A.m_Hook != B.m_Hook ||
 			A.m_TargetX != B.m_TargetX || A.m_TargetY != B.m_TargetY)
 			return;
 	}
-	// Replace the unplayed tail with this prefix.
-	if((int)m_RtPfInputs.size() > Played)
+	m_RtPfOutInputs.assign(Replay.inputs.begin() + Played, Replay.inputs.end());
+	m_RtPfOutPath.assign(Replay.traj.begin() + Played + 1, Replay.traj.end());
+	m_RtPfOutSegs.clear();
+	for(const PfHookSeg &Seg : Replay.hookSegs)
 	{
-		m_RtPfInputs.resize(Played);
-		if((int)m_RtPfPath.size() > Played + 1)
-			m_RtPfPath.resize(Played + 1);
-		for(int i = (int)m_RtPfHookSegs.size() - 1; i >= 0; i--)
-			if(m_RtPfHookSegs[i].tick >= Played)
-				m_RtPfHookSegs.erase(m_RtPfHookSegs.begin() + i);
-	}
-	if((int)m_RtPfPath.size() != Played + 1)
-		return;
-	const int Left = (int)vIn.size() - Played;
-	if(Left <= 0)
-		return;
-	int Space = m_RtPfBufferLimit > 0 ? m_RtPfBufferLimit : Left;
-	if(Space > Left)
-		Space = Left;
-	if(Space <= 0)
-		return;
-	const int Base = (int)m_RtPfInputs.size();
-	m_RtPfInputs.insert(m_RtPfInputs.end(), vIn.begin() + Played, vIn.begin() + Played + Space);
-	m_RtPfPath.insert(m_RtPfPath.end(), vPath.begin() + Played + 1, vPath.begin() + Played + Space + 1);
-	int SegPathCursor = Played + 1;
-	for(int si = 0; si < (int)vSegs.size(); si++)
-	{
-		int PathIdx = -1;
-		for(int I = SegPathCursor; I <= Played + Space; I++)
-		{
-			if(vPath[I] == vSegs[si].teePos)
+		for(int I = Played; I < End; ++I)
+			if(Replay.traj[I + 1] == Seg.teePos)
 			{
-				PathIdx = I;
+				m_RtPfOutSegs.push_back({Seg.teePos, Seg.hookPos, I - Played});
 				break;
 			}
-		}
-		if(PathIdx < 0)
-			break;
-		m_RtPfHookSegs.push_back({vSegs[si].teePos, vSegs[si].hookPos, Base + (PathIdx - 1 - Played)});
-		SegPathCursor = PathIdx + 1;
 	}
+	m_RtPfOutTruncateTo = Played;
+	m_RtPfOutValid = true;
+}
+
+// The native kernel has already replayed this package from its immutable root.
+// Publish only an extension of the exact inputs consumed by the main thread.
+static bool PfNativeSameInput(const CNetObj_PlayerInput &A, const CNetObj_PlayerInput &B)
+{
+	return A.m_Direction == B.m_Direction && A.m_TargetX == B.m_TargetX && A.m_TargetY == B.m_TargetY &&
+	       A.m_Jump == B.m_Jump && A.m_Fire == B.m_Fire && A.m_Hook == B.m_Hook &&
+	       A.m_PlayerFlags == B.m_PlayerFlags && A.m_WantedWeapon == B.m_WantedWeapon &&
+	       A.m_NextWeapon == B.m_NextWeapon && A.m_PrevWeapon == B.m_PrevWeapon;
+}
+
+void CBotNet::RtPfPublishVerifiedPrefix(PfAStarRunContext &Context, const PfChunkResult &Replay)
+{
+	if(!Context.LivePrefix || PfSearchCancelled(Context) || Replay.inputs.empty() || Replay.died ||
+		Replay.freezeTicks != 0 || Replay.forbiddenTicks != 0 || Replay.endFreezeTime != 0 ||
+		Replay.inputs.size() > (size_t)std::numeric_limits<int>::max() ||
+		Replay.traj.size() != Replay.inputs.size() + 1 || Replay.ticksSimulated != (int)Replay.inputs.size() ||
+		Replay.states.size() != Replay.inputs.size() || Replay.freezes.size() != Replay.inputs.size() ||
+		Replay.hookTicks.size() != Replay.hookSegs.size() || Replay.traj.front() != Context.RootCore.Pos)
+		return;
+	std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+	if(PfSearchCancelled(Context) || m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
+		m_RtPfRebuildPending.load(std::memory_order_relaxed) ||
+		m_RtPfFreshRootRequested.load(std::memory_order_relaxed) || Context.SimStartTick != m_RtPfAnchorTick ||
+		m_RtPfInputs.size() > (size_t)std::numeric_limits<int>::max())
+		return;
+	const int Played = m_RtPfPlayIdx;
+	if(Played < 0 || (size_t)Played > m_RtPfInputs.size())
+		return;
+	const int Keep = m_RtPfReady ?
+				 (int)std::min<int64_t>((int64_t)m_RtPfInputs.size(), (int64_t)Played + std::max(0, Context.RtCommitTicks)) :
+				 Played;
+	if((size_t)Keep > Replay.inputs.size() || (int64_t)Context.SimStartTick + Keep > std::numeric_limits<int>::max() ||
+		(!m_RtPfReady && (!m_RtPfAnchorPosted || m_RtPfStartupInputs.size() != (size_t)Played)))
+		return;
+	const int End = Context.LiveBufferLimit > 0 ?
+				(int)std::min<int64_t>((int64_t)Replay.inputs.size(), (int64_t)Played + Context.LiveBufferLimit) :
+				(int)Replay.inputs.size();
+	int64_t BufferedEnd = (int64_t)m_RtPfInputs.size();
+	if(m_RtPfOutValid)
+	{
+		if(m_RtPfOutTruncateTo < 0 || (size_t)m_RtPfOutTruncateTo > m_RtPfInputs.size() ||
+			m_RtPfOutInputs.size() > (size_t)std::numeric_limits<int>::max())
+			return;
+		BufferedEnd = std::max(BufferedEnd, (int64_t)m_RtPfOutTruncateTo + (int64_t)m_RtPfOutInputs.size());
+	}
+	if(End <= Keep || End <= BufferedEnd)
+		return;
+	for(int I = 0; I < Keep; ++I)
+		if(!PfNativeSameInput(m_RtPfInputs[I], Replay.inputs[I]) ||
+			Replay.states[I].Pos != Replay.traj[(size_t)I + 1] || Replay.freezes[I] != 0)
+			return;
+	for(int I = Keep; I < End; ++I)
+		if(Replay.states[I].Pos != Replay.traj[(size_t)I + 1] || Replay.freezes[I] != 0)
+			return;
+	std::vector<RtPfHookSeg> Segments;
+	int PreviousHookTick = -1;
+	for(size_t I = 0; I < Replay.hookSegs.size(); ++I)
+	{
+		const int Tick = Replay.hookTicks[I];
+		const PfHookSeg &Seg = Replay.hookSegs[I];
+		if(Tick <= PreviousHookTick || Tick < 0 || (size_t)Tick >= Replay.inputs.size() ||
+			Seg.teePos != Replay.states[Tick].Pos || Seg.hookPos != Replay.states[Tick].HookPos ||
+			Replay.states[Tick].HookState != HOOK_GRABBED ||
+			(Tick > 0 ? Replay.states[Tick - 1].HookState : Context.RootCore.HookState) == HOOK_GRABBED)
+			return;
+		PreviousHookTick = Tick;
+		if(Tick >= Keep && Tick < End)
+			Segments.push_back({Seg.teePos, Seg.hookPos, Tick - Keep});
+	}
+	if(PfSearchCancelled(Context) || m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
+		m_RtPfRebuildPending.load(std::memory_order_relaxed) ||
+		m_RtPfFreshRootRequested.load(std::memory_order_relaxed))
+		return;
+	m_RtPfOutInputs.assign(Replay.inputs.begin() + Keep, Replay.inputs.begin() + End);
+	m_RtPfOutPath.assign(Replay.traj.begin() + (size_t)Keep + 1, Replay.traj.begin() + (size_t)End + 1);
+	m_RtPfOutStates.assign(Replay.states.begin() + Keep, Replay.states.begin() + End);
+	m_RtPfOutFreeze.assign(Replay.freezes.begin() + Keep, Replay.freezes.begin() + End);
+	m_RtPfOutSegs = std::move(Segments);
+	m_RtPfOutTruncateTo = Keep;
+	m_RtPfOutRoot = {m_RtPfEpoch, Context.SimStartTick + Keep, Keep,
+		Keep > 0 ? Replay.states[Keep - 1] : Context.RootCore,
+		Keep > 0 ? Replay.freezes[Keep - 1] : Context.RootFreeze};
+	m_RtPfOutValid = true;
 }
 
 // Final reconstruction: full input package + trajectory from the root to
@@ -1428,10 +1488,23 @@ void CBotNet::PfAStarReconstruct()
 		m_PfCurFreezeTime = m_PfARefinedEndFreeze;
 		return;
 	}
+	// Ordinary routes come only from the new kernel's native-verified package.
+	// An incomplete or rejected package must never fall back to the legacy tree.
+	if(!m_PfUseExactGoal)
+	{
+		m_PfAGoalIdx = -1;
+		m_PfAPathReady = false;
+		m_PfFullInputs.clear();
+		std::lock_guard<std::mutex> Lock(m_PfDataMutex);
+		m_PfVPath.clear();
+		m_PfVHookSegs.clear();
+		return;
+	}
 	if(m_PfAGoalIdx < 0 || m_PfAGoalIdx >= PfNodeTotal())
 		return;
 	const AStarNode GoalNode = PfNodeGet(m_PfAGoalIdx);
-	if(!PfEffortFreezeSupport() && GoalNode.FreezeChainTicks > 0)
+	const bool FreezeSupport = PfEffortFreezeSupport();
+	if(!FreezeSupport && GoalNode.FreezeChainTicks > 0)
 	{
 		dbg_msg("pathfinder", "reconstruction rejected: goal node carries %d freeze ticks", GoalNode.FreezeChainTicks);
 		m_PfAGoalIdx = -1;
@@ -1444,8 +1517,8 @@ void CBotNet::PfAStarReconstruct()
 		return;
 	}
 
-	PfAStarResimulatePath(m_PfAGoalIdx);
 	PfBuildNodeInputs(m_PfSearch, m_PfAGoalIdx, m_PfFullInputs);
+	PfAStarResimulatePath(m_PfAGoalIdx);
 	m_PfFullInputsIdx = 0;
 	m_PfCurPos = GoalNode.Core.Pos;
 	m_PfCurVel = GoalNode.Core.Vel;
@@ -1939,6 +2012,1251 @@ bool CBotNet::PfSearchCancelled(const PfAStarRunContext &Context) const
 		(Context.pRebuildPending && Context.pRebuildPending->load(std::memory_order_relaxed));
 }
 
+namespace PfOrdinary
+{
+	using TClock = std::chrono::steady_clock;
+
+	struct SMotion
+	{
+		CNetObj_CharacterCore m_Net{};
+		vec2 m_Prev{};
+		int m_JumpedTotal = 0;
+		int m_Tick = 0;
+		int m_Start = -1;
+		int m_Finish = -1;
+	};
+
+	struct SAction
+	{
+		int16_t m_X = 0;
+		int16_t m_Y = -1000;
+		int8_t m_Direction = 0;
+		uint8_t m_Jump = 0;
+		uint8_t m_Hook = 0;
+
+		CNetObj_PlayerInput Input(const CNetObj_PlayerInput &Counters) const
+		{
+			CNetObj_PlayerInput Input = Counters;
+			Input.m_TargetX = m_X;
+			Input.m_TargetY = m_Y;
+			Input.m_Direction = m_Direction;
+			Input.m_Jump = m_Jump;
+			Input.m_Hook = m_Hook;
+			Input.m_PlayerFlags = PLAYERFLAG_PLAYING;
+			return Input;
+		}
+	};
+
+	static vec2 Position(const SMotion &State) { return vec2(State.m_Net.m_X, State.m_Net.m_Y); }
+	static vec2 Velocity(const SMotion &State) { return vec2(State.m_Net.m_VelX / 256.0f, State.m_Net.m_VelY / 256.0f); }
+
+	static bool Cancelled(const CBotNet::PfAStarRunContext &Context)
+	{
+		return (Context.pCancel && Context.pCancel->load(std::memory_order_relaxed)) ||
+		       (Context.pRebuildPending && Context.pRebuildPending->load(std::memory_order_relaxed)) ||
+		       (Context.LivePrefix && Context.pOwner &&
+			       (Context.pOwner->m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
+				       Context.pOwner->m_RtPfFreshRootRequested.load(std::memory_order_relaxed)));
+	}
+
+	// A state represents the next server tile phase, before that phase's movement.
+	// Finishing therefore consumes no extra input or movement tick.
+	class CPhase
+	{
+		const CCollision &m_Collision;
+		const unsigned char *m_pForbidden;
+		const unsigned char *m_pFinish;
+		const bool m_TargetValid;
+		const vec2 m_TargetPoint;
+		const float m_GoalRadius;
+
+		bool Unsupported(int Index) const
+		{
+			return m_Collision.IsTeleport(Index) || m_Collision.IsEvilTeleport(Index) ||
+			       m_Collision.IsCheckTeleport(Index) || m_Collision.IsCheckEvilTeleport(Index);
+		}
+
+	public:
+		CPhase(const CCollision &Collision, const CBotNet::PfAStarRunContext &Context) :
+			m_Collision(Collision), m_pForbidden(Context.pForbiddenGrid), m_pFinish(Context.TargetValid ? nullptr : Context.pCustomFinishGrid), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint), m_GoalRadius(Context.GoalRadius)
+		{
+		}
+
+		bool Corners(vec2 Pos, int Tile) const
+		{
+			constexpr float Delta = CCharacterCore::PhysicalSize() / 3.0f;
+			for(float x : {-Delta, Delta})
+				for(float y : {-Delta, Delta})
+				{
+					const int Index = m_Collision.GetPureMapIndex(Pos + vec2(x, y));
+					if(m_Collision.GetTileIndex(Index) == Tile || m_Collision.GetFrontTileIndex(Index) == Tile)
+						return true;
+				}
+			return false;
+		}
+
+		bool Apply(SMotion &State) const
+		{
+			if(State.m_Tick == std::numeric_limits<int>::max())
+				return false;
+			const vec2 Pos = Position(State);
+			const int Width = m_Collision.GetWidth(), Height = m_Collision.GetHeight();
+			if(Pos.x < -200 * 32.0f || Pos.y < -200 * 32.0f ||
+				Pos.x > (Width + 200.0f) * 32 || Pos.y > (Height + 200.0f) * 32)
+				return false;
+			std::array<int, 256> aIndices;
+			int Count = m_Collision.GetMapIndicesBuf(State.m_Prev, Pos, aIndices.data(), (int)aIndices.size());
+			std::vector<int> Overflow;
+			const int *pIndices = aIndices.data();
+			if(Count < 0)
+			{
+				Overflow = m_Collision.GetMapIndices(State.m_Prev, Pos);
+				Count = (int)Overflow.size();
+				pIndices = Overflow.data();
+			}
+			if(Count == 0)
+			{
+				aIndices[0] = m_Collision.GetMapIndex(Pos);
+				pIndices = aIndices.data();
+				Count = 1;
+			}
+			bool Valid = false, Start = false, Finish = false, Hazard = false;
+			for(int i = 0; i < Count; ++i)
+			{
+				const int Index = pIndices[i];
+				if(Index < 0)
+					continue;
+				Valid = true;
+				for(int Tile : {m_Collision.GetTileIndex(Index), m_Collision.GetFrontTileIndex(Index)})
+				{
+					Start |= Tile == TILE_START;
+					Finish |= Tile == TILE_FINISH;
+					Hazard |= Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE;
+				}
+				Hazard |= Unsupported(Index);
+			}
+			Start |= Valid && Corners(Pos, TILE_START);
+			Finish |= Valid && Corners(Pos, TILE_FINISH);
+			// Painted masks also apply in plain air, where GetMapIndex returns -1.
+			if(m_pFinish)
+				Finish = PfLineTouchesForbidden(m_pFinish, Width, Height, State.m_Prev, Pos);
+			if(m_TargetValid)
+				Finish = distance(Pos, m_TargetPoint) <= m_GoalRadius;
+			if(Start)
+				State.m_Start = State.m_Tick + 1;
+			if(Finish)
+				State.m_Finish = State.m_Tick + 1;
+			return !Hazard && !Corners(Pos, TILE_DEATH) &&
+			       !Unsupported(m_Collision.GetPureMapIndex(Pos)) &&
+			       !PfLineTouchesForbidden(m_pForbidden, Width, Height, State.m_Prev, Pos);
+		}
+	};
+
+	struct SSample
+	{
+		CNetObj_CharacterCore m_Net{};
+		int m_JumpedTotal = 0;
+	};
+
+	static bool SameSample(const SSample &A, const SSample &B)
+	{
+		const auto &X = A.m_Net;
+		const auto &Y = B.m_Net;
+		return X.m_X == Y.m_X && X.m_Y == Y.m_Y && X.m_VelX == Y.m_VelX && X.m_VelY == Y.m_VelY &&
+		       X.m_HookState == Y.m_HookState && X.m_HookTick == Y.m_HookTick &&
+		       X.m_HookX == Y.m_HookX && X.m_HookY == Y.m_HookY && X.m_HookDx == Y.m_HookDx && X.m_HookDy == Y.m_HookDy &&
+		       X.m_HookedPlayer == Y.m_HookedPlayer && X.m_Jumped == Y.m_Jumped &&
+		       X.m_Direction == Y.m_Direction && X.m_Angle == Y.m_Angle && A.m_JumpedTotal == B.m_JumpedTotal;
+	}
+
+	static bool Capture(CGameWorld &World, int LocalID, SMotion &State)
+	{
+		CCharacter *pCharacter = World.GetCharacterById(LocalID);
+		if(!pCharacter)
+			return false;
+		const CCharacterCore &Core = *pCharacter->Core();
+		if(pCharacter->m_FreezeTime != 0 || Core.m_IsInFreeze || Core.m_DeepFrozen || Core.m_LiveFrozen || Core.m_NewHook)
+			return false;
+		Core.Write(&State.m_Net);
+		State.m_Prev = pCharacter->m_PrevPos;
+		State.m_JumpedTotal = Core.m_JumpedTotal;
+		return Core.m_Pos == Position(State) && pCharacter->m_Pos == Core.m_Pos;
+	}
+
+	// All physical steps use the existing prediction world. SMotion is only a
+	// search key and race-clock projection; it is never used to restore physics.
+	class CNativeSimulation
+	{
+		CGameWorld m_World;
+		const CBotNet::PfAStarRunContext &m_Context;
+		const int m_RootInputCount;
+
+	public:
+		CNativeSimulation(const CBotNet::PfAStarRunContext &Context, int RootInputCount) :
+			m_Context(Context), m_RootInputCount(RootInputCount)
+		{
+		}
+
+		bool Restore(const CGameWorld &Parent)
+		{
+			return m_Context.FastSim ? m_World.RestoreWorldForSimulation(Parent) :
+						   m_World.CopyWorldForSimulation(Parent);
+		}
+		CGameWorld &World() { return m_World; }
+
+		bool Step(SMotion &State, const CNetObj_PlayerInput &Input)
+		{
+			CCharacter *pCharacter = m_World.GetCharacterById(m_Context.LocalID);
+			if(!pCharacter || State.m_Finish >= 0 || m_World.GameTick() == std::numeric_limits<int>::max() ||
+				State.m_Tick >= std::numeric_limits<int>::max() - 1 ||
+				(int64_t)m_RootInputCount + State.m_Tick >= std::numeric_limits<int>::max())
+				return false;
+			const CCharacterCore &Core = *pCharacter->Core();
+			if(Input.m_Hook && (Core.m_HookState == HOOK_FLYING || Core.m_HookState == HOOK_GRABBED) &&
+				Core.m_HookTick == std::numeric_limits<int>::max())
+				return false;
+			if(Input.m_Jump && !(Core.m_Jumped & 3) &&
+				Core.m_JumpedTotal == std::numeric_limits<int>::max() &&
+				!m_World.Collision()->IsOnGround(Core.m_Pos, CCharacterCore::PhysicalSize()))
+				return false;
+			if(m_Context.LivePrefix && m_Context.pRtExternalInputs)
+			{
+				const auto &External = *m_Context.pRtExternalInputs;
+				const int NextTick = m_World.GameTick() + 1;
+				const auto HeldEnd = std::lower_bound(External.begin(), External.end(), 0,
+					[](const auto &Entry, int Tick) { return Entry.Tick < Tick; });
+				const auto RemoteBegin = std::lower_bound(HeldEnd, External.end(), NextTick,
+					[](const auto &Entry, int Tick) { return Entry.Tick < Tick; });
+				auto Dispatch = [&](bool Direct) {
+					auto Apply = [&](int ID, const CNetObj_PlayerInput &Value) {
+						if(CCharacter *pOther = m_World.GetCharacterById(ID))
+						{
+							if(Direct)
+								pOther->OnDirectInput(&Value);
+							else
+								pOther->OnPredictedInput(&Value);
+						}
+					};
+					bool LocalApplied = false;
+					for(auto It = External.begin(); It != HeldEnd; ++It)
+					{
+						if(!LocalApplied && m_Context.LocalID < It->ClientId)
+						{
+							Apply(m_Context.LocalID, Input);
+							LocalApplied = true;
+						}
+						Apply(It->ClientId, It->Input);
+					}
+					if(!LocalApplied)
+						Apply(m_Context.LocalID, Input);
+					for(auto It = RemoteBegin; It != External.end() && It->Tick == NextTick; ++It)
+						Apply(It->ClientId, It->Input);
+				};
+				Dispatch(true);
+				++m_World.m_GameTick;
+				Dispatch(false);
+			}
+			else
+			{
+				pCharacter->OnDirectInput(&Input);
+				++m_World.m_GameTick;
+				pCharacter->OnPredictedInput(&Input);
+			}
+			m_World.Tick();
+			++State.m_Tick;
+			if(!Capture(m_World, m_Context.LocalID, State))
+				return false;
+			return CPhase(*m_World.Collision(), m_Context).Apply(State);
+		}
+
+		std::shared_ptr<CGameWorld> Snapshot()
+		{
+			auto pWorld = std::make_shared<CGameWorld>();
+			return pWorld->CopyWorldForSimulation(m_World) ? pWorld : nullptr;
+		}
+	};
+
+	// Eight-neighbour distance map and local interpolation from the supplied
+	// prototype. This guide is independent of the legacy tab/RT flow fields.
+	class CGuide
+	{
+		int m_Width;
+		int m_Height;
+		bool m_HasGoal = false;
+		std::vector<float> m_vDistance;
+		std::vector<uint8_t> m_vOpen;
+		const bool m_TargetValid;
+		const vec2 m_TargetPoint;
+		const float m_GoalRadius;
+		static constexpr float CELL = 32.0f;
+
+		bool TargetCell(int x, int y) const
+		{
+			const vec2 Nearest(std::clamp(m_TargetPoint.x, x * CELL, (x + 1) * CELL),
+				std::clamp(m_TargetPoint.y, y * CELL, (y + 1) * CELL));
+			return distance(Nearest, m_TargetPoint) <= m_GoalRadius;
+		}
+
+	public:
+		CGuide(const CCollision &Collision, const CBotNet::PfAStarRunContext &Context) :
+			m_Width(Collision.GetWidth()), m_Height(Collision.GetHeight()), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint), m_GoalRadius(Context.GoalRadius)
+		{
+			m_vDistance.assign((size_t)m_Width * m_Height, 1e20f);
+			m_vOpen.assign(m_vDistance.size(), 0);
+			using TItem = std::pair<float, int>;
+			std::priority_queue<TItem, std::vector<TItem>, std::greater<TItem>> Queue;
+			for(int y = 0; y < m_Height; ++y)
+				for(int x = 0; x < m_Width; ++x)
+				{
+					const int Index = y * m_Width + x;
+					const int Game = Collision.GetTileIndex(Index), Front = Collision.GetFrontTileIndex(Index);
+					const auto Block = [](int Tile) {
+						return Tile == TILE_SOLID || Tile == TILE_NOHOOK || Tile == TILE_FREEZE ||
+						       Tile == TILE_DFREEZE || Tile == TILE_LFREEZE || Tile == TILE_DEATH;
+					};
+					m_vOpen[Index] = !Block(Game) && !Block(Front) &&
+							 (!Context.pForbiddenGrid || !Context.pForbiddenGrid[Index]);
+					const bool Goal = m_TargetValid             ? TargetCell(x, y) :
+							  Context.pCustomFinishGrid ? Context.pCustomFinishGrid[Index] != 0 :
+										      Game == TILE_FINISH || Front == TILE_FINISH;
+					if(m_vOpen[Index] && Goal)
+					{
+						m_HasGoal = true;
+						const float Distance = m_TargetValid ?
+									       std::max(distance(vec2(x * CELL + CELL / 2, y * CELL + CELL / 2), m_TargetPoint) - m_GoalRadius, 0.0f) :
+									       0.0f;
+						m_vDistance[Index] = Distance;
+						Queue.emplace(Distance, Index);
+					}
+				}
+			while(!Queue.empty() && !Cancelled(Context))
+			{
+				const auto [Distance, Index] = Queue.top();
+				Queue.pop();
+				if(Distance != m_vDistance[Index])
+					continue;
+				const int x = Index % m_Width, y = Index / m_Width;
+				for(int dy = -1; dy <= 1; ++dy)
+					for(int dx = -1; dx <= 1; ++dx)
+					{
+						if((dx == 0 && dy == 0) || x + dx < 0 || x + dx >= m_Width || y + dy < 0 || y + dy >= m_Height)
+							continue;
+						const int NextIndex = Index + dy * m_Width + dx;
+						if(!m_vOpen[NextIndex] || (dx && dy && (!m_vOpen[Index + dx] || !m_vOpen[Index + dy * m_Width])))
+							continue;
+						const float Next = Distance + CELL * ((dx && dy) ? 1.41421356237f : 1.0f);
+						if(Next < m_vDistance[NextIndex])
+						{
+							m_vDistance[NextIndex] = Next;
+							Queue.emplace(Next, NextIndex);
+						}
+					}
+			}
+		}
+
+		bool HasGoal() const { return m_HasGoal; }
+
+		float Distance(vec2 Pos) const
+		{
+			const int x = std::clamp((int)(Pos.x / CELL), 0, m_Width - 1);
+			const int y = std::clamp((int)(Pos.y / CELL), 0, m_Height - 1);
+			if(m_TargetValid && m_vOpen[y * m_Width + x] && TargetCell(x, y))
+				return std::max(distance(Pos, m_TargetPoint) - m_GoalRadius, 0.0f);
+			const float Center = m_vDistance[y * m_Width + x];
+			float Result = 1e20f;
+			for(int dy = -1; dy <= 1; ++dy)
+				for(int dx = -1; dx <= 1; ++dx)
+				{
+					const int xx = x + dx, yy = y + dy;
+					if(xx < 0 || yy < 0 || xx >= m_Width || yy >= m_Height)
+						continue;
+					const float Distance = m_vDistance[yy * m_Width + xx];
+					if(Distance > Center + CELL * 2 || Distance >= 1e19f)
+						continue;
+					const vec2 CenterPos(xx * CELL + CELL / 2, yy * CELL + CELL / 2);
+					Result = std::min(Result, Distance + distance(CenterPos, Pos));
+				}
+			return Result;
+		}
+
+		vec2 Flow(vec2 Pos) const
+		{
+			const int x = std::clamp((int)(Pos.x / CELL), 0, m_Width - 1);
+			const int y = std::clamp((int)(Pos.y / CELL), 0, m_Height - 1);
+			if(m_TargetValid && m_vOpen[y * m_Width + x] && TargetCell(x, y))
+			{
+				const vec2 Delta = m_TargetPoint - Pos;
+				return length(Delta) > 0.01f ? normalize(Delta) : vec2(0, 0);
+			}
+			float Best = m_vDistance[y * m_Width + x];
+			vec2 Target(x * CELL + CELL / 2, y * CELL + CELL / 2);
+			for(int dy = -1; dy <= 1; ++dy)
+				for(int dx = -1; dx <= 1; ++dx)
+				{
+					const int xx = x + dx, yy = y + dy;
+					if(xx < 0 || yy < 0 || xx >= m_Width || yy >= m_Height ||
+						(dx && dy && (!m_vOpen[y * m_Width + xx] || !m_vOpen[yy * m_Width + x])))
+						continue;
+					if(m_vDistance[yy * m_Width + xx] < Best)
+					{
+						Best = m_vDistance[yy * m_Width + xx];
+						Target = vec2(xx * CELL + CELL / 2, yy * CELL + CELL / 2);
+					}
+				}
+			const vec2 Delta = Target - Pos;
+			return length(Delta) > 0.01f ? normalize(Delta) : vec2(0, 0);
+		}
+	};
+
+	struct SKey
+	{
+		std::array<int, 13> m_a{};
+		bool operator==(const SKey &Other) const { return m_a == Other.m_a; }
+	};
+
+	struct SKeyHash
+	{
+		size_t operator()(const SKey &Key) const
+		{
+			uint64_t Hash = 0xCBF29CE484222325ull;
+			for(int Value : Key.m_a)
+			{
+				Hash ^= (uint32_t)Value;
+				Hash *= 0x100000001B3ull;
+			}
+			return (size_t)Hash;
+		}
+	};
+
+	static SKey Key(const SMotion &State)
+	{
+		const auto &Net = State.m_Net;
+		const auto Quantize = [](int Value, int Step) { return (int)std::floor((double)Value / Step + 0.5); };
+		SKey Key;
+		Key.m_a = {Quantize(Net.m_X, 6), Quantize(Net.m_Y, 6), Quantize(Net.m_VelX, 3 * 256), Quantize(Net.m_VelY, 3 * 256),
+			Net.m_Jumped, State.m_JumpedTotal, Net.m_HookState,
+			Net.m_HookState > HOOK_IDLE ? Quantize(Net.m_HookX - Net.m_X, 8) : 0,
+			Net.m_HookState > HOOK_IDLE ? Quantize(Net.m_HookY - Net.m_Y, 8) : 0,
+			Net.m_HookState == HOOK_FLYING ? Quantize(Net.m_HookDx, 32) : 0,
+			Net.m_HookState == HOOK_FLYING ? Quantize(Net.m_HookDy, 32) : 0,
+			Net.m_HookState == HOOK_FLYING ? Net.m_HookTick / 4 : 0, State.m_Start >= 0};
+		return Key;
+	}
+
+	struct SRecord
+	{
+		int m_Parent = -1;
+		SAction m_Action;
+		uint8_t m_Hold = 0;
+		std::array<SSample, 5> m_aSamples;
+	};
+
+	struct SFront
+	{
+		SMotion m_State;
+		SKey m_Key;
+		float m_Rank = 0;
+		float m_Cost = 0;
+		int m_Record = 0;
+		std::shared_ptr<CGameWorld> m_pWorld;
+	};
+
+	struct SFrontCompare
+	{
+		bool operator()(const SFront &A, const SFront &B) const
+		{
+			if(A.m_Rank != B.m_Rank)
+				return A.m_Rank < B.m_Rank;
+			return A.m_Record < B.m_Record;
+		}
+	};
+
+	static std::vector<SAction> Actions(const SMotion &State, const CCollision &Collision)
+	{
+		std::vector<SAction> Out;
+		std::vector<std::pair<int, int>> Aims;
+		const auto &Net = State.m_Net;
+		if(Net.m_HookState == HOOK_GRABBED || Net.m_HookState == HOOK_FLYING)
+			Aims.emplace_back(0, -1000);
+		else
+		{
+			const vec2 Pos = Position(State);
+			for(int i = 0; i < 36; ++i)
+			{
+				const float Angle = i * 2.0f * pi / 36;
+				const int x = round_to_int(std::cos(Angle) * 1000);
+				const int y = round_to_int(std::sin(Angle) * 1000);
+				const vec2 Direction = normalize(vec2(x, y));
+				vec2 Hit;
+				const int Tile = Collision.IntersectLineTeleHook(Pos + Direction * 42.0f, Pos + Direction * 380.0f, &Hit, nullptr);
+				if(Tile != 0 && Tile != TILE_NOHOOK && Tile != TILE_TELEINHOOK)
+					Aims.emplace_back(x, y);
+			}
+		}
+		const bool JumpPossible = !(Net.m_Jumped & 1) &&
+					  (!(Net.m_Jumped & 2) || Collision.IsOnGround(Position(State), CCharacterCore::PhysicalSize()));
+		for(int Direction : {-1, 0, 1})
+			for(int Jump = 0; Jump <= (JumpPossible ? 1 : 0); ++Jump)
+			{
+				SAction Base;
+				Base.m_Direction = (int8_t)Direction;
+				Base.m_Jump = (uint8_t)Jump;
+				Out.push_back(Base);
+				if(Net.m_HookState == HOOK_IDLE || Net.m_HookState == HOOK_GRABBED || Net.m_HookState == HOOK_FLYING)
+					for(auto [x, y] : Aims)
+					{
+						SAction Hook = Base;
+						Hook.m_Hook = 1;
+						Hook.m_X = (int16_t)x;
+						Hook.m_Y = (int16_t)y;
+						Out.push_back(Hook);
+					}
+			}
+		return Out;
+	}
+
+	struct SChild
+	{
+		SMotion m_State;
+		std::array<SSample, 5> m_aSamples;
+		std::shared_ptr<CGameWorld> m_pWorld;
+		int m_Hold = 0;
+		bool m_Valid = false;
+	};
+
+	// Persistent helpers evaluate one parent's numbered actions. Each helper
+	// restores the complete parent world into its own scratch world. The only
+	// frontier/history writer is the coordinator, after the batch barrier.
+	class CNativePool
+	{
+		const CBotNet::PfAStarRunContext &m_Context;
+		const CNetObj_PlayerInput m_Counters;
+		std::vector<std::unique_ptr<CNativeSimulation>> m_vWorkers;
+		std::vector<std::thread> m_vThreads;
+		std::vector<SChild> m_vResults;
+		std::mutex m_Mutex;
+		std::condition_variable m_Start;
+		std::condition_variable m_Done;
+		uint64_t m_Generation = 0;
+		bool m_Stop = false;
+		int m_Remaining = 0;
+		const SFront *m_pParent = nullptr;
+		const std::vector<SAction> *m_pActions = nullptr;
+
+		void Evaluate(int Worker)
+		{
+			CNativeSimulation &Simulation = *m_vWorkers[Worker];
+			for(size_t Index = Worker; Index < m_pActions->size(); Index += m_vWorkers.size())
+			{
+				SChild &Child = m_vResults[Index];
+				if(Cancelled(m_Context) || !Simulation.Restore(*m_pParent->m_pWorld))
+					continue;
+				Child.m_State = m_pParent->m_State;
+				const CNetObj_PlayerInput Input = (*m_pActions)[Index].Input(m_Counters);
+				Child.m_Valid = true;
+				for(int Tick = 0; Tick < 5; ++Tick)
+				{
+					const SMotion Before = Child.m_State;
+					if(Cancelled(m_Context) || !Simulation.Step(Child.m_State, Input))
+					{
+						Child.m_Valid = false;
+						break;
+					}
+					Child.m_aSamples[Child.m_Hold++] = {Child.m_State.m_Net, Child.m_State.m_JumpedTotal};
+					if(Child.m_State.m_Finish >= 0)
+						break;
+					const auto &A = Before.m_Net;
+					const auto &B = Child.m_State.m_Net;
+					const bool Attach = A.m_HookState == HOOK_FLYING && B.m_HookState == HOOK_GRABBED;
+					const bool Side = A.m_HookState == HOOK_GRABBED && B.m_HookState == HOOK_GRABBED &&
+							  ((A.m_HookX - A.m_X) < 0) != ((B.m_HookX - B.m_X) < 0);
+					const bool Released = (A.m_HookState != HOOK_IDLE && B.m_HookState == HOOK_IDLE) ||
+							      ((A.m_Jumped & 1) && !(B.m_Jumped & 1));
+					const bool JumpFired = !(A.m_Jumped & 1) && (B.m_Jumped & 1);
+					if(Attach || Side || Released || JumpFired || ((A.m_Jumped & 2) && !(B.m_Jumped & 2)))
+						break;
+				}
+				if(Child.m_Valid)
+				{
+					Child.m_pWorld = Simulation.Snapshot();
+					Child.m_Valid = Child.m_pWorld != nullptr;
+				}
+				else
+					Child.m_Valid = false;
+			}
+		}
+
+		void Work(int Worker)
+		{
+			uint64_t Generation = 0;
+			std::unique_lock<std::mutex> Lock(m_Mutex);
+			for(;;)
+			{
+				m_Start.wait(Lock, [&] { return m_Stop || m_Generation != Generation; });
+				if(m_Stop)
+					return;
+				Generation = m_Generation;
+				Lock.unlock();
+				Evaluate(Worker);
+				Lock.lock();
+				if(--m_Remaining == 0)
+					m_Done.notify_one();
+			}
+		}
+
+	public:
+		CNativePool(const CBotNet::PfAStarRunContext &Context, const CNetObj_PlayerInput &Counters, int RootInputCount) :
+			m_Context(Context), m_Counters(Counters)
+		{
+			const int Count = pf_clamp(Context.Threads, 1, 32);
+			m_vWorkers.reserve(Count);
+			m_vThreads.reserve(Count - 1);
+			for(int Worker = 0; Worker < Count; ++Worker)
+				m_vWorkers.push_back(std::make_unique<CNativeSimulation>(Context, RootInputCount));
+			for(int Worker = 1; Worker < Count; ++Worker)
+				m_vThreads.emplace_back(&CNativePool::Work, this, Worker);
+		}
+
+		~CNativePool()
+		{
+			{
+				std::lock_guard<std::mutex> Lock(m_Mutex);
+				m_Stop = true;
+			}
+			m_Start.notify_all();
+			for(auto &Thread : m_vThreads)
+				Thread.join();
+		}
+
+		bool Run(const SFront &Parent, const std::vector<SAction> &Actions)
+		{
+			m_vResults.clear();
+			m_vResults.resize(Actions.size());
+			if(m_vThreads.empty())
+			{
+				m_pParent = &Parent;
+				m_pActions = &Actions;
+				Evaluate(0);
+				return !Cancelled(m_Context);
+			}
+			{
+				std::lock_guard<std::mutex> Lock(m_Mutex);
+				m_pParent = &Parent;
+				m_pActions = &Actions;
+				m_Remaining = (int)m_vThreads.size();
+				++m_Generation;
+			}
+			m_Start.notify_all();
+			Evaluate(0);
+			std::unique_lock<std::mutex> Lock(m_Mutex);
+			m_Done.wait(Lock, [&] { return m_Remaining == 0; });
+			return !Cancelled(m_Context);
+		}
+
+		SChild &Result(size_t Index) { return m_vResults[Index]; }
+	};
+
+	static bool BuildChain(const std::vector<SRecord> &History, int Endpoint, std::vector<int> &Chain)
+	{
+		Chain.clear();
+		for(int Index = Endpoint; Index > 0;)
+		{
+			if(Index >= (int)History.size() || History[Index].m_Parent < 0 || History[Index].m_Parent >= Index)
+				return false;
+			Chain.push_back(Index);
+			Index = History[Index].m_Parent;
+		}
+		std::reverse(Chain.begin(), Chain.end());
+		return true;
+	}
+
+	static bool MatchesPrefix(const std::vector<SRecord> &History, int Endpoint, const CNetObj_PlayerInput &Counters,
+		const std::vector<CNetObj_PlayerInput> &Prefix, std::vector<int> &Chain)
+	{
+		if(Prefix.empty())
+			return true;
+		if(!BuildChain(History, Endpoint, Chain))
+			return false;
+		size_t Tick = 0;
+		for(int Index : Chain)
+		{
+			const SRecord &Record = History[Index];
+			if(Record.m_Hold == 0 || Record.m_Hold > 5)
+				return false;
+			const CNetObj_PlayerInput Input = Record.m_Action.Input(Counters);
+			for(int I = 0; I < Record.m_Hold && Tick < Prefix.size(); ++I, ++Tick)
+				if(!PfNativeSameInput(Input, Prefix[Tick]))
+					return false;
+			if(Tick == Prefix.size())
+				return true;
+		}
+		return false;
+	}
+
+	static bool SamePrng(const CGameWorld &A, const CGameWorld &B)
+	{
+		if(!A.m_Core.m_pPrng || !B.m_Core.m_pPrng)
+			return A.m_Core.m_pPrng == B.m_Core.m_pPrng;
+		const auto X = A.m_Core.m_pPrng->SaveState();
+		const auto Y = B.m_Core.m_pPrng->SaveState();
+		return X.m_State == Y.m_State && X.m_Increment == Y.m_Increment && X.m_Seeded == Y.m_Seeded;
+	}
+
+	// Ordinary Stop retains its incumbent through the acceptance replay. RT
+	// cancellation invalidates the root, so its replay must stop immediately.
+	static bool Verify(const CBotNet::PfAStarRunContext &Context, const CGameWorld &RootWorld,
+		const SMotion &Root, const CNetObj_PlayerInput &Counters, int RootInputCount, const std::vector<SRecord> &History,
+		int Endpoint, const SMotion &End, const CGameWorld &EndWorld, PfChunkResult &Out)
+	{
+		std::vector<int> Chain;
+		if((Context.LivePrefix && Cancelled(Context)) || !BuildChain(History, Endpoint, Chain))
+			return false;
+		CNativeSimulation Replay(Context, RootInputCount);
+		if((Context.LivePrefix && Cancelled(Context)) || !Replay.Restore(RootWorld))
+			return false;
+		SMotion Actual;
+		if(!Capture(Replay.World(), Context.LocalID, Actual) ||
+			!CPhase(*Replay.World().Collision(), Context).Apply(Actual) ||
+			!SameSample({Root.m_Net, Root.m_JumpedTotal}, {Actual.m_Net, Actual.m_JumpedTotal}) ||
+			Actual.m_Prev != Root.m_Prev || Actual.m_Start != Root.m_Start || Actual.m_Finish != Root.m_Finish)
+			return false;
+		PfChunkResult Verified;
+		Verified.traj.push_back(Position(Actual));
+		const int RootAttack = Replay.World().GetCharacterById(Context.LocalID)->GetAttackTick();
+		for(int Index : Chain)
+		{
+			const SRecord &Record = History[Index];
+			if(Record.m_Hold == 0 || Record.m_Hold > 5)
+				return false;
+			const CNetObj_PlayerInput Input = Record.m_Action.Input(Counters);
+			for(int Tick = 0; Tick < Record.m_Hold; ++Tick)
+			{
+				const int PreviousHookState = Actual.m_Net.m_HookState;
+				if((Context.LivePrefix && Cancelled(Context)) || !Replay.Step(Actual, Input) ||
+					!SameSample(Record.m_aSamples[Tick], {Actual.m_Net, Actual.m_JumpedTotal}) ||
+					Replay.World().GameTick() != (int64_t)Context.SimStartTick + Actual.m_Tick)
+					return false;
+				CCharacter *pCharacter = Replay.World().GetCharacterById(Context.LocalID);
+				if(!pCharacter || pCharacter->GetAttackTick() != RootAttack)
+					return false;
+				Verified.inputs.push_back(Input);
+				Verified.traj.push_back(pCharacter->m_Pos);
+				if(Context.LivePrefix)
+				{
+					const CCharacterCore &Core = *pCharacter->Core();
+					Verified.states.push_back({Core.m_Pos, Core.m_Vel, Core.m_HookPos, Core.m_HookDir,
+						Core.m_HookState, Core.m_HookTick, Core.m_Jumped, Core.m_JumpedTotal});
+					Verified.freezes.push_back(pCharacter->m_FreezeTime);
+				}
+				if(PreviousHookState != HOOK_GRABBED && Actual.m_Net.m_HookState == HOOK_GRABBED)
+				{
+					Verified.hookSegs.push_back({pCharacter->m_Pos, pCharacter->Core()->m_HookPos});
+					if(Context.LivePrefix)
+						Verified.hookTicks.push_back((int)Verified.inputs.size() - 1);
+				}
+			}
+		}
+		if(!SameSample({End.m_Net, End.m_JumpedTotal}, {Actual.m_Net, Actual.m_JumpedTotal}) ||
+			Actual.m_Tick != End.m_Tick || Actual.m_Prev != End.m_Prev ||
+			Actual.m_Start != End.m_Start || Actual.m_Finish != End.m_Finish ||
+			Replay.World().GameTick() != EndWorld.GameTick() || !SamePrng(Replay.World(), EndWorld))
+			return false;
+		CCharacter *pCharacter = Replay.World().GetCharacterById(Context.LocalID);
+		const CCharacterCore &Core = *pCharacter->Core();
+		Verified.reachedFinish = Actual.m_Finish >= 0;
+		Verified.ticksSimulated = Actual.m_Tick;
+		Verified.endFreezeTime = pCharacter->m_FreezeTime;
+		Verified.endPos = Core.m_Pos;
+		Verified.endVel = Core.m_Vel;
+		Verified.endHookState = Core.m_HookState;
+		Verified.endHookPos = Core.m_HookPos;
+		Verified.endHookDir = Core.m_HookDir;
+		Verified.endHookTick = Core.m_HookTick;
+		Verified.endJumped = Core.m_Jumped;
+		Verified.endJumpedTotal = Core.m_JumpedTotal;
+		if(Context.LivePrefix && Cancelled(Context))
+			return false;
+		Out = std::move(Verified);
+		return true;
+	}
+} // namespace PfOrdinary
+
+bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Refined)
+{
+	using namespace PfOrdinary;
+	Refined = PfChunkResult{};
+	Context.GoalIdx = -1;
+	if(Context.ExactGoal || !Context.pBaseWorld || Context.LocalID < 0 || Context.LocalID >= MAX_CLIENTS ||
+		!Context.pDataMutex || !Context.pSearch || !Context.pExpandCount || !Context.pBestH || !Context.pRootH)
+		return false;
+	uint64_t RtEpoch = 0;
+	bool RtFailed = false;
+	if(Context.LivePrefix && Context.pOwner)
+	{
+		std::lock_guard<std::mutex> Lock(Context.pOwner->m_RtPfDataMutex);
+		if(Cancelled(Context) || Context.pOwner->m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
+			Context.pOwner->m_RtPfFreshRootRequested.load(std::memory_order_relaxed) ||
+			Context.SimStartTick != Context.pOwner->m_RtPfAnchorTick)
+			return false;
+		RtEpoch = Context.pOwner->m_RtPfEpoch;
+	}
+	if(Context.LivePrefix && Context.pRtExternalInputs)
+	{
+		const SRtPfExternalInput *pPrevious = nullptr;
+		std::array<bool, MAX_CLIENTS> aHeld{};
+		for(const SRtPfExternalInput &Entry : *Context.pRtExternalInputs)
+		{
+			const bool Ordered = !pPrevious || Entry.Tick > pPrevious->Tick ||
+					     (Entry.Tick == pPrevious->Tick && Entry.ClientId > pPrevious->ClientId);
+			if(Entry.ClientId < 0 || Entry.ClientId >= MAX_CLIENTS || Entry.ClientId == Context.LocalID || Entry.Tick < -1 ||
+				!Ordered || (Entry.Tick >= 0 && aHeld[Entry.ClientId]))
+				return false;
+			if(Entry.Tick == -1)
+				aHeld[Entry.ClientId] = true;
+			pPrevious = &Entry;
+		}
+	}
+	auto Publish = [&](const std::vector<vec2> &Path, const std::vector<PfHookSeg> &Segments) {
+		if(Context.LivePrefix && Cancelled(Context))
+			return;
+		std::lock_guard<std::mutex> Lock(*Context.pDataMutex);
+		if(Context.LivePrefix && Cancelled(Context))
+			return;
+		if(Context.LegacyPreview)
+		{
+			m_PfVPath = Path;
+			m_PfVHookSegs = Segments;
+		}
+		if(Context.pPreviewPath)
+		{
+			if(Context.pPreviewMutex && Context.pPreviewMutex != Context.pDataMutex)
+			{
+				std::lock_guard<std::mutex> PreviewLock(*Context.pPreviewMutex);
+				*Context.pPreviewPath = Path;
+			}
+			else
+				*Context.pPreviewPath = Path;
+		}
+	};
+	{
+		std::lock_guard<std::mutex> Lock(*Context.pDataMutex);
+		PfNodeStoreReset(*Context.pSearch);
+		*Context.pExpandCount = 0;
+		Context.pBestH->store(1e20f, std::memory_order_relaxed);
+		*Context.pRootH = 1e20f;
+	}
+	Publish({}, {});
+	if(Cancelled(Context))
+		return false;
+	const auto Began = TClock::now();
+	auto pRootWorld = std::make_shared<CGameWorld>();
+	if(!pRootWorld->CopyWorldForSimulation(*Context.pBaseWorld))
+		return false;
+	CCharacter *pRootCharacter = pRootWorld->GetCharacterById(Context.LocalID);
+	const CCollision *pCollision = pRootWorld->Collision();
+	if(!pRootCharacter || !pCollision || pCollision->GetWidth() <= 0 || pCollision->GetHeight() <= 0 ||
+		pCollision->GetWidth() > std::numeric_limits<int>::max() / pCollision->GetHeight() ||
+		pRootWorld->GameTick() != Context.SimStartTick)
+		return false;
+	if((Context.pForbiddenGrid || (!Context.TargetValid && Context.pCustomFinishGrid)) &&
+		(Context.MapWidth != pCollision->GetWidth() || Context.MapHeight != pCollision->GetHeight()))
+		return false;
+	const CCharacterCore &Core = *pRootCharacter->Core();
+	const auto Finite = [](vec2 Value) {
+		return std::isfinite(Value.x) && std::isfinite(Value.y) && std::abs(Value.x) < 1e7f && std::abs(Value.y) < 1e7f;
+	};
+	if(Context.TargetValid && (!Finite(Context.TargetPoint) || !std::isfinite(Context.GoalRadius) ||
+					  Context.GoalRadius < 0.0f || Context.GoalRadius >= 1e7f))
+		return false;
+	if(!Finite(Core.m_Pos) || !Finite(Core.m_Vel) || !Finite(Core.m_HookPos) || !Finite(Core.m_HookDir) ||
+		!Finite(pRootCharacter->m_PrevPos) || distance(pRootCharacter->m_PrevPos, Core.m_Pos) > 1000000.0f ||
+		std::abs(Core.m_Vel.x) > 100000 || std::abs(Core.m_Vel.y) > 100000 ||
+		std::abs(Core.m_HookDir.x) > 100000 || std::abs(Core.m_HookDir.y) > 100000 ||
+		Core.m_ActiveWeapon < 0 || Core.m_ActiveWeapon >= NUM_WEAPONS ||
+		Core.m_Jumps != 2 || Core.m_EndlessJump || Core.m_EndlessHook || Core.m_Super || Core.m_Invincible ||
+		Core.m_Jetpack || Core.HookedPlayer() >= 0 || Core.m_ActiveWeapon == WEAPON_NINJA || Core.m_aWeapons[WEAPON_NINJA].m_Got ||
+		pRootCharacter->m_FreezeTime != Context.RootFreeze || Core.m_Pos != Context.RootCore.Pos || Core.m_Vel != Context.RootCore.Vel ||
+		Core.m_HookPos != Context.RootCore.HookPos || Core.m_HookDir != Context.RootCore.HookDir ||
+		Core.m_HookTick != Context.RootCore.HookTick || Core.m_HookState != Context.RootCore.HookState ||
+		Core.m_Jumped != Context.RootCore.Jumped || Core.m_JumpedTotal != Context.RootJumpedTotal)
+		return false;
+	CCharacterFullState RootCharacter;
+	pRootCharacter->SaveFullState(&RootCharacter);
+	if(RootCharacter.m_QueuedWeapon != -1)
+		return false;
+	CNetObj_PlayerInput Counters{};
+	const auto &Latest = RootCharacter.m_LatestInput;
+	// Releasing fire and holding weapon cycles must retain all six protocol bits.
+	constexpr int CounterMask = 0x3f;
+	Counters.m_Fire = ((Latest.m_Fire & CounterMask) + (Latest.m_Fire & 1)) & CounterMask;
+	Counters.m_NextWeapon = Latest.m_NextWeapon & CounterMask;
+	Counters.m_PrevWeapon = Latest.m_PrevWeapon & CounterMask;
+	Counters.m_PlayerFlags = PLAYERFLAG_PLAYING;
+	SMotion Root;
+	if(!Capture(*pRootWorld, Context.LocalID, Root) || !CPhase(*pCollision, Context).Apply(Root))
+		return false;
+	Context.RootCore.JumpedTotal = Root.m_JumpedTotal;
+	CGuide Guide(*pCollision, Context);
+	if(!Guide.HasGoal() && Root.m_Finish < 0)
+		return false;
+	const auto Cost = [](const SMotion &State) { return (float)State.m_Tick; };
+	const auto Rank = [&](const SMotion &State) {
+		const vec2 Pos = Position(State);
+		const float Distance = Guide.Distance(Pos);
+		const float Projected = std::clamp(dot(Velocity(State), Guide.Flow(Pos)), -24.0f, 24.0f);
+		return Cost(State) + 1.5f * (Distance - 16.0f * Projected) / 15.0f;
+	};
+	std::vector<SRecord> History(1);
+	History.reserve(65536);
+	std::unordered_map<SKey, float, SKeyHash> Best;
+	Best.reserve(1000000);
+	std::multiset<SFront, SFrontCompare> Frontier;
+	Frontier.insert({Root, Key(Root), Rank(Root), Cost(Root), 0, pRootWorld});
+	Best[Key(Root)] = Cost(Root);
+	int Endpoint = 0;
+	SMotion End = Root;
+	auto pEndWorld = pRootWorld;
+	bool Found = Root.m_Finish >= 0;
+	int BestRace = Root.m_Start >= 0 && Found ? Root.m_Finish - Root.m_Start : std::numeric_limits<int>::max();
+	float BestDistance = Guide.Distance(Position(Root));
+	uint64_t Expanded = 0, ExpansionLimit = 600000;
+	const int Effort = pf_clamp(Context.Effort, 0, 5);
+	const int Performance = pf_clamp(Context.Performance, 1, 100);
+	*Context.pRootH = BestDistance;
+	Context.pBestH->store(BestDistance, std::memory_order_relaxed);
+	auto Preview = [&]() {
+		if(Context.LivePrefix)
+		{
+			PfChunkResult Verified;
+			if(!Verify(Context, *pRootWorld, Root, Counters, RootCharacter.m_NumInputs, History, Endpoint, End, *pEndWorld, Verified))
+				return;
+			if(Context.pOwner)
+				Context.pOwner->RtPfPublishVerifiedPrefix(Context, Verified);
+			Publish(Verified.traj, Verified.hookSegs);
+			return;
+		}
+		std::vector<int> Chain;
+		if(!BuildChain(History, Endpoint, Chain))
+			return;
+		std::vector<vec2> Path{Position(Root)};
+		std::vector<PfHookSeg> Segments;
+		int PreviousHookState = Root.m_Net.m_HookState;
+		for(int Index : Chain)
+		{
+			const SRecord &Record = History[Index];
+			for(int Tick = 0; Tick < Record.m_Hold; ++Tick)
+			{
+				const auto &Net = Record.m_aSamples[Tick].m_Net;
+				const vec2 Pos(Net.m_X, Net.m_Y);
+				Path.push_back(Pos);
+				if(PreviousHookState != HOOK_GRABBED && Net.m_HookState == HOOK_GRABBED)
+					Segments.push_back({Pos, vec2(Net.m_HookX, Net.m_HookY)});
+				PreviousHookState = Net.m_HookState;
+			}
+		}
+		Publish(Path, Segments);
+	};
+	std::vector<CNetObj_PlayerInput> RequiredPrefix;
+	std::vector<int> PrefixChain;
+	bool PrefixInitialized = false;
+	auto RtAbort = [&]() {
+		RtFailed = true;
+		if(Context.pOwner)
+		{
+			std::lock_guard<std::mutex> Lock(Context.pOwner->m_RtPfDataMutex);
+			if(!Cancelled(Context) && !Context.pOwner->m_RtPfThreadCancel.load(std::memory_order_relaxed) &&
+				RtEpoch == Context.pOwner->m_RtPfEpoch && Context.SimStartTick == Context.pOwner->m_RtPfAnchorTick)
+				Context.pOwner->m_RtPfFreshRootRequested.store(true, std::memory_order_relaxed);
+		}
+		return false;
+	};
+	auto Compatible = [&](int Record, const SMotion &State) {
+		return State.m_Tick >= 0 && (size_t)State.m_Tick >= RequiredPrefix.size() &&
+		       MatchesPrefix(History, Record, Counters, RequiredPrefix, PrefixChain);
+	};
+	auto SyncRequiredPrefix = [&]() {
+		if(!Context.LivePrefix || !Context.pOwner)
+			return true;
+		std::vector<CNetObj_PlayerInput> Required;
+		bool Valid = true;
+		{
+			CBotNet &Owner = *Context.pOwner;
+			std::lock_guard<std::mutex> Lock(Owner.m_RtPfDataMutex);
+			if(Cancelled(Context) || Owner.m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
+				Owner.m_RtPfFreshRootRequested.load(std::memory_order_relaxed) || RtEpoch != Owner.m_RtPfEpoch ||
+				Context.SimStartTick != Owner.m_RtPfAnchorTick)
+			{
+				RtFailed = true;
+				return false;
+			}
+			const int Played = Owner.m_RtPfPlayIdx;
+			Valid = Owner.m_RtPfInputs.size() <= (size_t)std::numeric_limits<int>::max() &&
+				Played >= 0 && (size_t)Played <= Owner.m_RtPfInputs.size();
+			if(Valid)
+			{
+				const int Protected = Owner.m_RtPfReady ?
+							      (int)std::min<int64_t>((int64_t)Owner.m_RtPfInputs.size(), (int64_t)Played + std::max(0, Context.RtCommitTicks)) :
+							      Played;
+				Required.assign(Owner.m_RtPfInputs.begin(), Owner.m_RtPfInputs.begin() + Protected);
+			}
+		}
+		if(!Valid)
+			return RtAbort();
+		if(PrefixInitialized && Required.size() == RequiredPrefix.size() &&
+			std::equal(Required.begin(), Required.end(), RequiredPrefix.begin(), PfNativeSameInput))
+			return true;
+		for(const CNetObj_PlayerInput &Input : Required)
+		{
+			SAction Action;
+			Action.m_X = (int16_t)Input.m_TargetX;
+			Action.m_Y = (int16_t)Input.m_TargetY;
+			Action.m_Direction = (int8_t)Input.m_Direction;
+			Action.m_Jump = (uint8_t)Input.m_Jump;
+			Action.m_Hook = (uint8_t)Input.m_Hook;
+			if(!PfNativeSameInput(Action.Input(Counters), Input))
+				return RtAbort();
+		}
+		RequiredPrefix = std::move(Required);
+		PrefixInitialized = true;
+		for(auto It = Frontier.begin(); It != Frontier.end();)
+		{
+			if(!Compatible(It->m_Record, It->m_State))
+				It = Frontier.erase(It);
+			else
+				++It;
+		}
+		const bool KeepEndpoint = Compatible(Endpoint, End);
+		if(!KeepEndpoint)
+		{
+			if(Found)
+				ExpansionLimit = 600000;
+			Found = false;
+			BestRace = std::numeric_limits<int>::max();
+			Endpoint = -1;
+			pEndWorld = pRootWorld;
+		}
+		if(Frontier.empty() && !Found)
+		{
+			CNativeSimulation Follow(Context, RootCharacter.m_NumInputs);
+			if(Cancelled(Context) || !Follow.Restore(*pRootWorld))
+				return RtAbort();
+			SMotion State = Root;
+			int Record = 0;
+			for(const CNetObj_PlayerInput &Input : RequiredPrefix)
+			{
+				if(Cancelled(Context) || !Follow.Step(State, Input) || History.size() >= (size_t)std::numeric_limits<int>::max())
+					return RtAbort();
+				SAction Action;
+				Action.m_X = (int16_t)Input.m_TargetX;
+				Action.m_Y = (int16_t)Input.m_TargetY;
+				Action.m_Direction = (int8_t)Input.m_Direction;
+				Action.m_Jump = (uint8_t)Input.m_Jump;
+				Action.m_Hook = (uint8_t)Input.m_Hook;
+				std::array<SSample, 5> Samples{};
+				Samples[0] = {State.m_Net, State.m_JumpedTotal};
+				History.push_back({Record, Action, 1, Samples});
+				Record = (int)History.size() - 1;
+			}
+			auto pWorld = Follow.Snapshot();
+			if(!pWorld)
+				return RtAbort();
+			Frontier.insert({State, Key(State), Rank(State), Cost(State), Record, pWorld});
+			Endpoint = Record;
+			End = State;
+			pEndWorld = std::move(pWorld);
+			Found = State.m_Finish >= 0;
+			BestRace = Found ? (!Context.TargetValid && State.m_Start >= 0 ? State.m_Finish - State.m_Start : State.m_Tick) :
+					   std::numeric_limits<int>::max();
+		}
+		Best.clear();
+		for(const SFront &Front : Frontier)
+		{
+			auto [It, Inserted] = Best.emplace(Front.m_Key, Front.m_Cost);
+			if(!Inserted && Front.m_Cost < It->second)
+				It->second = Front.m_Cost;
+		}
+		BestDistance = Endpoint >= 0 ? Guide.Distance(Position(End)) : 1e20f;
+		for(const SFront &Front : Frontier)
+		{
+			const float Distance = Guide.Distance(Position(Front.m_State));
+			if(!Found && (Endpoint < 0 || Distance < BestDistance))
+			{
+				Endpoint = Front.m_Record;
+				End = Front.m_State;
+				pEndWorld = Front.m_pWorld;
+			}
+			BestDistance = std::min(BestDistance, Distance);
+		}
+		Context.pBestH->store(BestDistance, std::memory_order_relaxed);
+		Preview();
+		return true;
+	};
+	if(!SyncRequiredPrefix())
+		return false;
+	if(!PrefixInitialized)
+		Preview();
+	// Join helpers before verifying or exposing the final package. Checkpoints
+	// outside the bounded frontier are retained only for the current endpoint.
+	if(!Found)
+	{
+		CNativePool Pool(Context, Counters, RootCharacter.m_NumInputs);
+		bool Complete = false;
+		while((!Frontier.empty() || (Context.LivePrefix && Context.pOwner)) && Expanded < ExpansionLimit && !Cancelled(Context))
+		{
+			if(!SyncRequiredPrefix() || Frontier.empty())
+				break;
+			if((Expanded & 127) == 0 && std::chrono::duration<double>(TClock::now() - Began).count() >= 90.0)
+				break;
+			const auto WorkBegan = Performance < 100 ? TClock::now() : TClock::time_point{};
+			auto It = Frontier.begin();
+			SFront Parent = *It;
+			Frontier.erase(It);
+			if(Context.LivePrefix && Context.pOwner && !Compatible(Parent.m_Record, Parent.m_State))
+				continue;
+			const auto BestIt = Best.find(Parent.m_Key);
+			if(BestIt != Best.end() && BestIt->second < Parent.m_Cost - 0.001f)
+				continue;
+			++Expanded;
+			*Context.pExpandCount = (int)Expanded;
+			const auto CandidateActions = Actions(Parent.m_State, *Parent.m_pWorld->Collision());
+			const bool BatchComplete = Pool.Run(Parent, CandidateActions);
+			for(size_t Index = 0; Index < CandidateActions.size(); ++Index)
+			{
+				SChild &Child = Pool.Result(Index);
+				if(!Child.m_Valid)
+					continue;
+				const float Distance = Guide.Distance(Position(Child.m_State));
+				if(Child.m_State.m_Finish >= 0)
+				{
+					const int RaceTicks = !Context.TargetValid && Child.m_State.m_Start >= 0 ?
+								      Child.m_State.m_Finish - Child.m_State.m_Start :
+								      Child.m_State.m_Tick;
+					if(!Found)
+						ExpansionLimit = std::min(ExpansionLimit, Expanded + Expanded * Effort / 2);
+					if(!Found || RaceTicks < BestRace)
+					{
+						History.push_back({Parent.m_Record, CandidateActions[Index], (uint8_t)Child.m_Hold, Child.m_aSamples});
+						Endpoint = (int)History.size() - 1;
+						End = Child.m_State;
+						pEndWorld = std::move(Child.m_pWorld);
+						BestRace = RaceTicks;
+					}
+					Found = true;
+					if(Effort <= 0)
+					{
+						Complete = true;
+						break;
+					}
+					continue;
+				}
+				if(Distance >= 1e19f)
+					continue;
+				const SKey ChildKey = Key(Child.m_State);
+				const float ChildCost = Cost(Child.m_State);
+				auto Existing = Best.find(ChildKey);
+				if(Existing != Best.end() && Existing->second <= ChildCost)
+					continue;
+				const float ChildRank = Rank(Child.m_State);
+				if(Frontier.size() >= 512 && ChildRank >= Frontier.rbegin()->m_Rank)
+					continue;
+				if(Existing == Best.end())
+					Best.emplace(ChildKey, ChildCost);
+				else
+					Existing->second = ChildCost;
+				History.push_back({Parent.m_Record, CandidateActions[Index], (uint8_t)Child.m_Hold, Child.m_aSamples});
+				const int Record = (int)History.size() - 1;
+				const auto Inserted = Frontier.insert({Child.m_State, ChildKey, ChildRank, ChildCost, Record, std::move(Child.m_pWorld)});
+				if(Distance < BestDistance)
+				{
+					BestDistance = Distance;
+					Context.pBestH->store(Distance, std::memory_order_relaxed);
+					if(!Found)
+					{
+						Endpoint = Record;
+						End = Child.m_State;
+						pEndWorld = Inserted->m_pWorld;
+					}
+				}
+				if(Frontier.size() > 512)
+				{
+					const auto Worst = std::prev(Frontier.end());
+					const auto Entry = Best.find(Worst->m_Key);
+					if(Entry != Best.end() && Entry->second == Worst->m_Cost)
+						Best.erase(Entry);
+					Frontier.erase(Worst);
+				}
+			}
+			if(!SyncRequiredPrefix())
+				break;
+			if(Context.LivePrefix && !Found)
+				Complete = false;
+			if(Expanded <= 8 || (Expanded & 255) == 0 || Complete)
+				Preview();
+			if(Complete || !BatchComplete)
+				break;
+			if(Performance < 100)
+			{
+				const auto WorkEnded = TClock::now();
+				const double WorkSeconds = std::chrono::duration<double>(WorkEnded - WorkBegan).count();
+				const auto RestUntil = WorkEnded + std::chrono::duration<double>(WorkSeconds * (100 - Performance) / Performance);
+				while(!Cancelled(Context) && TClock::now() < RestUntil &&
+					std::chrono::duration<double>(TClock::now() - Began).count() < 90.0)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		}
+	}
+	for(;;)
+	{
+		if(!SyncRequiredPrefix() || RtFailed)
+		{
+			Refined = PfChunkResult{};
+			return false;
+		}
+		const int VerifiedEndpoint = Endpoint;
+		if(!Verify(Context, *pRootWorld, Root, Counters, RootCharacter.m_NumInputs, History, Endpoint, End, *pEndWorld, Refined))
+		{
+			if(Context.LivePrefix && Cancelled(Context))
+			{
+				Refined = PfChunkResult{};
+				return false;
+			}
+			Publish({}, {});
+			dbg_msg("pathfinder", "ordinary route rejected: full native replay differs from the search route");
+			return false;
+		}
+		if(!Context.LivePrefix || !Context.pOwner)
+			break;
+		if(!SyncRequiredPrefix() || RtFailed)
+		{
+			Refined = PfChunkResult{};
+			return false;
+		}
+		if(Endpoint == VerifiedEndpoint && Compatible(Endpoint, End))
+			break;
+		Refined = PfChunkResult{};
+		if(std::chrono::duration<double>(TClock::now() - Began).count() >= 90.0)
+			return RtAbort();
+	}
+	if(Context.LivePrefix && Cancelled(Context))
+	{
+		Refined = PfChunkResult{};
+		return false;
+	}
+	Context.GoalIdx = Refined.reachedFinish ? 0 : -1;
+	Publish(Refined.traj, Refined.hookSegs);
+	if(Context.LivePrefix && Cancelled(Context))
+	{
+		Context.GoalIdx = -1;
+		Refined = PfChunkResult{};
+		return false;
+	}
+	dbg_msg("pathfinder", "ordinary search: %d threads, %llu expansions, %zu inputs, finish=%d, race=%.2f, generation=%.3f",
+		pf_clamp(Context.Threads, 1, 32), (unsigned long long)Expanded, Refined.inputs.size(), Refined.reachedFinish,
+		End.m_Start >= 0 && End.m_Finish >= 0 ? (End.m_Finish - End.m_Start) / 50.0 : -1.0,
+		std::chrono::duration<double>(TClock::now() - Began).count());
+	return Refined.reachedFinish;
+}
+
 bool CBotNet::PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined)
 {
 	if(PfSearchCancelled(Context) || !PfAStarInit(Context))
@@ -2050,14 +3368,12 @@ bool CBotNet::PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined)
 
 			// v6.15: compress old nodes once the active tail fills up.
 			if(Search.m_Nodes.size() >= PF_NODE_SEG_SIZE)
-				PfCompactNodeSegment(Search);
+				PfCompactNodeSegment(Search, *Context.pDataMutex);
 
 			// Live preview: often early (so the first chunk shows up fast),
 			// then throttled — the full path copy under the mutex is not free.
 			if(*Context.pExpandCount <= 8 || *Context.pExpandCount % 64 == 0)
 			{
-				if(Context.LivePrefix && Context.pOwner)
-					Context.pOwner->RtPfPublishLivePrefix(Context);
 				if(Context.pPreviewPath)
 					PfAStarUpdatePreviewFor(Context);
 				else if(Context.LegacyPreview)
@@ -2090,16 +3406,16 @@ bool CBotNet::PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined)
 	return false;
 }
 
-void CBotNet::PfThreadWorker()
+void CBotNet::PfThreadWorker(PfAStarRunContext Context)
 {
-	PfAStarRunContext Context = PfMakeAStarRunContext();
-	Context.ChunkSize = pf_clamp(g_Config.m_KxPfChunk, 1, 32);
 	PfChunkResult Refined;
-	const bool Found = PfRunSearch(Context, Refined);
+	const bool Ordinary = !Context.ExactGoal;
+	const bool Found = Ordinary ? PfRunOrdinarySearch(Context, Refined) : PfRunSearch(Context, Refined);
 	m_PfAGoalIdx = Context.GoalIdx;
 	m_PfSimStartTick = Context.SimStartTick;
 	m_PfAChunkCur = Context.ChunkSize;
-	m_PfARefined = Found && !Refined.inputs.empty();
+	m_PfARefined = Ordinary ? !Refined.traj.empty() && Refined.traj.size() == Refined.inputs.size() + 1 :
+				  Found && !Refined.inputs.empty();
 	if(m_PfARefined)
 	{
 		m_PfARefinedInputs = std::move(Refined.inputs);
@@ -2108,6 +3424,12 @@ void CBotNet::PfThreadWorker()
 		m_PfARefinedEnd = Context.RootCore;
 		PfSeqApplyEnd(m_PfARefinedEnd, Refined);
 		m_PfARefinedEndFreeze = Refined.endFreezeTime;
+	}
+	else
+	{
+		m_PfARefinedInputs.clear();
+		m_PfARefinedPath.clear();
+		m_PfARefinedSegs.clear();
 	}
 	m_PfThreadResult.store(Found ? 1 : -1);
 	m_PfThreadRunning.store(false);
@@ -2443,7 +3765,7 @@ void CBotNet::PfRheaWorker(PfAStarRunContext &Context)
 		}
 		*Context.pExpandCount = gens;
 		if(Context.pSearch->m_Nodes.size() >= PF_NODE_SEG_SIZE)
-			PfCompactNodeSegment(*Context.pSearch);
+			PfCompactNodeSegment(*Context.pSearch, *Context.pDataMutex);
 		if(!done)
 		{
 			std::sort(pop.begin(), pop.end(), [&](int a, int b) { return PfNodeGet(*Context.pSearch, a).F < PfNodeGet(*Context.pSearch, b).F; });
@@ -2452,12 +3774,16 @@ void CBotNet::PfRheaWorker(PfAStarRunContext &Context)
 			if(pop.empty())
 				break;
 		}
-		if(!done && !pop.empty() && gens % 64 == 0)
+		if(!done && !pop.empty() && (gens % 64 == 0 || (Context.LivePrefix && gens <= 8)))
 		{
-			if(Context.LivePrefix && Context.pOwner)
-				Context.pOwner->RtPfPublishLivePrefix(Context);
 			if(Context.pPreviewPath)
 			{
+				if(Context.LivePrefix && Context.pOwner)
+				{
+					std::vector<CNetObj_PlayerInput> vInputs;
+					PfBuildNodeInputs(*Context.pSearch, pop[0], vInputs);
+					Context.pOwner->RtPfPublishLivePrefix(Context, std::move(vInputs));
+				}
 				std::vector<vec2> vPath;
 				std::vector<PfHookSeg> vSegs;
 				PfBuildNodePath(*Context.pSearch, pop[0], vPath, vSegs);
@@ -2583,6 +3909,16 @@ void CBotNet::PfBmctsWorker(PfAStarRunContext &Context)
 		for(int b = leafIdx; b >= 0; b = nodes[b].parent)
 			chain.push_back(b);
 		std::reverse(chain.begin(), chain.end());
+		if(Context.LivePrefix && Context.pOwner)
+		{
+			std::vector<CNetObj_PlayerInput> vInputs;
+			for(size_t i = 1; i < chain.size(); ++i)
+			{
+				const auto &Inputs = nodes[chain[i]].in;
+				vInputs.insert(vInputs.end(), Inputs.begin(), Inputs.end());
+			}
+			Context.pOwner->RtPfPublishLivePrefix(Context, std::move(vInputs));
+		}
 		std::vector<vec2> path;
 		std::vector<PfHookSeg> segs;
 		path.push_back(nodes[0].st.Pos);
@@ -2845,7 +4181,9 @@ void CBotNet::PfThreadStart()
 	m_PfThreadResult.store(0);
 	m_PfThreadCancel.store(false);
 	m_PfThreadRunning.store(true);
-	m_PfThread = std::thread(&CBotNet::PfThreadWorker, this);
+	PfAStarRunContext Context = PfMakeAStarRunContext();
+	m_PfRunFreezeSupport = Context.FreezeSupport != 0;
+	m_PfThread = std::thread(&CBotNet::PfThreadWorker, this, Context);
 }
 
 void CBotNet::PfThreadStop()

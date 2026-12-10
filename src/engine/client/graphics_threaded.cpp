@@ -2348,7 +2348,13 @@ int CGraphics_Threaded::InitWindow()
 		if(ErrorCode == EGraphicsBackendErrorCodes::GRAPHICS_BACKEND_ERROR_CODE_GL_CONTEXT_FAILED)
 		{
 			// try next smaller major/minor or patch version
-			if(g_Config.m_GfxGLMajor >= 4)
+			if(g_Config.m_GfxGLMajor == 4 && g_Config.m_GfxGLMinor > 5)
+			{
+				g_Config.m_GfxGLMajor = 4;
+				g_Config.m_GfxGLMinor = 5;
+				g_Config.m_GfxGLPatch = 0;
+			}
+			else if(g_Config.m_GfxGLMajor >= 4)
 			{
 				g_Config.m_GfxGLMajor = 3;
 				g_Config.m_GfxGLMinor = 3;

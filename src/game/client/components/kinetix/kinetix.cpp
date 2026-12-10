@@ -1,9 +1,11 @@
 #include <game/client/components/kinetix/kinetix.h>
 #include <game/client/components/kinetix/kinetix_internal.h>
+#include <game/client/components/kinetix/rt_pathfinder/rt_pathfinder_simulation.h>
 #include <game/client/components/chat.h>
 
 #include <engine/http.h>
 
+#include <cmath>
 #include <memory>
 
 // =========================================================
@@ -388,7 +390,6 @@ void CBotNet::OnReset()
 {
         if(m_RtPfState != 0)
                 RtPfStop();
-
         // v1.56.260: feature toggles (Helpers/CopyMoves) are no longer zeroed
         // here — they persist across server changes until the user disables
         // them (Random Aim removed entirely).

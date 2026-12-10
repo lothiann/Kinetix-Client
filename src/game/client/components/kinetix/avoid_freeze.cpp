@@ -28,6 +28,7 @@ namespace
 		Input.m_TargetX = (int)Aim.x;
 		Input.m_TargetY = (int)Aim.y;
 	}
+
 }
 
 CAvoidFreeze::CWorld::CWorld(const CWorld &Other)
@@ -44,9 +45,10 @@ CAvoidFreeze::CWorld::CWorld(const CWorld &Other)
 	m_AvoidFreeze = Other.m_AvoidFreeze;
 	m_AvoidTeleport = Other.m_AvoidTeleport;
 	m_AvoidDeath = Other.m_AvoidDeath;
+	m_Ultra = Other.m_Ultra;
 }
 
-void CAvoidFreeze::CWorld::CopyFrom(const CGameWorld &Source, int LocalId, CGameClient *pGame, bool PredictPlayers)
+void CAvoidFreeze::CWorld::CopyFrom(const CGameWorld &Source, int LocalId, CGameClient *pGame, bool PredictPlayers, bool Ultra)
 {
 	// See the copy constructor: the snapshot must be isolated from the live
 	// predicted world.
@@ -54,19 +56,20 @@ void CAvoidFreeze::CWorld::CopyFrom(const CGameWorld &Source, int LocalId, CGame
 	m_LocalId = LocalId;
 	m_pGame = pGame;
 	m_pJobEngine = pGame ? pGame->Engine() : nullptr;
+	m_Ultra = Ultra;
 	m_pLocal = m_World.GetCharacterById(LocalId);
 	if(!m_pLocal)
 		return;
-	const float Radius = HookLength() + 56.0f;
+	const float Radius = HookLength() + (Ultra ? 4096.0f : 56.0f);
 	for(int Id = 0; Id < MAX_CLIENTS; ++Id)
 	{
 		CCharacter *pCharacter = m_World.GetCharacterById(Id);
 		if(!pCharacter || Id == LocalId || pCharacter->m_IsLocal)
 			continue;
-		// Keep tees only when player prediction is on, they are close, active
-		// and not on the other team. Stale snapshots beyond 10 ticks are dropped.
+		// Base keeps only nearby teammates. Ultra also keeps opposing players
+		// within its wider threat horizon. Stale snapshots beyond 10 ticks drop.
 		if(!PredictPlayers || distance(m_pLocal->m_Pos, pCharacter->m_Pos) > Radius ||
-			(pGame && ((!pGame->m_Snap.m_aCharacters[Id].m_Active && pCharacter->m_SnapTicks > 10) || pGame->IsOtherTeam(Id))))
+			(pGame && ((!pGame->m_Snap.m_aCharacters[Id].m_Active && pCharacter->m_SnapTicks > 10) || (!Ultra && pGame->IsOtherTeam(Id)))))
 			delete pCharacter;
 	}
 	// Reference speculative-world setup: death-tile contact does not put the
@@ -76,15 +79,79 @@ void CAvoidFreeze::CWorld::CopyFrom(const CGameWorld &Source, int LocalId, CGame
 	m_World.m_WorldConfig.m_KxAfNoDeathContact = true;
 	m_World.m_WorldConfig.m_KxAfExplosionTuning = true;
 	m_World.m_WorldConfig.m_KxAfExplosionStrength = Source.GlobalTuning() ? Source.GlobalTuning()->m_ExplosionStrength : 6.0f;
+	if(Ultra)
+	{
+		// Ultra deliberately tests a pessimistic opponent scenario on this
+		// isolated world: remote tees may hook and fire at the local tee.
+		m_World.m_WorldConfig.m_PredictFreeze = 1;
+		m_World.m_WorldConfig.m_PredictDDRace = true;
+		m_World.m_WorldConfig.m_PredictWeapons = true;
+		for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+		{
+			CCharacter *pCharacter = m_World.GetCharacterById(Id);
+			if(!pCharacter || Id == LocalId || pCharacter->m_IsLocal)
+				continue;
+			const int Weapon = pCharacter->GetActiveWeapon();
+			if(Weapon >= WEAPON_HAMMER && Weapon < NUM_WEAPONS && m_World.GameTick() > m_World.GameTickSpeed())
+			{
+				const int FireDelayTicks = (int)(pCharacter->GetTuning(pCharacter->GetOverriddenTuneZone())->GetWeaponFireDelay(Weapon) * m_World.GameTickSpeed());
+				const int SnapshotReload = std::max(0, pCharacter->GetAttackTick() + FireDelayTicks - m_World.GameTick());
+				pCharacter->SetReloadTimer(std::max(pCharacter->GetReloadTimer(), SnapshotReload));
+			}
+			// Read() keeps the current snapshot aim in m_Input for remote tees;
+			// m_LatestInput can be stale because remote players have no live input.
+			CNetObj_PlayerInput ThreatInput = pCharacter->GetCurrentInput();
+			ThreatInput.m_PlayerFlags = PLAYERFLAG_PLAYING;
+			ThreatInput.m_Fire = pCharacter->GetLatestInput().m_Fire & ~1;
+			pCharacter->OnDirectInput(&ThreatInput);
+			pCharacter->OnDirectInput(&ThreatInput);
+		}
+	}
 }
 
 void CAvoidFreeze::CWorld::Tick(const CNetObj_PlayerInput &Input)
 {
 	if(!m_pLocal)
 		return;
+	std::array<CNetObj_PlayerInput, MAX_CLIENTS> aThreatInputs{};
+	std::array<bool, MAX_CLIENTS> aThreatInputValid{};
+	if(m_Ultra)
+	{
+		for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+		{
+			CCharacter *pThreat = m_World.GetCharacterById(Id);
+			if(!pThreat || Id == m_LocalId || pThreat->m_IsLocal || !pThreat->CanCollide(m_LocalId))
+				continue;
+
+			CNetObj_PlayerInput ThreatInput = pThreat->GetLatestInput();
+			ThreatInput.m_PlayerFlags = PLAYERFLAG_PLAYING;
+			ThreatInput.m_Jump = 0;
+			ThreatInput.m_Hook = 1;
+			const int Weapon = pThreat->GetActiveWeapon();
+			const bool FullAuto = Weapon == WEAPON_GRENADE || Weapon == WEAPON_SHOTGUN || Weapon == WEAPON_LASER ||
+				(Weapon == WEAPON_GUN && pThreat->Core()->m_Jetpack) || pThreat->m_FrozenLastTick;
+			// Full-auto weapons stay held through reload. For a single-shot
+			// weapon, wait until it is ready before sending the one attack edge,
+			// otherwise OnDirectInput would consume the press during reload.
+			if(!(ThreatInput.m_Fire & 1) &&
+				(FullAuto || (pThreat->GetReloadTimer() == 0 && pThreat->m_FreezeTime == 0)))
+				ThreatInput.m_Fire = (ThreatInput.m_Fire + 1) & INPUT_STATE_MASK;
+			pThreat->OnDirectInput(&ThreatInput);
+			aThreatInputs[Id] = ThreatInput;
+			aThreatInputValid[Id] = true;
+		}
+	}
 	CNetObj_PlayerInput Copy = Input;
 	m_pLocal->OnDirectInput(&Copy);
 	++m_World.m_GameTick;
+	for(int Id = 0; Id < MAX_CLIENTS; ++Id)
+	{
+		if(aThreatInputValid[Id])
+		{
+			if(CCharacter *pThreat = m_World.GetCharacterById(Id))
+				pThreat->OnPredictedInput(&aThreatInputs[Id]);
+		}
+	}
 	m_pLocal->OnPredictedInput(&Copy);
 	m_World.Tick();
 	m_pLocal = m_World.GetCharacterById(m_LocalId);
@@ -94,15 +161,17 @@ bool CAvoidFreeze::CWorld::ParallelSearchSafe(int NumInputs, bool LocalFires)
 {
 	if(!m_pJobEngine || NumInputs <= 1)
 		return false;
+	// Ultra may create lasers for remote attackers. Laser bounces temporarily
+	// mutate the shared collision grid, so those candidate worlds must run serially.
+	if(m_Ultra)
+		return false;
 	// Laser bounces temporarily patch the shared collision grid, so a laser
 	// entity that is already flying must not be advanced by parallel jobs.
 	if(m_World.FindFirst(CGameWorld::ENTTYPE_LASER))
 		return false;
-	// A new laser can only appear if the local tee fires: remote characters
-	// never get OnDirectInput here, so m_NumInputs stays below 2 and
-	// FireWeapon() bails out before spawning a projectile. The search never
-	// invents a press either — Action() copies the live fire counter — so a
-	// released fire button rules out every new shared-collision writer.
+	// In Base, a new laser can only appear if the local tee fires: remote
+	// characters never get OnDirectInput, and the search never invents a press.
+	// Ultra returned above because its remote threat inputs can create lasers.
 	if(m_World.m_WorldConfig.m_PredictWeapons && LocalFires)
 		return false;
 	return true;
@@ -640,7 +709,8 @@ void CAvoidFreeze::ApplyPlayground(CGameWorld &Source, int LocalId, CNetObj_Play
 	m_LastClientId = LocalId;
 	ReadSettings();
 	CWorld World;
-	World.CopyFrom(Source, LocalId, GameClient(), m_Settings.m_PlayerPrediction);
+	const bool Ultra = m_Settings.m_Mode == 1;
+	World.CopyFrom(Source, LocalId, GameClient(), m_Settings.m_PlayerPrediction || Ultra, Ultra);
 	if(!World.Valid())
 		return;
 	World.m_AvoidFreeze = m_Settings.m_AvoidFreeze;
@@ -763,7 +833,8 @@ void CAvoidFreeze::ApplyOverride()
 	m_LastSlot = Slot;
 
 	CWorld World;
-	World.CopyFrom(pGame->m_PredictedWorld, LocalId, pGame, m_Settings.m_PlayerPrediction);
+	const bool Ultra = m_Settings.m_Mode == 1;
+	World.CopyFrom(pGame->m_PredictedWorld, LocalId, pGame, m_Settings.m_PlayerPrediction || Ultra, Ultra);
 	if(!World.Valid())
 		return;
 	World.m_AvoidFreeze = m_Settings.m_AvoidFreeze;
@@ -809,6 +880,7 @@ void CAvoidFreeze::ApplyOverride()
 
 void CAvoidFreeze::ReadSettings()
 {
+	m_Settings.m_Mode = g_Config.m_KxAfMode;
 	m_Settings.m_AvoidFreeze = g_Config.m_KxAfAvoidFreeze != 0;
 	m_Settings.m_AvoidTeleport = g_Config.m_KxAfAvoidTeleport != 0;
 	m_Settings.m_AvoidDeath = g_Config.m_KxAfAvoidDeath != 0;
@@ -819,10 +891,6 @@ void CAvoidFreeze::ReadSettings()
 	m_Settings.m_AfkProtectionMs = g_Config.m_KxAfAfkProtection;
 	m_Settings.m_CheckTicks = g_Config.m_KxAfCheckTicks;
 	m_Settings.m_KickTicks = g_Config.m_KxAfKickTicks;
-	m_Settings.m_Hook = g_Config.m_KxAfHook != 0;
-	m_Settings.m_Fire = g_Config.m_KxAfFire != 0;
-	m_Settings.m_Direction = g_Config.m_KxAfDirection != 0;
-	m_Settings.m_Jump = g_Config.m_KxAfJump != 0;
 	m_Settings.m_Aim = g_Config.m_KxAfAim != 0;
 	m_Settings.m_Angles = g_Config.m_KxAfAngles;
 	m_Settings.m_Fov = g_Config.m_KxAfFov;

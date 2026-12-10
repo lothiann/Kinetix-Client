@@ -10,7 +10,9 @@
 #include <memory>
 #include <string>
 
+#ifndef CLIENT_EXEC
 #define CLIENT_EXEC "DDNet"
+#endif
 #define SERVER_EXEC "DDNet-Server"
 
 #if defined(CONF_FAMILY_WINDOWS)
