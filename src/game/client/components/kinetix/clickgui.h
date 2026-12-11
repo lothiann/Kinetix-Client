@@ -144,6 +144,13 @@ private:
         bool m_Dragging = false;
         int m_DragPanelIdx = -1; // which panel is being dragged
         vec2 m_DragOffset = vec2(0, 0); // mouse - panel-topleft at drag start
+	void *m_pSortRows = nullptr;
+	int m_SortRowCount = 0;
+	int m_SortDragId = -1;
+	int m_SortPanel = -1;
+	int m_SortParent = -1;
+	void UpdateFunRows();
+	void UpdateSortableDrag();
 
         // Slider drag state.
         int m_DragSliderPanel = -1;
@@ -622,7 +629,7 @@ private:
         // panelIdx is an input (which panel to test). Returns true if a row was hit.
         // v6.17: outSubChild — grandchild inside a Custom row of an expandable
         // (outChild = the Custom row, outSubChild = its zone child; -1 = none).
-        bool HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChild, int &outSubChild, float &outRowX, float &outRowY, float &outRowW, float &outRowH);
+        bool HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChild, int &outSubChild, float &outRowX, float &outRowY, float &outRowW, float &outRowH, bool SortVisuals = true);
 
         // Dropdown popup rendering + hit testing.
         void RenderDropdownPopup(float alpha);

@@ -2771,6 +2771,8 @@ if(CLIENT)
     components/kinetix/esp.cpp
     components/kinetix/esp.h
     components/kinetix/fake_aim.cpp
+    components/kinetix/fun.cpp
+    components/kinetix/fun.h
     components/kinetix/helpers.cpp
     components/kinetix/irc.cpp
     components/kinetix/irc.h

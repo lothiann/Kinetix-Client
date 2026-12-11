@@ -35,6 +35,7 @@
 #include "components/kinetix/bot_control.h"
 #include "components/kinetix/clickgui.h"
 #include "components/kinetix/esp.h"
+#include "components/kinetix/fun.h"
 #include "components/kinetix/kinetix_lines.h"
 #include "components/kinetix/kinetix.h"
 #include "components/kinetix/irc.h"
@@ -177,6 +178,7 @@ public:
 	CBotNet m_BotNet;
 	CTas m_Tas;
 	CAimBot m_AimBot;
+	CFun m_Fun;
 	CAvoidFreeze m_AvoidFreeze;
 	CEsp m_Esp;
 	CTrajectory m_Trajectory; // v1.56.178: per-type trajectory prediction (Tee/Pistol/Shotgun/Grenade/Laser)

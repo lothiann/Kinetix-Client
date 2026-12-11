@@ -633,6 +633,9 @@ int CControls::SnapInput(int *pData)
                         }
                 }
 
+                if(!TasReplay && !SpecActive)
+                        GameClient()->m_Fun.ApplyInput(m_aInputData[g_Config.m_ClDummy]);
+
                 // dummy copy moves
                 if(g_Config.m_ClDummyCopyMoves)
                 {
@@ -882,7 +885,7 @@ int CControls::SnapInput(int *pData)
                 {
                         // v1.56.171 BUG9: m_AttackEnabled/m_CopyMoves/m_RandomAim/m_PathfinderEnabled
                         // moved to cvars (g_Config.m_KxHelpers/m_KxCopyMoves)
-                        if(g_Config.m_KxHelpers || g_Config.m_KxCopyMoves)
+                        if(g_Config.m_KxHelpers || g_Config.m_KxCopyMoves || g_Config.m_KxBonkBot || g_Config.m_KxPlayerCopyMoves)
                                 Send = true;
                 }
 

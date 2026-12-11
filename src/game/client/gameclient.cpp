@@ -187,6 +187,7 @@ void CGameClient::OnConsoleInit()
                                               &m_BotNet, // moved here so world-space renders (Pathfinder, Show Path) draw ON TOP of the map
                                               &m_Tas, // TAS fake world (fake tee + fake projectiles) render on top of map
                                               &m_AimBot, // AimBot/TriggerBot rendering (FOV/Radius circles)
+                                              &m_Fun,
                                               &m_AvoidFreeze, // Avoid Freeze - override input to avoid freeze
                                               &m_Esp, // ESP lines (Layer 0 = behind fg blocks; Layer>0 deferred to m_KinetixLines)
                                               &m_Trajectory, // v1.56.178: per-type trajectory prediction (replaces old RenderTrajectory in players.cpp)
@@ -825,6 +826,9 @@ bool CGameClient::RequiresExactInputTicks() const
 {
         if(m_BotNet.m_RtPfState == 1 && m_BotNet.m_RtPfLocalID == m_Snap.m_LocalClientId &&
                 !m_Snap.m_SpecInfo.m_Active && !m_Tas.IsJoined() && !m_Tas.IsRealPlaying())
+                return true;
+        if((g_Config.m_KxBonkBot || g_Config.m_KxPlayerCopyMoves) && !m_Snap.m_SpecInfo.m_Active &&
+                !m_Tas.IsJoined() && !m_Tas.IsRealPlaying() && !m_Tas.IsPreparing())
                 return true;
         if(!g_Config.m_KxHelpers || m_Snap.m_SpecInfo.m_Active || m_Tas.IsJoined() || m_Tas.IsRealPlaying() || m_Tas.IsPreparing())
                 return false;

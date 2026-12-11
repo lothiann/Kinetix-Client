@@ -134,6 +134,7 @@ namespace {
 enum class ERowType
 {
         Toggle,
+        SortableToggle,
         ToggleDropdown,
         Slider,
         RangeSlider,
@@ -164,7 +165,7 @@ struct KxGraphSeries
 
 // v1.56.176: Kinetix client version string (shown in Info panel).
 // Bumped manually per release. Matches the commit-message version scheme.
-#define KINETIX_VERSION "v6"
+#define KINETIX_VERSION "v7"
 
 struct SRow
 {
@@ -245,7 +246,52 @@ struct SRow
         // Cache the displayed bind name until the bind table or bind mode changes.
         uint64_t m_BindDisplayGeneration = ~uint64_t{0};
         int m_BindDisplayMode = -1;
+	// Optional direct bindings bypass the legacy name-based dispatch.
+	int *m_pConfig = nullptr;
+	int *m_pConfigUpper = nullptr;
+	char *m_pConfigText = nullptr;
+	int m_ConfigTextSize = 0;
+	int m_ConfigMask = 0;
+	int m_SortId = -1;
+	bool m_SortNumbered = false;
+	int m_SortNumber = 0;
+	const char *m_pToggleContent = nullptr;
+	void (*m_pSortChanged)(SRow *, int) = nullptr;
+	float m_SortOffset = 0.0f;
 };
+
+static void ApplyRowConfig(SRow &Row)
+{
+	if(!Row.m_pConfig)
+		return;
+	if(Row.type == ERowType::Slider || Row.type == ERowType::RangeSlider)
+	{
+		*Row.m_pConfig = round_to_int(Row.value);
+		if(Row.m_pConfigUpper)
+			*Row.m_pConfigUpper = round_to_int(Row.value2);
+	}
+	else if(Row.type == ERowType::Dropdown)
+		*Row.m_pConfig = Row.valueIdx;
+	else if(Row.m_ConfigMask)
+		*Row.m_pConfig = (*Row.m_pConfig & ~Row.m_ConfigMask) | (Row.on ? Row.m_ConfigMask : 0);
+	else
+		*Row.m_pConfig = Row.on;
+}
+
+static void UpdateSortNumbers(SRow *pRows, int Count)
+{
+	int Number = 0;
+	for(int i = 0; i < Count; ++i)
+	{
+		SRow &Row = pRows[i];
+		if(Row.type != ERowType::SortableToggle)
+		{
+			Number = 0;
+			continue;
+		}
+		Row.m_SortNumber = Row.on && Row.m_SortNumbered ? ++Number : 0;
+	}
+}
 
 // v6.17: Container header row initializer — the long positional tail reaches
 // ContainerRows (everything between pToolTip and ContainerRows is positional:
@@ -509,6 +555,82 @@ static SRow g_BalanceBotChildren[] = {
         {ERowType::Input, "Targets IDs", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "", "1,2,3...", nullptr, 0, 0, nullptr, 0,
                 "Target id list (used when Targets = Only/Ignore)."},
 };
+
+static SRow g_BonkBotChildren[16];
+static SRow g_PlayerCopyMovesChildren[13];
+static const char *const g_EmoteSpamModeOpts[] = {"Random", "Target"};
+static const char *const g_EmoteNames[] = {
+	"oop", "exclamation", "hearts", "drop", "dotdot", "music", "sorry", "ghost",
+	"sushi", "splattee", "deviltee", "zomg", "zzz", "wtf", "eyes", "question"};
+static SRow g_EmoteSpamChildren[19];
+
+static SRow BoundRow(ERowType Type, const char *pName, int *pConfig)
+{
+	SRow Row{};
+	Row.type = Type;
+	Row.pName = pName;
+	Row.m_pConfig = pConfig;
+	return Row;
+}
+
+static void EmoteRowsChanged(SRow *pRows, int Count)
+{
+	std::array<int, 16> Order{};
+	int Index = 0;
+	for(int i = 0; i < Count; ++i)
+		if(pRows[i].type == ERowType::SortableToggle && Index < 16)
+			Order[Index++] = pRows[i].m_SortId;
+	if(Index == 16)
+		CFun::SaveEmoteOrder(Order);
+}
+
+static void InitFunRows()
+{
+	auto InitFilters = [](SRow *pRows, bool Bonk) {
+		const auto Filters = CFun::PlayerFilters(Bonk);
+		int *apConfig[] = {Filters.m_pVertical, Filters.m_pRadius, Filters.m_pDDraceTeam, Filters.m_pDDraceTeamId,
+			Filters.m_pTeam, Filters.m_pFriend, Filters.m_pDummy, Filters.m_pClanmate, Filters.m_pFreeze,
+			Filters.m_pOffWhileFreeze, Filters.m_pFngFreeze, Filters.m_pTargets, nullptr};
+		for(int i = 0; i < 13; ++i)
+		{
+			pRows[i] = g_BalanceBotChildren[i < 2 ? i : i + 1];
+			pRows[i].m_pConfig = apConfig[i];
+		}
+		pRows[3].min = 0;
+		pRows[3].max = 63;
+		pRows[12].m_pConfigText = Filters.m_pTargetIds;
+		pRows[12].m_ConfigTextSize = Filters.m_TargetIdsSize;
+	};
+	InitFilters(g_BonkBotChildren + 3, true);
+	InitFilters(g_PlayerCopyMovesChildren, false);
+	g_BonkBotChildren[0] = BoundRow(ERowType::Toggle, "Hook", &g_Config.m_KxBonkHook);
+	g_BonkBotChildren[1] = BoundRow(ERowType::Toggle, "Silent", &g_Config.m_KxBonkSilent);
+	g_BonkBotChildren[2] = BoundRow(ERowType::RangeSlider, "Speed", &g_Config.m_KxBonkSpeedMin);
+	g_BonkBotChildren[2].min = 32;
+	g_BonkBotChildren[2].max = 128;
+	g_BonkBotChildren[2].step = 1;
+	g_BonkBotChildren[2].m_pConfigUpper = &g_Config.m_KxBonkSpeedMax;
+	g_BonkBotChildren[2].pToolTip = "Approach until below the lower distance, retreat until above the upper distance, then repeat.";
+	g_EmoteSpamChildren[0] = BoundRow(ERowType::Slider, "Delay", &g_Config.m_KxEmoteSpamDelay);
+	g_EmoteSpamChildren[0].min = 20;
+	g_EmoteSpamChildren[0].max = 10000;
+	g_EmoteSpamChildren[0].step = 10;
+	g_EmoteSpamChildren[0].pSuffix = " ms";
+	g_EmoteSpamChildren[1] = BoundRow(ERowType::Dropdown, "Mode", &g_Config.m_KxEmoteSpamMode);
+	g_EmoteSpamChildren[1].pOptions = g_EmoteSpamModeOpts;
+	g_EmoteSpamChildren[1].optionCount = 2;
+	g_EmoteSpamChildren[2] = BoundRow(ERowType::Label, "Emotes", nullptr);
+	const auto Order = CFun::EmoteOrder();
+	for(int i = 0; i < 16; ++i)
+	{
+		const int Id = Order[i];
+		SRow &Row = g_EmoteSpamChildren[i + 3];
+		Row = BoundRow(ERowType::SortableToggle, g_EmoteNames[Id], &g_Config.m_KxEmoteSpamMask);
+		Row.m_ConfigMask = 1 << Id;
+		Row.m_SortId = Id;
+		Row.m_pSortChanged = EmoteRowsChanged;
+	}
+}
 // v1.56.83: AimBot expandable — 15 children.
 static SRow g_AimBotFovRadiusChildren[] = {
         {ERowType::Slider, "FOV", nullptr, false, false, true, 1.0f, 360.0f, 1.0f, 90.0f, "\xc2\xb0", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -1982,6 +2104,13 @@ static SRow g_FunctionsRows[] = {
         KX_CONTAINER_ROW("Exploits", 1, "Map exploit tools."),
         {ERowType::Expandable, ".map Exploit", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_MapExploitChildren, 3,
                 "Inject a deterministic map-settings null-deref into a copy of a picked .map file."},
+	KX_CONTAINER_ROW("Fun", 3, "Playful movement and emoticon features."),
+	{ERowType::Expandable, "BonkBot", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_BonkBotChildren, 16,
+		"Repeatedly approach and retreat from the nearest matching player."},
+	{ERowType::Expandable, "Player Copy Moves", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PlayerCopyMovesChildren, 13,
+		"Copy a matching player's visible inputs onto the active tee, before Dummy Copy Moves."},
+	{ERowType::Expandable, "Emote Spam", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_EmoteSpamChildren, 19,
+		"Send enabled emotes randomly or cycle through their sorted sequence."},
 };
 
 // ---------- Settings panel (6) ----------
@@ -5529,6 +5658,7 @@ static float RowHeight(ERowType t)
         switch(t)
         {
         case ERowType::Toggle:
+        case ERowType::SortableToggle:
         case ERowType::ToggleDropdown:
         case ERowType::Dropdown:
                 return ROW_H_TOGGLE;
@@ -6598,6 +6728,7 @@ void CClickGui::UpdateAnimations(float dt)
 		{
 			SRow &Child = Row.pChildren[c];
 			lerpToward(Child.m_AnimToggle, Child.on ? 1.0f : 0.0f, 2.5f);
+			lerpToward(Child.m_SortOffset, 0.0f, 2.5f);
 			if(Child.type == ERowType::Expandable)
 				lerpToward(Child.m_AnimExpand, Child.expanded ? 1.0f : 0.0f, expandSpeed);
 			Self(Self, Child);
@@ -6620,6 +6751,7 @@ void CClickGui::UpdateAnimations(float dt)
 				{
 						SRow &row = panel.pRows[r];
 						lerpToward(row.m_AnimToggle, row.on ? 1.0f : 0.0f, 2.5f);
+						lerpToward(row.m_SortOffset, 0.0f, 2.5f);
 						if(row.type == ERowType::Expandable)
 						{
 								const bool wasInLayout = (row.m_AnimExpand > 0.0f);
@@ -8365,8 +8497,141 @@ void CClickGui::HandleFileBrowserClick(vec2 mousePos)
 // CClickGui — component lifecycle
 // ============================================================================
 
+void CClickGui::UpdateFunRows()
+{
+	const SRow *pEditing = static_cast<SRow *>(GetEditingInputRowPtr());
+	auto Sync = [&](auto &&Self, SRow &Row) -> void {
+		if(Row.m_pConfig)
+		{
+			if(Row.type == ERowType::Slider || Row.type == ERowType::RangeSlider)
+			{
+				Row.value = static_cast<float>(*Row.m_pConfig);
+				if(Row.m_pConfigUpper)
+				{
+					Row.value2 = static_cast<float>(*Row.m_pConfigUpper);
+					if(Row.value > Row.value2)
+						std::swap(Row.value, Row.value2);
+				}
+			}
+			else if(Row.type == ERowType::Dropdown)
+				Row.valueIdx = *Row.m_pConfig;
+			else if(Row.type == ERowType::Input)
+			{
+				if(pEditing != &Row)
+					str_format(Row.m_aInputBuf, sizeof(Row.m_aInputBuf), "%d", *Row.m_pConfig);
+				Row.m_InputInitialized = true;
+			}
+			else
+				Row.on = Row.m_ConfigMask ? (*Row.m_pConfig & Row.m_ConfigMask) != 0 : *Row.m_pConfig != 0;
+		}
+		if(Row.m_pConfigText && pEditing != &Row)
+		{
+			str_copy(Row.m_aInputBuf, Row.m_pConfigText, sizeof(Row.m_aInputBuf));
+			Row.m_InputInitialized = true;
+		}
+		for(int c = 0; c < Row.childCount; ++c)
+			Self(Self, Row.pChildren[c]);
+	};
+	for(SRow &Row : g_FunctionsRows)
+		if(Row.m_pConfig)
+			Sync(Sync, Row);
+	g_BonkBotChildren[1].visible = g_Config.m_KxBonkHook != 0;
+	for(bool Bonk : {false, true})
+	{
+		SRow *pRows = Bonk ? g_BonkBotChildren + 3 : g_PlayerCopyMovesChildren;
+		const auto Filters = CFun::PlayerFilters(Bonk);
+		pRows[3].visible = *Filters.m_pDDraceTeam == 3;
+		pRows[12].visible = *Filters.m_pTargets != 0;
+	}
+	const auto Order = CFun::EmoteOrder();
+	for(int i = 0; i < 16; ++i)
+	{
+		for(int j = i; j < 16; ++j)
+			if(g_EmoteSpamChildren[j + 3].m_SortId == Order[i])
+			{
+				if(i != j)
+				{
+					std::swap(g_EmoteSpamChildren[i + 3], g_EmoteSpamChildren[j + 3]);
+					g_EmoteSpamChildren[i + 3].m_SortOffset = 0;
+					g_EmoteSpamChildren[j + 3].m_SortOffset = 0;
+					m_aLayoutCacheDirty[0] = true;
+				}
+				break;
+			}
+		g_EmoteSpamChildren[i + 3].m_SortNumbered = g_Config.m_KxEmoteSpamMode == 1;
+	}
+	UpdateSortNumbers(g_EmoteSpamChildren, 19);
+}
+
+void CClickGui::UpdateSortableDrag()
+{
+	if(!m_pSortRows)
+		return;
+	if(!g_Config.m_ClClickGui || m_SortPanel < 0 || m_SortPanel >= NUM_PANELS ||
+		(!m_TouchActive && !Input()->KeyIsPressed(KEY_MOUSE_1)) || m_aPanelCollapsed[m_SortPanel])
+	{
+		m_pSortRows = nullptr;
+		return;
+	}
+	int RowIndex, ChildIndex, SubIndex;
+	float X, Y, W, H;
+	if(!HitTestRow(m_MousePos, m_SortPanel, RowIndex, ChildIndex, SubIndex, X, Y, W, H, false) ||
+		SubIndex >= 0 || (m_SortParent >= 0 ? RowIndex != m_SortParent || ChildIndex < 0 : ChildIndex >= 0))
+		return;
+	SRow *pRows = static_cast<SRow *>(m_pSortRows);
+	const int To = m_SortParent >= 0 ? ChildIndex : RowIndex;
+	int From = -1;
+	for(int i = 0; i < m_SortRowCount; ++i)
+		if(pRows[i].type == ERowType::SortableToggle && pRows[i].m_SortId == m_SortDragId)
+			From = i;
+	if(From < 0 || From == To || pRows[To].type != ERowType::SortableToggle)
+		return;
+	for(int i = std::min(From, To); i <= std::max(From, To); ++i)
+		if(pRows[i].type != ERowType::SortableToggle)
+			return;
+	const float Travel = RowHeightForRow(pRows[From]) + ROW_GAP;
+	float Displacement = 0;
+	if(From < To)
+	{
+		for(int i = From + 1; i <= To; ++i)
+			if(SearchKeepsChild(pRows[i]))
+			{
+				Displacement += RowHeightForRow(pRows[i]) + ROW_GAP;
+				pRows[i].m_SortOffset += Travel;
+			}
+		pRows[From].m_SortOffset -= Displacement;
+		std::rotate(pRows + From, pRows + From + 1, pRows + To + 1);
+	}
+	else
+	{
+		for(int i = To; i < From; ++i)
+			if(SearchKeepsChild(pRows[i]))
+			{
+				Displacement += RowHeightForRow(pRows[i]) + ROW_GAP;
+				pRows[i].m_SortOffset -= Travel;
+			}
+		pRows[From].m_SortOffset += Displacement;
+		std::rotate(pRows + To, pRows + From, pRows + From + 1);
+	}
+	UpdateSortNumbers(pRows, m_SortRowCount);
+	if(pRows[To].m_pSortChanged)
+		pRows[To].m_pSortChanged(pRows, m_SortRowCount);
+	m_aLayoutCacheDirty[m_SortPanel] = true;
+}
+
 void CClickGui::OnInit()
 {
+	InitFunRows();
+	for(SRow &Row : g_FunctionsRows)
+	{
+		if(Row.pChildren == g_BonkBotChildren)
+			Row.m_pConfig = &g_Config.m_KxBonkBot;
+		else if(Row.pChildren == g_PlayerCopyMovesChildren)
+			Row.m_pConfig = &g_Config.m_KxPlayerCopyMoves;
+		else if(Row.pChildren == g_EmoteSpamChildren)
+			Row.m_pConfig = &g_Config.m_KxEmoteSpam;
+	}
+	UpdateFunRows();
         // Preload the ClickGUI during the client loading stage so the first
         // open does not hitch:
         //  - Dummy Manager row tables (lazily built otherwise)
@@ -8398,6 +8663,7 @@ void CClickGui::OnInit()
 
 void CClickGui::OnReset()
 {
+	m_pSortRows = nullptr;
         m_AnimProgress = 0.0f;
         m_WasOpen = false;
         m_FileBrowserOpen = false;
@@ -11385,6 +11651,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         m_WasOpen = isOpen;
         if(!isOpen && wasOpenThisFrame && m_InputEditing)
                 InputStopEditing();
+	if(!isOpen)
+		m_pSortRows = nullptr;
 
         // v1.56.76: hide the Windows cursor INSTANTLY when cl_clickgui goes 1→0
         // (transition open→closed), not after the close animation finishes. The
@@ -11416,6 +11684,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         // v1.56.60: advance per-row expand/collapse animations and per-panel
         // collapse animations. Runs every frame regardless of open state so
         // the next open shows consistent mid-animation values.
+	UpdateFunRows();
         UpdateAnimations(dt);
 
         // v1.56.176: refresh Info panel dynamic text (client identity + FPS).
@@ -11475,6 +11744,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         // Skip if game console (F1/F2) is open — it manages mouse mode itself.
         if(isOpen && !GameClient()->m_GameConsole.IsActive())
                 Input()->MouseModeAbsolute();
+	UpdateSortableDrag();
 
         // If dragging a panel, set its target position to follow the mouse.
         // The panel lerps toward this target (smooth drag) in the render loop below.
@@ -11637,7 +11907,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         // v6.3: ArrayList HUD + ToolTips sliders. Parent-gated because
                         // names like "Speed"/"Step"/"Main Opacity" are shared with other
                         // expandables (the generic branches below would steal them).
-                        if(str_comp(row.pName, "ArrayList") == 0)
+			if(pTarget->m_pConfig)
+				ApplyRowConfig(*pTarget);
+                        else if(str_comp(row.pName, "ArrayList") == 0)
                         {
                                 if(str_comp(pTarget->pName, "Indentation") == 0)
                                         g_Config.m_KxArrayListIndent = (int)(pTarget->value + 0.5f);
@@ -12798,6 +13070,8 @@ bool CClickGui::OnTouchState(std::vector<IInput::CTouchFingerState> &vTouchFinge
                                                 pTarget = &pTarget->pChildren[outSubChild];
                                         if((pTarget->type == ERowType::Slider || pTarget->type == ERowType::RangeSlider) && pTarget->max > pTarget->min)
                                                 return true;
+					if(pTarget->type == ERowType::SortableToggle && pos.x >= rx + rw - 28.0f)
+						return true;
                                 }
                         }
                         return false;
@@ -13104,6 +13378,24 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                         SRow *pTarget = (outChild >= 0 && row.pChildren) ? &row.pChildren[outChild] : &row;
                         if(outSubChild >= 0 && pTarget->pChildren && outSubChild < pTarget->childCount)
                                 pTarget = &pTarget->pChildren[outSubChild];
+			if(pTarget->type == ERowType::SortableToggle && outSubChild < 0 &&
+				(outChild < 0 || row.type == ERowType::Expandable) && mousePos.x >= rx + rw - 28.0f)
+			{
+				m_pSortRows = outChild >= 0 ? row.pChildren : panel.pRows;
+				m_SortRowCount = outChild >= 0 ? row.childCount : panel.rowCount;
+				m_SortDragId = pTarget->m_SortId;
+				m_SortPanel = i;
+				m_SortParent = outChild >= 0 ? outRow : -1;
+				return;
+			}
+			if((pTarget->type == ERowType::SortableToggle || (pTarget->m_pConfig && (pTarget->type == ERowType::Toggle || pTarget->type == ERowType::Expandable))) &&
+				(pTarget->type != ERowType::Expandable || mousePos.x < rx + rw - ARROW_W - 4.0f))
+			{
+				pTarget->on = !pTarget->on;
+				ApplyRowConfig(*pTarget);
+				UpdateSortNumbers(outChild >= 0 ? row.pChildren : panel.pRows, outChild >= 0 ? row.childCount : panel.rowCount);
+				return;
+			}
 
                         // v1.56.176: Label rows are non-interactive — click passes through
                         // (no action, no toggle). BringToFront already happened above.
@@ -14067,7 +14359,9 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 m_DragSliderShiftHeld = false;
                                 // v6.3: ArrayList HUD + ToolTips sliders (parent-gated:
                                 // "Speed"/"Step"/"Main Opacity" are shared names).
-                                if(str_comp(row.pName, "ArrayList") == 0)
+				if(pTarget->m_pConfig)
+					ApplyRowConfig(*pTarget);
+                                else if(str_comp(row.pName, "ArrayList") == 0)
                                 {
                                         if(str_comp(pTarget->pName, "Indentation") == 0)
                                                 g_Config.m_KxArrayListIndent = (int)(pTarget->value + 0.5f);
@@ -14864,6 +15158,7 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
 
 void CClickGui::HandleMouseUp(vec2 mousePos)
 {
+	m_pSortRows = nullptr;
         if(m_InputMouseSelecting && m_InputEditing)
                 InputApplyMouseCaret(mousePos, true);
         if(m_DragSliderPanel >= 0)
@@ -15222,7 +15517,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 if(PointInRect(mousePos, ddX, itemY, DROPDOWN_W, itemH))
                                                 {
                                                         target.valueIdx = o;
-                                                        if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Avoid Freeze") == 0)
+							if(target.m_pConfig)
+								ApplyRowConfig(target);
+                                                        else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Avoid Freeze") == 0)
                                                                 g_Config.m_KxAfMode = o;
                                                         // v6.18: the theme row is a child of
                                                         // ClickGUI Settings, so it is handled
@@ -16846,7 +17143,7 @@ static bool CustomZoneHit(const SRow &row, float LocalX, float RowW, int &outChi
         return false;
 }
 
-bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChild, int &outSubChild, float &outRowX, float &outRowY, float &outRowW, float &outRowH)
+bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChild, int &outSubChild, float &outRowX, float &outRowY, float &outRowW, float &outRowH, bool SortVisuals)
 {
         // Walk all rows (incl. expanded children) and check rect hits.
         // Applies the per-panel scroll offset so hit-testing matches the
@@ -16861,6 +17158,8 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
 		return false;
         const float bodyX = ppos.x + BODY_PADDING;
         float cursorY = ppos.y + HEADER_HEIGHT + BODY_PADDING - m_aPanelScroll[panelIdx];
+        int SortHit = -1;
+        float SortHitX = 0.0f, SortHitY = 0.0f, SortHitW = 0.0f, SortHitH = 0.0f;
 
         for(int r = 0; r < g_Panels[panelIdx].rowCount; ++r)
         {
@@ -16885,7 +17184,8 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
                 const bool ContMember = RowInContainerGroup(g_Panels[panelIdx].pRows, r);
                 const float hx = ContMember ? bodyX + CONT_INNER_INDENT : bodyX;
                 const float hw = ContMember ? rw - CONT_INNER_INDENT - CONT_PAD_R : rw;
-                if(PointInRect(mousePos, hx, cursorY, hw, rh))
+		const float RowY = cursorY + (SortVisuals ? row.m_SortOffset : 0.0f);
+                if(PointInRect(mousePos, hx, RowY, hw, rh))
                 {
                         // v6.17: child-bearing Custom rows resolve clicks to
                         // their visible zones (Label/Expandable children are
@@ -16908,10 +17208,20 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
                         outRow = r;
                         outChild = -1;
                         outRowX = hx;
-                        outRowY = cursorY;
+                        outRowY = RowY;
                         outRowW = hw;
                         outRowH = rh;
-                        return true;
+                        if(SortVisuals && row.type == ERowType::SortableToggle)
+                        {
+                                // Later rows paint on top while animated rows cross.
+                                SortHit = r;
+                                SortHitX = hx;
+                                SortHitY = RowY;
+                                SortHitW = hw;
+                                SortHitH = rh;
+                        }
+                        else
+                                return true;
                 }
 		const float ChildrenTop = cursorY + rh;
                 cursorY += rh + ROW_GAP + RowContainerBottomPad(g_Panels[panelIdx].pRows, r);
@@ -16954,10 +17264,11 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 if(!SearchKeepsChild(child))
                                         continue;
                                 const float crh = RowHeightForRow(child);
-				if(PointInRect(mousePos, bodyX + ChildIndent, cursorY, ChildW, crh))
+				const float ChildY = cursorY + (SortVisuals ? child.m_SortOffset : 0.0f);
+				if(PointInRect(mousePos, bodyX + ChildIndent, ChildY, ChildW, crh))
 				{
 					HitChild = c;
-					HitY = cursorY;
+					HitY = ChildY;
 					HitH = crh;
 				}
                                 cursorY += crh + ROW_GAP;
@@ -17000,6 +17311,17 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
 			}
                 }
         }
+        if(SortHit >= 0)
+        {
+                outRow = SortHit;
+                outChild = -1;
+                outSubChild = -1;
+                outRowX = SortHitX;
+                outRowY = SortHitY;
+                outRowW = SortHitW;
+                outRowH = SortHitH;
+                return true;
+        }
         return false;
 }
 
@@ -17011,6 +17333,16 @@ void CClickGui::ApplyInputCommit(void *pRowVoid)
         SRow *pRow = (SRow *)pRowVoid;
         if(!pRow)
                 return;
+	if(pRow->m_pConfigText)
+	{
+		str_copy(pRow->m_pConfigText, pRow->m_aInputBuf, pRow->m_ConfigTextSize);
+		return;
+	}
+	if(pRow->type == ERowType::Input && pRow->m_pConfig)
+	{
+		*pRow->m_pConfig = std::clamp(str_toint(pRow->m_aInputBuf), (int)pRow->min, (int)pRow->max);
+		return;
+	}
         if(pRow == &g_RtPathfinderRows[1])
         {
                 g_Config.m_KxRtPfTargetId = str_toint(pRow->m_aInputBuf);
@@ -17400,7 +17732,7 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
         const SKxPanelColors Colors(m_PanelBgRGBA);
         const int ToggleStyle = g_Config.m_KxUiSettingsOn ? std::clamp(g_Config.m_KxUiToggleStyle, 0, 3) : 0;
         const float ToggleLabelOffset = ToggleStyle == 3 ? CHECK_W * 2.0f + 4.0f : CHECK_W + 4.0f;
-        auto DrawToggleControl = [&](float x, float y, float progress, float a) {
+        auto DrawToggleControl = [&](float x, float y, float progress, float a, const char *pContent = nullptr) {
                 progress = std::clamp(progress, 0.0f, 1.0f);
                 if(ToggleStyle == 3)
                 {
@@ -17427,6 +17759,9 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
                         const ColorRGBA Knob = Blend(KnobOff, Main, progress, a);
                         DrawRoundedRect(knobX, y + 2.0f, knobSize, knobSize, 3.0f,
                                 IGraphics::CORNER_ALL, Knob);
+                        if(pContent && pContent[0])
+                                DrawText(knobX + knobSize * 0.5f, y + 3.0f, 14.0f, pContent,
+                                        Colors.Text(COL_ROW_TEXT_ON).WithAlpha(a * progress), TEXTALIGN_CENTER);
                         return;
                 }
                 const ColorRGBA Off = Colors.Toggle(a);
@@ -17436,7 +17771,13 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
                                 Off.g + (On.g - Off.g) * progress, Off.b + (On.b - Off.b) * progress, a)
                         : Off;
                 DrawRoundedRect(x, y, CHECK_W, CHECK_W, 3.0f, IGraphics::CORNER_ALL, Surface);
-                if(progress > 0.01f && ToggleStyle < 2)
+                if(pContent)
+                {
+                        if(pContent[0])
+                                DrawText(x + CHECK_W * 0.5f, y + 2.0f, 16.0f, pContent,
+                                        (ToggleStyle == 2 ? Colors.Text(COL_ROW_TEXT_ON) : ColorRGBA(m_AccentColorRGBA, true)).WithAlpha(a * progress), TEXTALIGN_CENTER);
+                }
+                else if(progress > 0.01f && ToggleStyle < 2)
                 {
                         const ColorRGBA Mark = ColorRGBA(m_AccentColorRGBA, true).WithAlpha(a * progress);
                         const IGraphics::CTextureHandle Icon = ToggleStyle == 0 ? m_ToggleCrossIcon : m_ToggleCheckIcon;
@@ -17444,6 +17785,29 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
                                 x + CHECK_W * 0.5f, y + CHECK_W * 0.5f, 20.0f * progress,
                                 Mark, ColorRGBA(0.0f, 0.0f, 0.0f, 0.0f));
                 }
+        };
+        auto DrawSortableToggle = [&](const SRow &Row, float x, float y, float w, float h, ColorRGBA TextColor) {
+                char aNumber[16];
+                const char *pContent = Row.m_pToggleContent;
+                if(Row.m_SortNumbered)
+                {
+                        if(Row.m_SortNumber > 0)
+                                str_format(aNumber, sizeof(aNumber), "%d", Row.m_SortNumber);
+                        else
+                                aNumber[0] = '\0';
+                        pContent = aNumber;
+                }
+                DrawToggleControl(x + 1.0f, y + (h - CHECK_W) * 0.5f, Row.m_AnimToggle, alpha, pContent);
+                float FontSize = 17.0f;
+                while(FontSize > 11.0f && TextRender()->TextWidth(FontSize, Row.pName) > w - ToggleLabelOffset - 32.0f)
+                        FontSize -= 1.0f;
+                DrawText(x + ToggleLabelOffset, y + (h - FontSize) * 0.5f, FontSize, Row.pName, TextColor);
+                // Six dots form the drag handle independently of font glyph coverage.
+                const ColorRGBA HandleColor = Colors.Text(COL_EXPAND_ARROW, true).WithAlpha(TextColor.a);
+                for(int Column = 0; Column < 2; ++Column)
+                        for(int Dot = 0; Dot < 3; ++Dot)
+                                DrawRoundedRect(x + w - 20.0f + Column * 5.0f, y + h * 0.5f - 6.0f + Dot * 5.0f,
+                                        2.0f, 2.0f, 1.0f, IGraphics::CORNER_ALL, HandleColor);
         };
         const bool Preset = g_Config.m_KxUiSettingsOn && KxUiThemeActive();
         // v1.56.60: collapse is now animated — use the progress value instead of
@@ -17947,7 +18311,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 const float rw = YGNodeLayoutGetWidth(node);
                 const float rh = YGNodeLayoutGetHeight(node);
                 const float rx = bodyX + rxLocal;
-                const float ry = bodyY + ryLocal + rowYOffset;
+                const float ry = bodyY + ryLocal + rowYOffset + row.m_SortOffset;
                 ++rowIdx;
 
                 // v6.17: container group rect — every drawn row inside the
@@ -18207,6 +18571,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 case ERowType::Graph:
                                         DrawGraph(zx, ry, zw, Child.pGraph, Child.pName);
                                         break;
+                                case ERowType::SortableToggle:
+                                        DrawSortableToggle(Child, zx, ry, zw, rh, cText);
+                                        break;
                                 case ERowType::Toggle:
                                 {
                                         // Same checkbox style as a real Toggle row,
@@ -18356,6 +18723,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 {
                 switch(row.type)
                 {
+                case ERowType::SortableToggle:
+                        DrawSortableToggle(row, rx, ry, rw, rh, textCol);
+                        break;
                 case ERowType::Toggle:
                 {
                         DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
@@ -18918,7 +19288,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         continue;
                                 const YGNodeRef cnode = rowNodes[rowIdx];
                                 const float crx = bodyX + YGNodeLayoutGetLeft(cnode);
-                                const float cry = bodyY + YGNodeLayoutGetTop(cnode) + rowYOffset;
+                                const float cry = bodyY + YGNodeLayoutGetTop(cnode) + rowYOffset + child.m_SortOffset;
                                 const float crw = YGNodeLayoutGetWidth(cnode);
                                 const float crh = YGNodeLayoutGetHeight(cnode);
                                 ++rowIdx;
@@ -18973,6 +19343,9 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 // v1.56.118: per-child bg removed (merged block drawn above).
                                 switch(child.type)
                                 {
+                                case ERowType::SortableToggle:
+                                        DrawSortableToggle(child, crx, cry, crw, crh, cText);
+                                        break;
                                 case ERowType::Toggle:
                                         DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
                                         DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
