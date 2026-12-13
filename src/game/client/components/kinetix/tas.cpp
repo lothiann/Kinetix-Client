@@ -21,6 +21,7 @@
 #include <generated/protocol.h>
 
 #include <game/collision.h>
+#include <game/mapitems.h>
 
 #include <game/client/animstate.h>
 #include <game/client/gameclient.h>
@@ -3892,7 +3893,12 @@ void CTas::SyncPgDummies()
 		Char.m_HookedPlayer = -1;
 		Char.m_Emote = EMOTE_NORMAL;
 		Char.m_AttackTick = 0;
-		pSlot = new CCharacter(&m_Playground, Id, &Char);
+		// Explicit DDNet state avoids inferring jetpack from nonzero tuning.
+		CNetObj_DDNetCharacter Ext{};
+		Ext.m_Flags = CHARACTERFLAG_WEAPON_HAMMER | CHARACTERFLAG_WEAPON_GUN;
+		Ext.m_Jumps = 2;
+		Ext.m_TuneZoneOverride = TuneZone::OVERRIDE_NONE;
+		pSlot = new CCharacter(&m_Playground, Id, &Char, &Ext);
 		pSlot->GiveWeapon(WEAPON_HAMMER);
 		pSlot->m_Pos = vec2(Char.m_X, Char.m_Y);
 		pSlot->m_PrevPos = pSlot->m_Pos;
@@ -3902,9 +3908,107 @@ void CTas::SyncPgDummies()
 		pSlot->m_IsLocal = true;
 		m_Playground.InsertEntity(pSlot);
 		m_Playground.Teams()->Team(Id, m_Playground.Teams()->Team(m_LocalId));
-		m_Playground.Teams()->SetSolo(Id, m_Playground.Teams()->GetSolo(m_LocalId));
+		pSlot->SetCoreWorld(&m_Playground);
+		const CCharacter *pMain = m_Playground.GetCharacterById(m_LocalId);
+		pSlot->SetSolo(pMain && pMain->Core()->m_Solo);
 		m_aPgDummyIds[D] = Id;
 	}
+}
+
+static bool TasMapPickup(int Entity, int &Type, int &Subtype)
+{
+	Type = -1;
+	Subtype = 0;
+	switch(Entity)
+	{
+	case ENTITY_ARMOR_1:
+		Type = POWERUP_ARMOR;
+		break;
+	case ENTITY_HEALTH_1:
+		Type = POWERUP_FREEZE;
+		break;
+	case ENTITY_WEAPON_SHOTGUN:
+		Type = POWERUP_WEAPON;
+		Subtype = WEAPON_SHOTGUN;
+		break;
+	case ENTITY_WEAPON_GRENADE:
+		Type = POWERUP_WEAPON;
+		Subtype = WEAPON_GRENADE;
+		break;
+	case ENTITY_POWERUP_NINJA:
+		Type = POWERUP_NINJA;
+		Subtype = WEAPON_NINJA;
+		break;
+	case ENTITY_WEAPON_LASER:
+		Type = POWERUP_WEAPON;
+		Subtype = WEAPON_LASER;
+		break;
+	case ENTITY_ARMOR_SHOTGUN:
+		Type = POWERUP_ARMOR_SHOTGUN;
+		break;
+	case ENTITY_ARMOR_GRENADE:
+		Type = POWERUP_ARMOR_GRENADE;
+		break;
+	case ENTITY_ARMOR_NINJA:
+		Type = POWERUP_ARMOR_NINJA;
+		break;
+	case ENTITY_ARMOR_LASER:
+		Type = POWERUP_ARMOR_LASER;
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
+
+static int TasMapPickupFlags(int TileFlags)
+{
+	int Flags = 0;
+	if(TileFlags & TILEFLAG_XFLIP)
+		Flags |= PICKUPFLAG_XFLIP;
+	if(TileFlags & TILEFLAG_YFLIP)
+		Flags |= PICKUPFLAG_YFLIP;
+	if(TileFlags & TILEFLAG_ROTATE)
+		Flags |= PICKUPFLAG_ROTATE;
+	return Flags;
+}
+
+static void AddTasMapPickups(CGameWorld &World)
+{
+	CCollision *pCollision = World.Collision();
+	if(!pCollision)
+		return;
+
+	const int Width = pCollision->GetWidth();
+	const int Height = pCollision->GetHeight();
+	if(Width <= 0 || Height <= 0)
+		return;
+	int PickupId = 0;
+	auto AddPickup = [&](int Index, int Entity, int Flags, int Number) {
+		int Type;
+		int Subtype;
+		if(Entity < ENTITY_OFFSET || !TasMapPickup(Entity - ENTITY_OFFSET, Type, Subtype))
+			return;
+
+		CPickupData Data{};
+		Data.m_Pos = vec2((Index % Width) * 32.0f + 16.0f, (Index / Width) * 32.0f + 16.0f);
+		Data.m_Type = Type;
+		Data.m_Subtype = Subtype;
+		Data.m_Flags = TasMapPickupFlags(Flags);
+		Data.m_SwitchNumber = Number;
+		World.InsertEntity(new CPickup(&World, PickupId++, &Data));
+	};
+
+	const int TileCount = Width * Height;
+	if(const CTile *pTiles = pCollision->GameLayer())
+		for(int Index = 0; Index < TileCount; ++Index)
+			AddPickup(Index, pTiles[Index].m_Index, pTiles[Index].m_Flags, 0);
+	if(const CTile *pTiles = pCollision->FrontLayer())
+		for(int Index = 0; Index < TileCount; ++Index)
+			AddPickup(Index, pTiles[Index].m_Index, pTiles[Index].m_Flags, 0);
+	if(const CSwitchTile *pTiles = pCollision->SwitchLayer())
+		for(int Index = 0; Index < TileCount; ++Index)
+			AddPickup(Index, pTiles[Index].m_Type, pTiles[Index].m_Flags, pTiles[Index].m_Number);
 }
 
 void CTas::JoinPlayground()
@@ -3937,8 +4041,8 @@ void CTas::JoinPlayground()
 	// world's handler — clear them so the playground does not replay them.
 	m_Playground.m_PredictedEvents.clear();
 
-	// The playground contains ONLY the local tee: every other character and
-	// every other entity (projectiles, lasers, pickups, ...) is removed.
+	// Start with only the local tee: remove every copied character and entity;
+	// map-placed pickups are recreated immediately below.
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
 		if(i == LocalId)
@@ -3964,6 +4068,10 @@ void CTas::JoinPlayground()
 			pEnt = pNext;
 		}
 	}
+	// The predicted world only contains pickups present in the current server
+	// snapshot. Recreate map-placed pickups locally so every map weapon can be
+	// reached in the sandbox, including pickups beyond the snapshot range.
+	AddTasMapPickups(m_Playground);
 
 	m_LocalId = LocalId;
 	m_PlaygroundTick = m_Playground.m_GameTick;
@@ -5807,7 +5915,6 @@ CTasState CTas::CaptureState()
 	mem_copy(State.aFinishTicks, m_aFinishTicks, sizeof(State.aFinishTicks));
 	State.UsedFlags = m_UsedFlags;
 	State.Tps = m_Tps;
-	State.Paused = m_Paused;
 	// v6.3: Spawner-owned entities are part of the rewind too — snapshot each
 	// one's exact state so Rewind moves spawned tees, projectiles and beams back.
 	for(const SSpawnedEnt &E : m_vSpawnedEnts)
@@ -5890,7 +5997,7 @@ void CTas::RestoreState(const CTasState &State)
 	mem_copy(m_aFinishTicks, State.aFinishTicks, sizeof(m_aFinishTicks));
 	m_UsedFlags = State.UsedFlags;
 	m_Tps = std::clamp(State.Tps, 1.0f, 50.0f);
-	m_Paused = State.Paused;
+	// Pause is a live playback control, not part of the rewound world state.
 	m_Playground.m_GameTick = State.Tick;
 	CCharacter *pChar = m_Playground.GetCharacterById(m_LocalId);
 	if(!pChar)
@@ -5920,6 +6027,7 @@ void CTas::RestoreState(const CTasState &State)
 	pChar->LoadFullState(State.Char);
 	pChar->SetCore(State.Core);
 	pChar->SetCoreWorld(&m_Playground);
+	pChar->SetSolo(State.Core.m_Solo);
 	pChar->m_Pos = State.Core.m_Pos;
 	pChar->m_FreezeTime = State.FreezeTime;
 	pChar->m_PrevPos = State.PrevPos;

@@ -183,7 +183,6 @@ struct CTasState
 	int aFinishTicks[MAX_DUMMIES] = {};
 	int UsedFlags = 0;
 	float Tps = 50.0f;
-	bool Paused = false;
 	// Latest direct input of the step that produced this state — the press
 	// baseline (fire/weapon-switch counters) for the tick that follows.
 	CNetObj_PlayerInput LatestInput{};
