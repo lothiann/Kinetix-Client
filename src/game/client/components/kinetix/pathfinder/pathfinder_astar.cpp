@@ -1497,6 +1497,7 @@ void CBotNet::PfAStarReconstruct()
 		m_PfAPathReady = false;
 		m_PfFullInputs.clear();
 		std::lock_guard<std::mutex> Lock(m_PfDataMutex);
+		m_pPfRaceTracks.reset();
 		m_PfVPath.clear();
 		m_PfVHookSegs.clear();
 		return;
@@ -4336,11 +4337,16 @@ bool CBotNet::PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined)
 	return false;
 }
 
+#include "pathfinder_ddrace.h"
+
 void CBotNet::PfThreadWorker(PfAStarRunContext Context)
 {
 	PfChunkResult Refined;
 	const bool Ordinary = !Context.ExactGoal;
-	const bool Found = Ordinary ? PfRunOrdinarySearch(Context, Refined) : PfRunSearch(Context, Refined);
+	std::vector<SPfRaceTrack> vTracks;
+	const bool Found = !Ordinary ? PfRunSearch(Context, Refined) :
+		!Context.m_vParticipants.empty() ? PfRunDDraceSearch(Context, Refined, vTracks) :
+						    PfRunOrdinarySearch(Context, Refined);
 	m_PfAGoalIdx = Context.GoalIdx;
 	m_PfSimStartTick = Context.SimStartTick;
 	m_PfAChunkCur = Context.ChunkSize;
@@ -4354,6 +4360,11 @@ void CBotNet::PfThreadWorker(PfAStarRunContext Context)
 		m_PfARefinedEnd = Context.RootCore;
 		PfSeqApplyEnd(m_PfARefinedEnd, Refined);
 		m_PfARefinedEndFreeze = Refined.endFreezeTime;
+		if(!vTracks.empty())
+		{
+			std::lock_guard<std::mutex> Lock(m_PfDataMutex);
+			m_pPfRaceTracks = std::make_shared<const std::vector<SPfRaceTrack>>(std::move(vTracks));
+		}
 	}
 	else
 	{
@@ -5107,17 +5118,20 @@ void CBotNet::PfBmctsWorker(PfAStarRunContext &Context)
 	if(Context.LegacyPreview) m_PfThreadRunning.store(false);
 }
 
-void CBotNet::PfThreadStart()
+void CBotNet::PfThreadStart(std::vector<SPfParticipant> vParticipants)
 {
 	PfThreadStop();
 	m_PfThreadResult.store(0);
 	m_PfThreadCancel.store(false);
 	m_PfThreadRunning.store(true);
 	PfAStarRunContext Context = PfMakeAStarRunContext();
+	Context.m_vParticipants = std::move(vParticipants);
+	if(!Context.m_vParticipants.empty())
+		Context.FreezeSupport = 1;
 	if(!Context.ExactGoal)
 		Context.InfoRunId = m_PfInfoRunId ? m_PfInfoRunId : PfInfoBegin(false);
 	m_PfRunFreezeSupport = Context.FreezeSupport != 0;
-	m_PfThread = std::thread(&CBotNet::PfThreadWorker, this, Context);
+	m_PfThread = std::thread(&CBotNet::PfThreadWorker, this, std::move(Context));
 }
 
 void CBotNet::PfThreadStop()

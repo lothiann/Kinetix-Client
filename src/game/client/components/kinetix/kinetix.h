@@ -62,6 +62,25 @@ struct PfHookSeg
         vec2 hookPos;
 };
 
+// The initial sample precedes the first input. Subsequent samples contain
+// the input and the resulting state on the same joint world tick.
+struct SPfRaceFrame
+{
+	CNetObj_PlayerInput m_Input{};
+	vec2 m_Pos{}, m_Vel{}, m_HookPos{};
+	int m_HookState = HOOK_IDLE;
+	int m_Weapon = 0;
+	int m_FreezeTime = 0;
+};
+
+struct SPfRaceTrack
+{
+	int m_Slot = 0;
+	int m_WeaponMask = 0;
+	SPfRaceFrame m_Start;
+	std::vector<SPfRaceFrame> m_vFrames;
+};
+
 // Dynamic hook targets (Pathfinder tab): 36 angular segments covering 360°.
 // A segment stores the best (closest) validated hook target of a 90-ray fan
 // and is re-validated against the tile it was built on; aiming uses the
@@ -557,6 +576,11 @@ public:
                 uint64_t RunId = 0;
         };
         struct SRtPfExternalInput;
+        struct SPfParticipant
+        {
+                int m_Slot;
+                int m_ClientId;
+        };
         struct PfAStarRunContext
         {
                 PfAStarSearchState *pSearch = nullptr;
@@ -565,6 +589,7 @@ public:
                 CGameWorld **ppSimWorld = nullptr;
                 std::unique_ptr<CGameWorld> *ppOwnedSimWorld = nullptr;
                 int LocalID = -1;
+                std::vector<SPfParticipant> m_vParticipants; // empty for Gores, RT and TAS preparation
                 int SimStartTick = 0;
                 PfAState RootCore;
                 int RootFreeze = 0;
@@ -670,6 +695,7 @@ public:
 	int m_PfUiBestDone = 0;
 	int m_PfUiBestTotal = 0;
         std::vector<CNetObj_PlayerInput> m_PfFullInputs;
+        std::shared_ptr<const std::vector<SPfRaceTrack>> m_pPfRaceTracks;
         size_t m_PfFullInputsIdx;
         // v6.18: TAS dummy preparation borrows the tab Pathfinder and gives it
         // a ±1-unit exact goal. Normal Pathfinder runs leave this disabled and
@@ -1028,6 +1054,7 @@ public:
         bool PfSearchCancelled(const PfAStarRunContext &Context) const;
         bool PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined);
         bool PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Result);
+        bool PfRunDDraceSearch(PfAStarRunContext &Context, PfChunkResult &Result, std::vector<SPfRaceTrack> &vTracks);
         void PfBuildNodePath(PfAStarSearchState &Search, int GoalIdx, std::vector<vec2> &vPath, std::vector<PfHookSeg> &vHookSegs);
         void PfBuildNodeInputs(PfAStarSearchState &Search, int GoalIdx, std::vector<CNetObj_PlayerInput> &vInputs);
         void PfAStarUpdatePreview();
@@ -1062,7 +1089,7 @@ public:
         void PfSeqFinalize(PfAStarRunContext &Context, PfAState cur, int curFreeze, int tickOffset,
                 std::vector<vec2> &fullTraj, std::vector<PfHookSeg> &fullSegs,
                 std::vector<CNetObj_PlayerInput> &fullInputs);
-	void PfThreadStart();
+	void PfThreadStart(std::vector<SPfParticipant> vParticipants);
 	void PfThreadStop();
 	void PfSpectateStart();
 	void PfSpectateStop();

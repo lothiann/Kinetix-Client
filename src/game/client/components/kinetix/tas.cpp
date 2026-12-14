@@ -58,6 +58,9 @@
 
 #include <engine/storage.h>
 
+// The legacy pathfinder header shadows the generated six-bit protocol mask.
+static constexpr int KxTasCounterMask = 0x3f;
+
 void CTasState::CompressHistoryPayload()
 {
 	vProjectiles.Compress();
@@ -798,15 +801,23 @@ void CTas::RenderVisuals()
 		float hue = t * 300.0f;
 		return color_cast<ColorRGBA>(ColorHSLA(hue / 360.0f, 1.0f, 0.5f, true));
 	};
+	// A file stores the position before the first input separately from the ticks.
+	const vec2 *apStart[MAX_DUMMIES]{};
+	if(!m_Recording && m_TakeFromFile)
+		for(const auto &Start : m_vFileStartLoadouts)
+			if(in_range(Start.m_Slot, MAX_DUMMIES - 1))
+				apStart[Start.m_Slot] = &Start.m_Pos;
+	const int FirstSegment = apStart[0] ? 0 : 1;
+	const auto MainFrom = [&](int Tick) { return Tick == 0 ? *apStart[0] : vTicks[Tick - 1].Core.m_Pos; };
 
 	if(g_Config.m_KxTasShowPath)
 	{
 		if(LineSize > 0)
 		{
 			Graphics()->QuadsBegin();
-			for(int i = 1; i < TickCount; i++)
+			for(int i = FirstSegment; i < TickCount; i++)
 			{
-				const vec2 p0 = vTicks[i - 1].Core.m_Pos;
+				const vec2 p0 = MainFrom(i);
 				const vec2 p1 = vTicks[i].Core.m_Pos;
 				if(!SegmentVisible(p0, p1))
 					continue;
@@ -823,7 +834,7 @@ void CTas::RenderVisuals()
 					p1.x + Perp.x, p1.y + Perp.y);
 				if(g_Config.m_KxTasShowSpeed)
 				{
-					float speed0 = (i > 1) ? distance(vTicks[i - 2].Core.m_Pos, vTicks[i - 1].Core.m_Pos) : distance(p0, p1);
+					float speed0 = (i > FirstSegment) ? distance(MainFrom(i - 1), p0) : distance(p0, p1);
 					float speed1 = distance(p0, p1);
 					ColorRGBA c0 = fnSpeedColor(speed0);
 					ColorRGBA c1 = fnSpeedColor(speed1);
@@ -835,7 +846,7 @@ void CTas::RenderVisuals()
 				}
 				else
 				{
-					ColorRGBA segCol = ColorRGBA(KxLineColorAt(KX_LINE_TAS, i - 1), true);
+					ColorRGBA segCol = ColorRGBA(KxLineColorAt(KX_LINE_TAS, i - FirstSegment), true);
 					Graphics()->SetColor(segCol.r, segCol.g, segCol.b, Alpha);
 				}
 				Graphics()->QuadsDrawFreeform(&Quad, 1);
@@ -845,22 +856,23 @@ void CTas::RenderVisuals()
 		else
 		{
 			Graphics()->LinesBegin();
-			for(int i = 1; i < TickCount; i++)
+			for(int i = FirstSegment; i < TickCount; i++)
 			{
-				if(!SegmentVisible(vTicks[i - 1].Core.m_Pos, vTicks[i].Core.m_Pos))
+				const vec2 From = MainFrom(i);
+				if(!SegmentVisible(From, vTicks[i].Core.m_Pos))
 					continue;
 				if(g_Config.m_KxTasShowSpeed)
 				{
-					float speed = distance(vTicks[i - 1].Core.m_Pos, vTicks[i].Core.m_Pos);
+					float speed = distance(From, vTicks[i].Core.m_Pos);
 					ColorRGBA c = fnSpeedColor(speed);
 					Graphics()->SetColor(c.r, c.g, c.b, Alpha);
 				}
 				else
 				{
-					ColorRGBA segCol = ColorRGBA(KxLineColorAt(KX_LINE_TAS, i - 1), true);
+					ColorRGBA segCol = ColorRGBA(KxLineColorAt(KX_LINE_TAS, i - FirstSegment), true);
 					Graphics()->SetColor(segCol.r, segCol.g, segCol.b, Alpha);
 				}
-				IGraphics::CLineItem Line(vTicks[i - 1].Core.m_Pos, vTicks[i].Core.m_Pos);
+				IGraphics::CLineItem Line(From, vTicks[i].Core.m_Pos);
 				Graphics()->LinesDraw(&Line, 1);
 			}
 			Graphics()->LinesEnd();
@@ -872,6 +884,12 @@ void CTas::RenderVisuals()
 		vec2 aPrev[MAX_DUMMIES]{};
 		int aLastTick[MAX_DUMMIES];
 		std::fill(std::begin(aLastTick), std::end(aLastTick), -2);
+		for(int Slot = 1; Slot < MAX_DUMMIES; ++Slot)
+			if(apStart[Slot])
+			{
+				aPrev[Slot] = *apStart[Slot];
+				aLastTick[Slot] = -1;
+			}
 		if(LineSize > 0)
 			Graphics()->QuadsBegin();
 		else
@@ -887,7 +905,7 @@ void CTas::RenderVisuals()
 				if(aLastTick[Slot] == i - 1 && Speed > 0.001f && SegmentVisible(From, Frame.m_Pos))
 				{
 					const ColorRGBA Color = g_Config.m_KxTasShowSpeed ? fnSpeedColor(Speed) :
-						ColorRGBA(KxLineColorAt(KX_LINE_TAS, i - 1), true);
+						ColorRGBA(KxLineColorAt(KX_LINE_TAS, apStart[Slot] ? i : i - 1), true);
 					Graphics()->SetColor(Color.WithAlpha(Alpha));
 					if(LineSize > 0)
 					{
@@ -916,11 +934,13 @@ void CTas::RenderVisuals()
 	if(g_Config.m_KxTasShowHooks)
 	{
 		const float HookHalfWidth = 0.5f + (float)(LineSize - 1) * 0.25f;
-		const auto HookAt = [&](int Tick, int Slot) -> const STasDummyHookFrame * {
-			for(const STasDummyHookFrame &Hook : vTicks[Tick].vDummyHooks)
+		const auto NewDummyHook = [&](int Tick, int Slot) {
+			if(Tick == 0)
+				return apStart[Slot] != nullptr;
+			for(const STasDummyHookFrame &Hook : vTicks[Tick - 1].vDummyHooks)
 				if(Hook.m_Slot == Slot)
-					return &Hook;
-			return nullptr;
+					return Hook.m_HookState != HOOK_GRABBED;
+			return false;
 		};
 		const auto DummyPosAt = [&](int Tick, int Slot) -> const vec2 * {
 			for(const STasDummyFrame &Frame : vTicks[Tick].vDummyInputs)
@@ -931,9 +951,9 @@ void CTas::RenderVisuals()
 		if(LineSize > 0)
 		{
 			std::vector<IGraphics::CFreeformItem> vQuads;
-			for(int i = 1; i < TickCount; i++)
+			for(int i = FirstSegment; i < TickCount; i++)
 			{
-				if(vTicks[i].Core.m_HookState != HOOK_GRABBED || vTicks[i - 1].Core.m_HookState == HOOK_GRABBED)
+				if(vTicks[i].Core.m_HookState != HOOK_GRABBED || (i > 0 && vTicks[i - 1].Core.m_HookState == HOOK_GRABBED))
 					continue;
 				if(!SegmentVisible(vTicks[i].Core.m_Pos, vTicks[i].Core.m_HookPos))
 					continue;
@@ -949,12 +969,11 @@ void CTas::RenderVisuals()
 					vTicks[i].Core.m_HookPos.x - Perp.x, vTicks[i].Core.m_HookPos.y - Perp.y,
 					vTicks[i].Core.m_HookPos.x + Perp.x, vTicks[i].Core.m_HookPos.y + Perp.y);
 			}
-			for(int i = 1; i < TickCount; ++i)
+			for(int i = 0; i < TickCount; ++i)
 				for(const STasDummyHookFrame &Hook : vTicks[i].vDummyHooks)
 				{
-					const STasDummyHookFrame *pPrevHook = HookAt(i - 1, Hook.m_Slot);
 					const vec2 *pPos = DummyPosAt(i, Hook.m_Slot);
-					if(Hook.m_HookState != HOOK_GRABBED || !pPrevHook || pPrevHook->m_HookState == HOOK_GRABBED || !pPos)
+					if(Hook.m_HookState != HOOK_GRABBED || !pPos || !NewDummyHook(i, Hook.m_Slot))
 						continue;
 					if(!SegmentVisible(*pPos, Hook.m_HookPos))
 						continue;
@@ -978,21 +997,20 @@ void CTas::RenderVisuals()
 		{
 			Graphics()->LinesBegin();
 			Graphics()->SetColor(0.2f, 0.4f, 1.0f, Alpha);
-			for(int i = 1; i < TickCount; i++)
+			for(int i = FirstSegment; i < TickCount; i++)
 			{
-				if(vTicks[i].Core.m_HookState != HOOK_GRABBED || vTicks[i - 1].Core.m_HookState == HOOK_GRABBED)
+				if(vTicks[i].Core.m_HookState != HOOK_GRABBED || (i > 0 && vTicks[i - 1].Core.m_HookState == HOOK_GRABBED))
 					continue;
 				if(!SegmentVisible(vTicks[i].Core.m_Pos, vTicks[i].Core.m_HookPos))
 					continue;
 				IGraphics::CLineItem Line(vTicks[i].Core.m_Pos, vTicks[i].Core.m_HookPos);
 				Graphics()->LinesDraw(&Line, 1);
 			}
-			for(int i = 1; i < TickCount; ++i)
+			for(int i = 0; i < TickCount; ++i)
 				for(const STasDummyHookFrame &Hook : vTicks[i].vDummyHooks)
 				{
-					const STasDummyHookFrame *pPrevHook = HookAt(i - 1, Hook.m_Slot);
 					const vec2 *pPos = DummyPosAt(i, Hook.m_Slot);
-					if(Hook.m_HookState != HOOK_GRABBED || !pPrevHook || pPrevHook->m_HookState == HOOK_GRABBED || !pPos)
+					if(Hook.m_HookState != HOOK_GRABBED || !pPos || !NewDummyHook(i, Hook.m_Slot))
 						continue;
 					if(!SegmentVisible(*pPos, Hook.m_HookPos))
 						continue;
@@ -1003,9 +1021,9 @@ void CTas::RenderVisuals()
 		}
 	}
 
-	if(g_Config.m_KxTasDrawStartEndPos)
+	if(g_Config.m_KxTasDrawStartEndPos && TickCount > 0)
 	{
-		const vec2 aPos[] = {vTicks.front().Core.m_Pos, vTicks.back().Core.m_Pos};
+		const vec2 aPos[] = {MainFrom(FirstSegment), vTicks.back().Core.m_Pos};
 		const ColorRGBA aColor[] = {ColorRGBA(0.2f, 1.0f, 0.2f, 1.0f), ColorRGBA(1.0f, 0.2f, 0.2f, 1.0f)};
 		Graphics()->LinesBegin();
 		for(int i = 0; i < 2; i++)
@@ -3796,7 +3814,7 @@ void CTas::DestroyPgDummies()
 	}
 }
 
-void CTas::SyncPgDummies()
+void CTas::SyncPgDummies(bool UseRecordedStarts)
 {
 	if(!m_Joined)
 		return;
@@ -3838,11 +3856,18 @@ void CTas::SyncPgDummies()
 		}
 		if(Id < 0)
 			continue;
-		// Find a nearby free spawn. The old D * 8 offset put a 28 px tee deeply
-		// inside Main (and other dummies), so the player-collision solver gave
-		// both tees a large separating impulse on the first tick.
+		// A take already has a spawn for each participant. The current camera
+		// player's surroundings may have no space for a temporary spawn.
 		vec2 SpawnPos = Base;
 		bool FoundSpawn = false;
+		if(UseRecordedStarts)
+			for(const auto &Start : m_vFileStartLoadouts)
+				if(Start.m_Slot == D)
+				{
+					SpawnPos = Start.m_Pos;
+					FoundSpawn = true;
+					break;
+				}
 		const float Spacing = CCharacterCore::PhysicalSize() + 4.0f;
 		for(int Ring = 1; Ring <= 8 && !FoundSpawn; ++Ring)
 		{
@@ -3973,7 +3998,7 @@ static int TasMapPickupFlags(int TileFlags)
 	return Flags;
 }
 
-static void AddTasMapPickups(CGameWorld &World)
+void CTas::AddMapPickups(CGameWorld &World)
 {
 	CCollision *pCollision = World.Collision();
 	if(!pCollision)
@@ -4071,7 +4096,7 @@ void CTas::JoinPlayground()
 	// The predicted world only contains pickups present in the current server
 	// snapshot. Recreate map-placed pickups locally so every map weapon can be
 	// reached in the sandbox, including pickups beyond the snapshot range.
-	AddTasMapPickups(m_Playground);
+	AddMapPickups(m_Playground);
 
 	m_LocalId = LocalId;
 	m_PlaygroundTick = m_Playground.m_GameTick;
@@ -4241,6 +4266,9 @@ struct STasSavedPfState
 	std::vector<PfHookSeg> m_VHookSegsRender;
 	std::vector<std::pair<vec2, vec2>> m_VBranchSegsRender;
 	std::vector<CNetObj_PlayerInput> m_FullInputs;
+	std::shared_ptr<const std::vector<SPfRaceTrack>> m_pRaceTracks;
+	int m_SimStartTick = 0;
+	int m_ThreadResult = -1;
 	size_t m_FullInputsIdx = 0;
 	int m_LocalId = -1;
 	bool m_UseExactGoal = false;
@@ -4268,6 +4296,13 @@ struct STasSavedPfState
 void CTas::SaveTabPathfinderState()
 {
 	CBotNet &Bot = GameClient()->m_BotNet;
+	// The worker may still be publishing the route that preparation borrows.
+	Bot.PfThreadStop();
+	// A finished joint search may still be waiting for the main thread to
+	// reconstruct Main. Borrow the tracks and the published inputs together.
+	if(Bot.m_PfState == PF_STATE_RUNNING && !Bot.m_PfUseExactGoal && !Bot.m_PfAPathReady &&
+		Bot.m_pPfRaceTracks && Bot.m_PfARefined && Bot.m_PfThreadResult.load() != 0)
+		Bot.UpdatePathfinder();
 	auto p = std::make_shared<STasSavedPfState>();
 	STasSavedPfState &S = *p;
 	S.m_State = Bot.m_PfState;
@@ -4312,6 +4347,9 @@ void CTas::SaveTabPathfinderState()
 	S.m_VHookSegsRender = Bot.m_PfVHookSegsRender;
 	S.m_VBranchSegsRender = Bot.m_PfVBranchSegsRender;
 	S.m_FullInputs = Bot.m_PfFullInputs;
+	S.m_pRaceTracks = Bot.m_pPfRaceTracks;
+	S.m_SimStartTick = Bot.m_PfSimStartTick;
+	S.m_ThreadResult = Bot.m_PfThreadResult.load();
 	S.m_FullInputsIdx = Bot.m_PfFullInputsIdx;
 	S.m_LocalId = Bot.m_PfLocalID;
 	S.m_UseExactGoal = Bot.m_PfUseExactGoal;
@@ -4412,6 +4450,8 @@ bool CTas::CollectPreparationTargets()
 	}
 
 	// Auto Sync: global nearest one-to-one mapping real dummy ↔ recorded dummy.
+	// Unassigned connections must not inherit a track by slot number.
+	std::fill(std::begin(m_aRealToRecordedSlot) + 1, std::end(m_aRealToRecordedSlot), -1);
 	// Pairing the globally shortest distances first avoids the trap where a
 	// greedy per-slot choice grabs the only near target and sends another dummy
 	// across the map. An almost equal second-nearest target is ambiguous, so
@@ -4479,8 +4519,7 @@ bool CTas::CollectPreparationTargets()
 		{
 			m_AutoSyncFailed = true;
 			STasPrepDummy T = vRecorded[j];
-			T.m_Slot = T.m_RecordedSlot;
-			T.m_ClientId = pGame->m_aLocalIds[T.m_Slot];
+			T.m_Slot = -1; // Keep the missing target for the warning, without driving an assigned tee twice.
 			m_vRealPrepTargets.push_back(T);
 		}
 	return !m_vRealPrepTargets.empty();
@@ -4682,6 +4721,9 @@ void CTas::RestoreTabPathfinder()
 	const size_t TileCount = (S.m_MapW > 0 && S.m_MapH > 0) ? (size_t)S.m_MapW * S.m_MapH : 0;
 
 	Bot.PfThreadStop();
+	// Cancellation can precede the first exact request (including a failed
+	// BFS). PfClearSearchState must still preserve the ordinary tab's Info.
+	Bot.m_PfUseExactGoal = true;
 	Bot.PfClearSearchState();
 	g_Config.m_KxPfEffort = S.m_Effort;
 	g_Config.m_KxNetworkBuffer = S.m_NetworkBuffer;
@@ -4736,6 +4778,9 @@ void CTas::RestoreTabPathfinder()
 	Bot.m_PfVHookSegsRender = S.m_VHookSegsRender;
 	Bot.m_PfVBranchSegsRender = S.m_VBranchSegsRender;
 	Bot.m_PfFullInputs = S.m_FullInputs;
+	Bot.m_pPfRaceTracks = std::move(S.m_pRaceTracks);
+	Bot.m_PfSimStartTick = S.m_SimStartTick;
+	Bot.m_PfThreadResult.store(S.m_ThreadResult);
 	Bot.m_PfFullInputsIdx = S.m_FullInputsIdx;
 	Bot.m_PfLocalID = S.m_LocalId;
 	Bot.m_PfAPathReady = S.m_APathReady;
@@ -4759,7 +4804,7 @@ void CTas::RestoreTabPathfinder()
 	// A search that was running before preparation cannot be resumed from its
 	// compressed node store; restart it from the original start so the tab is
 	// live again instead of silently showing the last dummy's result.
-	if(S.m_State == PF_STATE_RUNNING && S.m_LocalId >= 0)
+	if(S.m_State == PF_STATE_RUNNING && S.m_LocalId >= 0 && !S.m_APathReady)
 	{
 		Bot.m_PfUseExactGoal = S.m_UseExactGoal;
 		Bot.m_PfExactGoal = S.m_ExactGoal;
@@ -4801,9 +4846,6 @@ void CTas::StartRealPlay()
 	m_RealPlaying = true;
 	m_RealIdx = 0;
 	mem_zero(m_aRealDummyIdx, sizeof(m_aRealDummyIdx));
-	m_RealFire = 0;
-	m_RealNextWeapon = 0;
-	m_RealPrevWeapon = 0;
 	mem_zero(m_aRealDummyFire, sizeof(m_aRealDummyFire));
 	mem_zero(m_aRealDummyNextWeapon, sizeof(m_aRealDummyNextWeapon));
 	mem_zero(m_aRealDummyPrevWeapon, sizeof(m_aRealDummyPrevWeapon));
@@ -4954,6 +4996,47 @@ void CTas::UpdatePreparation()
 		StartRealPlay();
 }
 
+static void KxTasApplyStart(CCharacter &Tee, const STasStartLoadout &Start)
+{
+	// V3 stores the input immediately preceding tick one. OnDirectInput needs
+	// that baseline in both queues and at least one previously received input.
+	CCharacterFullState State{};
+	Tee.SaveFullState(&State);
+	State.m_LatestPrevInput = State.m_LatestInput = State.m_PrevInput = State.m_Input = State.m_SavedInput = Start.m_PreviousInput;
+	State.m_NumInputs = 1;
+	State.m_LastWeapon = State.m_LastSnapWeapon = Start.m_Weapon;
+	State.m_QueuedWeapon = -1;
+	State.m_NumObjectsHit = State.m_ReloadTimer = State.m_AttackTick = 0;
+	State.m_LastWeaponSwitchTick = State.m_MoveRestrictions = State.m_FreezeTime = 0;
+	State.m_FrozenLastTick = State.m_LastRefillJumps = State.m_KeepHooked = false;
+	State.m_PrevPos = State.m_PrevPrevPos = Start.m_Pos;
+	Tee.LoadFullState(State);
+	Tee.ResetHook();
+	CCharacterCore Core = Tee.GetCore();
+	Core.m_Input = Start.m_PreviousInput;
+	Core.m_Pos = Core.m_HookPos = Start.m_Pos;
+	Core.m_Vel = Start.m_Vel;
+	Core.m_HookState = HOOK_IDLE;
+	Core.m_HookDir = Core.m_HookTeleBase = vec2(0, 0);
+	Core.m_NewHook = false;
+	Core.m_HookTick = Core.m_TriggeredEvents = Core.m_Jumped = Core.m_JumpedTotal = 0;
+	Core.m_FreezeStart = Core.m_FreezeEnd = 0;
+	Core.m_IsInFreeze = Core.m_LiveFrozen = Core.m_DeepFrozen = false;
+	Core.m_ActiveWeapon = Start.m_Weapon;
+	for(int W = 0; W < NUM_WEAPONS; ++W)
+	{
+		auto &Weapon = Core.m_aWeapons[W];
+		if(Start.m_WeaponMask >= 0)
+			Weapon.m_Got = (Start.m_WeaponMask & (1 << W)) != 0;
+		if(W == Start.m_Weapon)
+			Weapon.m_Got = true;
+		if(Weapon.m_Got && Weapon.m_Ammo == 0)
+			Weapon.m_Ammo = -1;
+	}
+	Tee.SetCore(Core);
+	Tee.m_Pos = Start.m_Pos;
+}
+
 void CTas::TogglePlay()
 {
 	// Inside the playground: play the take back in the sandbox (at the
@@ -5031,23 +5114,18 @@ void CTas::TogglePlay()
 					m_PgDummyLimit = std::max(m_PgDummyLimit, Start.m_Slot + 1);
 					m_aPgDummyConnected[Start.m_Slot] = true;
 				}
-			SyncPgDummies();
+			SyncPgDummies(true);
 			for(const STasStartLoadout &Start : m_vFileStartLoadouts)
-				if(CCharacter *pTee = PlaygroundCharacter(Start.m_Slot))
+			{
+				CCharacter *pTee = PlaygroundCharacter(Start.m_Slot);
+				if(!pTee)
 				{
-					for(int W = 0; W < NUM_WEAPONS; ++W)
-						if(Start.m_WeaponMask >= 0)
-							pTee->SetWeaponGot(W, (Start.m_WeaponMask & (1 << W)) != 0);
-					pTee->SetWeaponGot(Start.m_Weapon, true);
-					pTee->SetActiveWeapon(Start.m_Weapon);
-					pTee->SetReloadTimer(0);
-					pTee->SetInput(&Start.m_PreviousInput);
-					CCharacterCore Core = pTee->GetCore();
-					Core.m_Pos = Start.m_Pos;
-					Core.m_Vel = Start.m_Vel;
-					pTee->SetCore(Core);
-					pTee->m_Pos = pTee->m_PrevPos = pTee->m_PrevPrevPos = Start.m_Pos;
+					dbg_msg("tas", "could not restore playback slot %d", Start.m_Slot);
+					m_Playing = false;
+					return;
 				}
+				KxTasApplyStart(*pTee, Start);
+			}
 			m_SavedStart = CaptureState();
 			if(m_PickedFormat == 0 && m_PickedVersion >= 3)
 			{
@@ -5102,8 +5180,49 @@ static bool KxTasCrossedFinish(CCollision *pCollision, vec2 From, vec2 To);
 
 void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::vector<vec2> &vPath, const std::vector<std::pair<vec2, vec2>> &vHookSegs)
 {
+	PasteRun(vInputs, vPath, vHookSegs, {});
+}
+
+static bool KxTasValidRaceTracks(const std::vector<CNetObj_PlayerInput> &vInputs, const std::vector<SPfRaceTrack> &vTracks)
+{
+	if(vTracks.size() < 2 || vTracks.size() > 6 || vTracks.front().m_Slot != 0 || vInputs.size() > 2000000)
+		return false;
+	const auto ValidFrame = [](const SPfRaceFrame &Frame) {
+		return std::isfinite(Frame.m_Pos.x) && std::isfinite(Frame.m_Pos.y) &&
+			std::isfinite(Frame.m_Vel.x) && std::isfinite(Frame.m_Vel.y) &&
+			std::isfinite(Frame.m_HookPos.x) && std::isfinite(Frame.m_HookPos.y) &&
+			(Frame.m_HookState == HOOK_RETRACTED || (Frame.m_HookState >= HOOK_IDLE && Frame.m_HookState <= HOOK_GRABBED)) &&
+			in_range(Frame.m_Weapon, NUM_WEAPONS - 1);
+	};
+	bool aSeen[MAX_DUMMIES] = {};
+	for(const SPfRaceTrack &Track : vTracks)
+	{
+		if(!in_range(Track.m_Slot, MAX_DUMMIES - 1) || aSeen[Track.m_Slot] ||
+			Track.m_vFrames.size() != vInputs.size() || !ValidFrame(Track.m_Start) ||
+			Track.m_WeaponMask < -1 || Track.m_WeaponMask >= (1 << NUM_WEAPONS))
+			return false;
+		aSeen[Track.m_Slot] = true;
+		for(size_t i = 0; i < vInputs.size(); ++i)
+		{
+			const SPfRaceFrame &Frame = Track.m_vFrames[i];
+			if(!ValidFrame(Frame) || (Track.m_Slot == 0 && mem_comp(&Frame.m_Input, &vInputs[i], sizeof(Frame.m_Input)) != 0))
+				return false;
+		}
+	}
+	return true;
+}
+
+void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::vector<vec2> &vPath, const std::vector<std::pair<vec2, vec2>> &vHookSegs, const std::vector<SPfRaceTrack> &vTracks)
+{
 	if(vInputs.empty())
 		return;
+	const bool Joint = !vTracks.empty();
+	const int StartTick = Joint ? std::max(0, GameClient()->m_BotNet.m_PfSimStartTick) : 0;
+	if(Joint && (!KxTasValidRaceTracks(vInputs, vTracks) || vInputs.size() > (size_t)(INT_MAX - StartTick)))
+	{
+		dbg_msg("tas", "pathfinder paste refused: invalid joint route");
+		return;
+	}
 	// An imported route replaces the take, not the previously selected file.
 	UnpickFile();
 	m_aPickedMap[0] = m_aPickedDescription[0] = m_aPickedAuthor[0] = '\0';
@@ -5116,11 +5235,11 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 	mem_zero(m_aFinishTicks, sizeof(m_aFinishTicks));
 	m_aRecordCreated[0] = '\0';
 	str_timestamp_format(m_aPickedCreated, sizeof(m_aPickedCreated), "%H:%M | %d.%m.%Y");
-	m_HasTakePgStart = false;
+	m_HasTakePgStart = Joint;
 	m_TakePgPractice = m_TakePgInvincible = m_TakePgSuper = false;
 	m_TakePgPaused = m_TakePgSpec = m_TakePgTuningDirty = false;
 	for(int Zone = 0; Zone < TuneZone::NUM; ++Zone)
-		m_aTakePgTuning[Zone] = CTuningParams{};
+		m_aTakePgTuning[Zone] = Joint ? *GameClient()->GetTuning(Zone) : CTuningParams{};
 	m_vTakeSpawner.clear();
 	m_vTakeSpawnerEvents.clear();
 	m_vTakeTimelineEvents.clear();
@@ -5138,31 +5257,80 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 	m_vFileStartLoadouts.clear();
 	m_vTasRecordedDummyStarts.clear();
 	m_vSaved.clear();
+	m_vSaved.reserve(vInputs.size());
 	CCollision *pCollision = GameClient()->Collision();
-	for(size_t i = 0; i < vInputs.size(); i++)
+	if(Joint)
 	{
-		CTasTick Tick;
-		Tick.Tick = (int)i + 1;
-		Tick.Input = vInputs[i];
-		if(i + 1 < vPath.size())
-			Tick.Core.m_Pos = vPath[i + 1];
-		m_vSaved.push_back(std::move(Tick));
-		// Match recorded TAS metadata: elapsed inputs to the first real finish.
-		// A partial route or a painted goal need not cross a map finish tile.
-		if(m_PickedFinishTicks < 0 && i + 1 < vPath.size() &&
-			KxTasCrossedFinish(pCollision, vPath[i], vPath[i + 1]))
-			m_PickedFinishTicks = (int)i + 1;
+		// The start sample is the input baseline, never an extra playable tick.
+		m_SavedStart.Tick = StartTick;
+		for(const SPfRaceTrack &Track : vTracks)
+		{
+			const SPfRaceFrame &Start = Track.m_Start;
+			m_vFileStartLoadouts.push_back({Track.m_Slot, Start.m_Weapon, Track.m_WeaponMask, Start.m_Input, Start.m_Pos, Start.m_Vel});
+			if(Track.m_Slot > 0)
+				m_vTasRecordedDummyStarts.emplace_back(Track.m_Slot, Start.m_Pos);
+		}
+		for(size_t i = 0; i < vInputs.size(); ++i)
+		{
+			CTasTick &Tick = m_vSaved.emplace_back();
+			Tick.Tick = (int)i + 1;
+			Tick.vDummyInputs.reserve(vTracks.size() - 1);
+			Tick.vDummyHooks.reserve(vTracks.size() - 1);
+			for(const SPfRaceTrack &Track : vTracks)
+			{
+				const SPfRaceFrame &Frame = Track.m_vFrames[i];
+				// Keep the actual commands, including all counter edges. The V3
+				// loadouts supply their exact baseline, and HasRun compares Main.
+				if(Track.m_Slot == 0)
+				{
+					Tick.Input = Frame.m_Input;
+					Tick.Core.m_Input = Frame.m_Input;
+					Tick.Core.m_Pos = Frame.m_Pos;
+					Tick.Core.m_Vel = Frame.m_Vel;
+					Tick.Core.m_HookState = Frame.m_HookState;
+					Tick.Core.m_HookPos = Frame.m_HookPos;
+					Tick.Core.m_ActiveWeapon = Frame.m_Weapon;
+					Tick.FreezeTime = Frame.m_FreezeTime;
+				}
+				else
+				{
+					Tick.vDummyInputs.push_back({Track.m_Slot, Frame.m_Input, Frame.m_Pos});
+					Tick.vDummyHooks.push_back({Track.m_Slot, Frame.m_HookState, Frame.m_HookPos});
+					if(Track.m_Slot == 1)
+						Tick.DummyInput = Frame.m_Input;
+				}
+				const vec2 From = i ? Track.m_vFrames[i - 1].m_Pos : Track.m_Start.m_Pos;
+				if(m_PickedFinishTicks < 0 && KxTasCrossedFinish(pCollision, From, Frame.m_Pos))
+					m_PickedFinishTicks = Tick.Tick;
+			}
+		}
 	}
-	size_t Cursor = 0;
-	for(const auto &Seg : vHookSegs)
+	else
 	{
-		while(Cursor < m_vSaved.size() && m_vSaved[Cursor].Core.m_Pos != Seg.first)
+		for(size_t i = 0; i < vInputs.size(); i++)
+		{
+			CTasTick &Tick = m_vSaved.emplace_back();
+			Tick.Tick = (int)i + 1;
+			Tick.Input = vInputs[i];
+			if(i + 1 < vPath.size())
+				Tick.Core.m_Pos = vPath[i + 1];
+			// Match recorded TAS metadata: elapsed inputs to the first real finish.
+			// A partial route or a painted goal need not cross a map finish tile.
+			if(m_PickedFinishTicks < 0 && i + 1 < vPath.size() &&
+				KxTasCrossedFinish(pCollision, vPath[i], vPath[i + 1]))
+				m_PickedFinishTicks = (int)i + 1;
+		}
+		size_t Cursor = 0;
+		for(const auto &Seg : vHookSegs)
+		{
+			while(Cursor < m_vSaved.size() && m_vSaved[Cursor].Core.m_Pos != Seg.first)
+				Cursor++;
+			if(Cursor >= m_vSaved.size())
+				break;
+			m_vSaved[Cursor].Core.m_HookState = HOOK_GRABBED;
+			m_vSaved[Cursor].Core.m_HookPos = Seg.second;
 			Cursor++;
-		if(Cursor >= m_vSaved.size())
-			break;
-		m_vSaved[Cursor].Core.m_HookState = HOOK_GRABBED;
-		m_vSaved[Cursor].Core.m_HookPos = Seg.second;
-		Cursor++;
+		}
 	}
 	// Preparation may restore the borrowed Pathfinder, so cancel only after
 	// copying all of its inputs and path data above.
@@ -5632,49 +5800,19 @@ void CTas::RefreshAutoTileFlags()
 	m_AutoRfWasTele = false;
 }
 
-// Real-world execution: apply the next saved input to the real player.
-// Called from CControls::SnapInput each tick while m_RealPlaying is true.
-// Movement/jump/hook/aim/weapon are copied verbatim from
-// the recording (aim offsets are relative to the tee, so the take must be
-// started from the recorded start position). Fire is replayed through a
-// counter rebased onto the live one: the deltas between the recorded ticks
-// are applied to the player's own counter, preserving every press/release
-// parity edge without clashing with the current value.
+static int KxTasRebaseCounter(int Live, int Previous, int Recorded)
+{
+	// When the initial button states differ, preserve presses. A held button
+	// cannot be recreated on a released connection without inventing a press.
+	const int Presses = CountInput(Previous, Recorded).m_Presses;
+	const int Edges = 2 * Presses + (Live & 1) - (Recorded & 1);
+	return ((Live & KxTasCounterMask) + std::max(0, Edges)) & KxTasCounterMask;
+}
+
 bool CTas::ApplyTasRealInput(CNetObj_PlayerInput *pInput)
 {
-	if(!m_RealPlaying || !pInput)
-		return false;
-	if(m_RealIdx >= (int)m_vSaved.size())
-	{
-		CancelPreparation();
-	m_RealPlaying = false;
-		dbg_msg("tas", "real replay finished (%d ticks)", (int)m_vSaved.size());
-		return false;
-	}
-	const CTasTick &T = m_vSaved[m_RealIdx];
-	if(m_RealIdx == 0)
-	{
-		m_RealFire = pInput->m_Fire;
-		m_RealNextWeapon = pInput->m_NextWeapon;
-		m_RealPrevWeapon = pInput->m_PrevWeapon;
-	}
-	else
-	{
-		m_RealFire += T.Input.m_Fire - m_vSaved[m_RealIdx - 1].Input.m_Fire;
-		m_RealNextWeapon += T.Input.m_NextWeapon - m_vSaved[m_RealIdx - 1].Input.m_NextWeapon;
-		m_RealPrevWeapon += T.Input.m_PrevWeapon - m_vSaved[m_RealIdx - 1].Input.m_PrevWeapon;
-	}
-	pInput->m_Direction = T.Input.m_Direction;
-	pInput->m_Jump = T.Input.m_Jump;
-	pInput->m_Hook = T.Input.m_Hook;
-	pInput->m_TargetX = T.Input.m_TargetX;
-	pInput->m_TargetY = T.Input.m_TargetY;
-	pInput->m_WantedWeapon = T.Input.m_WantedWeapon;
-	pInput->m_Fire = m_RealFire & INPUT_STATE_MASK;
-	pInput->m_NextWeapon = m_RealNextWeapon & INPUT_STATE_MASK;
-	pInput->m_PrevWeapon = m_RealPrevWeapon & INPUT_STATE_MASK;
-	m_RealIdx++;
-	return true;
+	// SnapInput is also the fallback for an active, unassigned dummy.
+	return m_RealPlaying && g_Config.m_ClDummy == 0 && ApplyTasRealDummyInput(0, pInput);
 }
 
 bool CTas::ApplyTasPreparationInput(int Conn, CNetObj_PlayerInput *pInput)
@@ -5691,9 +5829,9 @@ bool CTas::ApplyTasPreparationInput(int Conn, CNetObj_PlayerInput *pInput)
 			In.m_Direction = In.m_Jump = In.m_Hook = In.m_WantedWeapon = 0;
 			if(Target.m_Fire & 1)
 				Target.m_Fire++;
-			In.m_Fire = Target.m_Fire & INPUT_STATE_MASK;
-			In.m_NextWeapon = Target.m_NextWeapon & INPUT_STATE_MASK;
-			In.m_PrevWeapon = Target.m_PrevWeapon & INPUT_STATE_MASK;
+			In.m_Fire = Target.m_Fire & KxTasCounterMask;
+			In.m_NextWeapon = Target.m_NextWeapon & KxTasCounterMask;
+			In.m_PrevWeapon = Target.m_PrevWeapon & KxTasCounterMask;
 			In.m_PlayerFlags = PLAYERFLAG_PLAYING;
 			*pInput = In;
 			return true;
@@ -5714,9 +5852,9 @@ bool CTas::ApplyTasPreparationInput(int Conn, CNetObj_PlayerInput *pInput)
 			Target.m_NextWeapon += In.m_NextWeapon - Prev.m_NextWeapon;
 			Target.m_PrevWeapon += In.m_PrevWeapon - Prev.m_PrevWeapon;
 		}
-		In.m_Fire = Target.m_Fire & INPUT_STATE_MASK;
-		In.m_NextWeapon = Target.m_NextWeapon & INPUT_STATE_MASK;
-		In.m_PrevWeapon = Target.m_PrevWeapon & INPUT_STATE_MASK;
+		In.m_Fire = Target.m_Fire & KxTasCounterMask;
+		In.m_NextWeapon = Target.m_NextWeapon & KxTasCounterMask;
+		In.m_PrevWeapon = Target.m_PrevWeapon & KxTasCounterMask;
 		if(Target.m_InputIdx < Target.m_Inputs.size())
 			++Target.m_InputIdx;
 		*pInput = In;
@@ -5736,6 +5874,8 @@ bool CTas::ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput)
 		return false;
 	// Auto Sync maps a real connection onto the recorded slot it replaced.
 	const int RecordedSlot = Conn > 0 ? m_aRealToRecordedSlot[Conn] : 0;
+	if(Conn > 0 && RecordedSlot <= 0)
+		return false;
 	int &Idx = m_aRealDummyIdx[Conn];
 	if(Idx >= (int)m_vSaved.size())
 	{
@@ -5759,23 +5899,41 @@ bool CTas::ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput)
 	int &Fire = m_aRealDummyFire[Conn];
 	int &Next = m_aRealDummyNextWeapon[Conn];
 	int &Prev = m_aRealDummyPrevWeapon[Conn];
-	CNetObj_PlayerInput Previous{};
-	if(Idx == 0 || !FutureSavedSlotInput(Idx - 1, RecordedSlot, &Previous))
+	CNetObj_PlayerInput Previous = Recorded;
+	if(!Idx || !FutureSavedSlotInput(Idx - 1, RecordedSlot, &Previous))
 	{
-		Fire = pInput->m_Fire;
-		Next = pInput->m_NextWeapon;
-		Prev = pInput->m_PrevWeapon;
-	}
-	else
-	{
-		Fire += Recorded.m_Fire - Previous.m_Fire;
-		Next += Recorded.m_NextWeapon - Previous.m_NextWeapon;
-		Prev += Recorded.m_PrevWeapon - Previous.m_PrevWeapon;
+		CNetObj_PlayerInput Live = *pInput;
+		if(const int *pLast = Client()->GetInput(Client()->PredGameTick(Conn), Conn))
+			mem_copy(&Live, pLast, sizeof(Live));
+		Fire = Live.m_Fire;
+		Next = Live.m_NextWeapon;
+		Prev = Live.m_PrevWeapon;
+		if(!Idx && m_TakeFromFile)
+		{
+			for(const auto &Start : m_vFileStartLoadouts)
+				if(Start.m_Slot == RecordedSlot)
+				{
+					Previous = Start.m_PreviousInput;
+					break;
+				}
+		}
+		else if(!Idx)
+		{
+			// In-memory recordings normalize next/prev to absolute selection.
+			if(RecordedSlot == 0)
+				Previous.m_Fire = m_SavedStart.LatestInput.m_Fire;
+			for(const auto &Dummy : m_SavedStart.vDummies)
+				if(Dummy.m_Slot == RecordedSlot)
+					Previous.m_Fire = Dummy.m_Character.m_LatestInput.m_Fire;
+		}
 	}
 	*pInput = Recorded;
-	pInput->m_Fire = Fire & INPUT_STATE_MASK;
-	pInput->m_NextWeapon = Next & INPUT_STATE_MASK;
-	pInput->m_PrevWeapon = Prev & INPUT_STATE_MASK;
+	Fire = KxTasRebaseCounter(Fire, Previous.m_Fire, Recorded.m_Fire);
+	Next = KxTasRebaseCounter(Next, Previous.m_NextWeapon, Recorded.m_NextWeapon);
+	Prev = KxTasRebaseCounter(Prev, Previous.m_PrevWeapon, Recorded.m_PrevWeapon);
+	pInput->m_Fire = Fire;
+	pInput->m_NextWeapon = Next;
+	pInput->m_PrevWeapon = Prev;
 	Idx++;
 	if(Conn == 0)
 		m_RealIdx = Idx;

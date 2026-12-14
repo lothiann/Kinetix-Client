@@ -156,15 +156,16 @@ void CBotNet::ConPfLive(IConsole::IResult *pResult, void *pUserData)
         int s = pResult->GetInteger(0);
         if(s < 0 || s > 2)
                 return;
-        if(s == PF_STATE_RUNNING && p->m_PfState != PF_STATE_RUNNING)
-                p->PfResetRun();
-        p->m_PfState = s;
-        if(s == PF_STATE_IDLE)
-			{
-				p->PfThreadStop();
-				std::lock_guard<std::mutex> lock(p->m_PfDataMutex);
-				p->m_PfVPath.clear();
-			}
+	const bool Start = s == PF_STATE_RUNNING && p->m_PfState != PF_STATE_RUNNING;
+	p->m_PfState = s;
+	if(Start)
+		p->PfResetRun();
+	else if(s == PF_STATE_IDLE)
+	{
+		p->PfClearSearchState();
+		p->m_PfVPath.clear();
+		p->m_PfVHookSegs.clear();
+	}
 }
 
 void CBotNet::ConPfPaste(IConsole::IResult *pResult, void *pUserData)

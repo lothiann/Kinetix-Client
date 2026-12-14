@@ -2796,6 +2796,7 @@ if(CLIENT)
     components/kinetix/pathfinder/map_grid.cpp
     components/kinetix/pathfinder/pathfinder.cpp
     components/kinetix/pathfinder/pathfinder_astar.cpp
+    components/kinetix/pathfinder/pathfinder_ddrace.h
     components/kinetix/pathfinder/pathfinder_tab.cpp
     components/kinetix/pathfinder/pathfinder_tunnel.cpp
     components/kinetix/rt_pathfinder/rt_pathfinder_controller.cpp

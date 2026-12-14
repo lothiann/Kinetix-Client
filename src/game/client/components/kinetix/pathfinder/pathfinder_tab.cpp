@@ -51,6 +51,7 @@ void CBotNet::PfClearSearchState()
 	m_PfAPathReady = false;
 	m_PfAExpandCount = 0;
 	m_PfFullInputs.clear();
+	m_pPfRaceTracks.reset();
 	m_PfFullInputsIdx = 0;
 	m_PfUiBestDone = 0;
 	m_PfUiBestTotal = 0;
@@ -60,25 +61,36 @@ void CBotNet::PfClearSearchState()
 // Start a fresh search from the active player's predicted state.
 void CBotNet::PfResetRun()
 {
+	auto Abort = [this] {
+		PfClearSearchState();
+		m_PfVPath.clear();
+		m_PfVHookSegs.clear();
+		m_PfState = PF_STATE_IDLE;
+	};
 	CGameClient *pGame = GameClient();
 	if(!pGame || !pGame->m_Snap.m_pLocalInfo)
 	{
 		dbg_msg("pathfinder", "PfResetRun: no game or no local info");
+		Abort();
 		return;
 	}
-	const int LocalID = pGame->m_Snap.m_LocalClientId;
-	if(LocalID < 0)
+	const bool DDrace = !m_PfUseExactGoal && g_Config.m_KxPfType == 1;
+	const int LocalID = DDrace ? pGame->m_aLocalIds[0] : pGame->m_Snap.m_LocalClientId;
+	if(LocalID < 0 || LocalID >= MAX_CLIENTS)
 	{
 		dbg_msg("pathfinder", "PfResetRun: no local client id");
+		Abort();
 		return;
 	}
 	CCharacter *pChar = pGame->m_PredictedWorld.GetCharacterById(LocalID);
 	if(!pChar)
 	{
 		dbg_msg("pathfinder", "PfResetRun: no predicted character");
+		Abort();
 		return;
 	}
-	(void)PfResetRunForDummy(pChar->GetCore().m_Pos, LocalID);
+	if(!PfResetRunForDummy(pChar->GetCore().m_Pos, LocalID))
+		Abort();
 }
 
 // v6.18: the very same tab solver, rooted at an arbitrary client. Used by TAS
@@ -135,6 +147,27 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 		m_PfBacktrack[i].Reset();
 
 	PfClearSearchState();
+	std::vector<SPfParticipant> vParticipants;
+	if(!m_PfUseExactGoal && g_Config.m_KxPfType == 1)
+	{
+		const int Count = std::clamp(g_Config.m_KxPfDummies, 2, 6);
+		for(int Slot = 0; Slot < MAX_DUMMIES && (int)vParticipants.size() < Count; ++Slot)
+		{
+			const int Id = pGame->m_aLocalIds[Slot];
+			if((Slot && !Client()->DummyConnected(Slot)) || Id < 0 || Id >= MAX_CLIENTS ||
+				!pGame->m_PredictedWorld.GetCharacterById(Id) ||
+				std::any_of(vParticipants.begin(), vParticipants.end(), [Id](const SPfParticipant &P) { return P.m_ClientId == Id; }))
+				continue;
+			vParticipants.push_back({Slot, Id});
+		}
+		if((int)vParticipants.size() != Count || vParticipants.front().m_Slot != 0 || vParticipants.front().m_ClientId != ClientId)
+		{
+			char aMessage[160];
+			str_format(aMessage, sizeof(aMessage), "Pathfinder DDrace needs Main and %d connected dummies. Found %d of %d players.", Count - 1, (int)vParticipants.size(), Count);
+			pGame->m_Chat.Echo(aMessage);
+			return false;
+		}
+	}
 	if(!m_PfUseExactGoal)
 		m_PfInfoRunId = PfInfoBegin(false);
 
@@ -187,8 +220,22 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 		return false;
 	}
 	m_PfLocalID = ClientId;
+	if(!vParticipants.empty())
+	{
+		CGameWorld &World = *m_PfBaseWorld;
+		World.m_LocalClientId = ClientId;
+		World.m_WorldConfig.m_PredictFreeze = 1;
+		World.m_WorldConfig.m_PredictWeapons = true;
+		World.m_WorldConfig.m_PredictTeleports = true;
+		World.m_WorldConfig.m_PredictTiles = true;
+		World.m_WorldConfig.m_PredictDDRace = true;
+		// Prediction only receives nearby pickups. Rebuild the complete map in the private snapshot.
+		while(CEntity *pPickup = World.FindFirst(CGameWorld::ENTTYPE_PICKUP))
+			delete pPickup;
+		CTas::AddMapPickups(World);
+	}
 
-	PfThreadStart();
+	PfThreadStart(std::move(vParticipants));
 	m_PfAStarted = true;
 	return true;
 }
@@ -209,7 +256,11 @@ void CBotNet::PfPasteToTas()
 	std::vector<std::pair<vec2, vec2>> vSegs;
 	for(const PfHookSeg &Seg : m_PfVHookSegs)
 		vSegs.emplace_back(Seg.teePos, Seg.hookPos);
-	GameClient()->m_Tas.PasteRun(m_PfFullInputs, m_PfVPath, vSegs);
+	const auto pTracks = m_pPfRaceTracks;
+	if(pTracks)
+		GameClient()->m_Tas.PasteRun(m_PfFullInputs, m_PfVPath, vSegs, *pTracks);
+	else
+		GameClient()->m_Tas.PasteRun(m_PfFullInputs, m_PfVPath, vSegs);
 }
 
 // =========================================================
@@ -536,6 +587,12 @@ uint64_t CBotNet::PfInfoRetainedBytes(bool RealTime)
 			 PfInfoBufferBytes(m_PfVBranchSegsRender) + PfInfoBufferBytes(m_PfVBranchCache) +
 			 PfInfoBufferBytes(m_PfFinishTiles) + PfInfoBufferBytes(m_PfForbiddenTiles) + PfInfoBufferBytes(m_PfCustomFinishTiles);
 		Bytes += (m_PfFlowField ? Cells * sizeof(float) : 0) + (m_pForbiddenGrid ? Cells : 0) + (m_pCustomFinishGrid ? Cells : 0);
+		if(m_pPfRaceTracks)
+		{
+			Bytes += PfInfoBufferBytes(*m_pPfRaceTracks);
+			for(const auto &Track : *m_pPfRaceTracks)
+				Bytes += PfInfoBufferBytes(Track.m_vFrames);
+		}
 		if(m_PfScoreField && m_PfScoreFieldW > 0 && m_PfScoreFieldH > 0)
 			Bytes += (uint64_t)m_PfScoreFieldW * m_PfScoreFieldH * sizeof(float);
 	}
@@ -637,6 +694,7 @@ void CBotNet::UpdatePathfinder()
 			m_PfVPath.clear();
 			m_PfVHookSegs.clear();
 			m_PfFullInputs.clear();
+			m_pPfRaceTracks.reset();
 			m_PfFullInputsIdx = 0;
 			m_PfAGoalIdx = -1;
 		}
@@ -1226,18 +1284,36 @@ void CBotNet::RenderPfTileEditor()
 
 void CBotNet::RenderPathfinderPath()
 {
+	std::shared_ptr<const std::vector<SPfRaceTrack>> pTracks;
 	{
 		std::unique_lock<std::mutex> lock(m_PfDataMutex, std::try_to_lock);
 		if(lock.owns_lock())
 		{
-			m_PfVPathRender = m_PfVPath;
-			m_PfVHookSegsRender = m_PfVHookSegs;
+			pTracks = m_pPfRaceTracks;
+			if(!pTracks)
+			{
+				m_PfVPathRender = m_PfVPath;
+				m_PfVHookSegsRender = m_PfVHookSegs;
+			}
+			else
+			{
+				m_PfVPathRender.clear();
+				m_PfVHookSegsRender.clear();
+			}
 		}
 	}
-	std::vector<vec2> &vPath = m_PfVPathRender;
-	std::vector<PfHookSeg> &vHookSegs = m_PfVHookSegsRender;
-	if(vPath.empty())
+	const auto &vPath = m_PfVPathRender;
+	const auto &vHookSegs = m_PfVHookSegsRender;
+	if(pTracks ? pTracks->empty() : vPath.empty())
 		return;
+	const size_t Players = pTracks ? pTracks->size() : 1;
+	const size_t Positions = pTracks ? pTracks->front().m_vFrames.size() + 1 : vPath.size();
+	const auto Position = [&](size_t Player, size_t Tick) {
+		if(!pTracks)
+			return vPath[Tick];
+		const auto &Track = (*pTracks)[Player];
+		return Tick ? Track.m_vFrames[Tick - 1].m_Pos : Track.m_Start.m_Pos;
+	};
 
 	CGameClient *pGame = GameClient();
 	if(!pGame)
@@ -1257,16 +1333,19 @@ void CBotNet::RenderPathfinderPath()
 
 	// Only the start point exists — draw a small marker so the user sees the
 	// pathfinder is active but has not produced a chunk yet.
-	if(vPath.size() == 1)
+	if(Positions == 1)
 	{
 		Graphics()->QuadsBegin();
 		Graphics()->SetColor(BaseColor.r, BaseColor.g, BaseColor.b, ConfigAlpha);
-		vec2 p = vPath[0];
-		float s = 8.0f;
-		IGraphics::CFreeformItem Quad(
-			p.x - s, p.y - s, p.x + s, p.y - s,
-			p.x - s, p.y + s, p.x + s, p.y + s);
-		Graphics()->QuadsDrawFreeform(&Quad, 1);
+		for(size_t Player = 0; Player < Players; ++Player)
+		{
+			const vec2 p = Position(Player, 0);
+			const float s = 8.0f;
+			IGraphics::CFreeformItem Quad(
+				p.x - s, p.y - s, p.x + s, p.y - s,
+				p.x - s, p.y + s, p.x + s, p.y + s);
+			Graphics()->QuadsDrawFreeform(&Quad, 1);
+		}
 		Graphics()->QuadsEnd();
 		return;
 	}
@@ -1399,51 +1478,30 @@ void CBotNet::RenderPathfinderPath()
 		}
 	}
 
-	// Hook segments (blue lines) captured per tick along the path.
-	if(g_Config.m_KxPfShowHooks && !vHookSegs.empty() && !tasHasRun)
-	{
-		float HalfWidth = 0.5f + (float)(LineSize - 1) * 0.25f;
+	// All tracks belong to one immutable replay, including their initial hook state.
+	const float HalfWidth = 0.5f + (float)(LineSize - 1) * 0.25f;
+	CScreenRect View = Graphics()->GetScreen();
+	View.Expand(HalfWidth + 1.0f);
+	const auto Visible = [&](vec2 A, vec2 B) {
+		return std::max(A.x, B.x) >= View.m_TopLeft.x && std::min(A.x, B.x) <= View.m_BottomRight.x &&
+			std::max(A.y, B.y) >= View.m_TopLeft.y && std::min(A.y, B.y) <= View.m_BottomRight.y;
+	};
+	const auto Draw = [&](vec2 A, vec2 B) {
 		if(LineSize > 0)
 		{
-			std::vector<IGraphics::CFreeformItem> vQuads;
-			for(const auto &seg : vHookSegs)
-			{
-				vec2 p0 = seg.teePos;
-				vec2 p1 = seg.hookPos;
-				vec2 d = p1 - p0;
-				float len = length(d);
-				if(len < 0.001f)
-					continue;
-				vec2 Dir = d / len;
-				vec2 Perp = vec2(Dir.y, -Dir.x) * HalfWidth;
-				vQuads.emplace_back(
-					p0.x - Perp.x, p0.y - Perp.y,
-					p0.x + Perp.x, p0.y + Perp.y,
-					p1.x - Perp.x, p1.y - Perp.y,
-					p1.x + Perp.x, p1.y + Perp.y);
-			}
-			Graphics()->QuadsBegin();
-			for(size_t i = 0; i < vQuads.size(); i++)
-			{
-				Graphics()->SetColor(0.2f, 0.4f, 1.0f, ConfigAlpha);
-				Graphics()->QuadsDrawFreeform(&vQuads[i], 1);
-			}
-			Graphics()->QuadsEnd();
+			const vec2 Dir = normalize(B - A);
+			const vec2 Perp = vec2(Dir.y, -Dir.x) * HalfWidth;
+			IGraphics::CFreeformItem Quad(A.x - Perp.x, A.y - Perp.y, A.x + Perp.x, A.y + Perp.y,
+				B.x - Perp.x, B.y - Perp.y, B.x + Perp.x, B.y + Perp.y);
+			Graphics()->QuadsDrawFreeform(&Quad, 1);
 		}
 		else
 		{
-			Graphics()->LinesBegin();
-			Graphics()->SetColor(0.2f, 0.4f, 1.0f, ConfigAlpha);
-			for(const auto &seg : vHookSegs)
-			{
-				IGraphics::CLineItem Line(seg.teePos, seg.hookPos);
-				Graphics()->LinesDraw(&Line, 1);
-			}
-			Graphics()->LinesEnd();
+			IGraphics::CLineItem Line(A, B);
+			Graphics()->LinesDraw(&Line, 1);
 		}
-	}
+	};
 
-	// Main path with optional speed gradient (rainbow hue sweep).
 	auto fnSpeedColor = [](float speed) -> ColorRGBA {
 		const float MAX_SPEED = 30.0f;
 		float t = std::clamp(speed / MAX_SPEED, 0.0f, 1.0f);
@@ -1451,69 +1509,80 @@ void CBotNet::RenderPathfinderPath()
 		return color_cast<ColorRGBA>(ColorHSLA(hue / 360.0f, 1.0f, 0.5f, true));
 	};
 
-	if(g_Config.m_KxPfShowPath && LineSize > 0 && !tasHasRun)
+	if(!tasHasRun && (g_Config.m_KxPfShowHooks || g_Config.m_KxPfShowPath))
 	{
-		float HalfWidth = 0.5f + (float)(LineSize - 1) * 0.25f;
-		Graphics()->QuadsBegin();
-		for(size_t i = 1; i < vPath.size(); i++)
+		if(LineSize > 0)
+			Graphics()->QuadsBegin();
+		else
+			Graphics()->LinesBegin();
+		if(g_Config.m_KxPfShowHooks)
 		{
-			vec2 p0 = vPath[i - 1];
-			vec2 p1 = vPath[i];
-			vec2 Dir = normalize(p1 - p0);
-			vec2 Perp = vec2(Dir.y, -Dir.x) * HalfWidth;
-			IGraphics::CFreeformItem Quad(
-				p0.x - Perp.x, p0.y - Perp.y,
-				p0.x + Perp.x, p0.y + Perp.y,
-				p1.x - Perp.x, p1.y - Perp.y,
-				p1.x + Perp.x, p1.y + Perp.y);
-
-			if(g_Config.m_KxPfShowSpeed)
+			Graphics()->SetColor(0.2f, 0.4f, 1.0f, ConfigAlpha);
+			if(pTracks)
 			{
-				float speed0 = (i > 1) ? distance(vPath[i - 2], vPath[i - 1]) : distance(p0, p1);
-				float speed1 = distance(p0, p1);
-				ColorRGBA c0 = fnSpeedColor(speed0);
-				ColorRGBA c1 = fnSpeedColor(speed1);
-				Graphics()->SetColor4(
-					ColorRGBA(c0.r, c0.g, c0.b, ConfigAlpha),
-					ColorRGBA(c0.r, c0.g, c0.b, ConfigAlpha),
-					ColorRGBA(c1.r, c1.g, c1.b, ConfigAlpha),
-					ColorRGBA(c1.r, c1.g, c1.b, ConfigAlpha));
+				for(const auto &Track : *pTracks)
+				{
+					int Previous = Track.m_Start.m_HookState;
+					for(const auto &Frame : Track.m_vFrames)
+					{
+						if(Frame.m_HookState == HOOK_GRABBED && Previous != HOOK_GRABBED &&
+							Frame.m_Pos != Frame.m_HookPos && Visible(Frame.m_Pos, Frame.m_HookPos))
+							Draw(Frame.m_Pos, Frame.m_HookPos);
+						Previous = Frame.m_HookState;
+					}
+				}
 			}
 			else
 			{
-				ColorRGBA segCol = ColorRGBA(KxLineColorAt(KX_LINE_PATHFINDER, (int)i - 1), true);
-				Graphics()->SetColor(segCol.r, segCol.g, segCol.b, ConfigAlpha);
+				for(const auto &Seg : vHookSegs)
+					if(Seg.teePos != Seg.hookPos && Visible(Seg.teePos, Seg.hookPos))
+						Draw(Seg.teePos, Seg.hookPos);
 			}
-			Graphics()->QuadsDrawFreeform(&Quad, 1);
 		}
-		Graphics()->QuadsEnd();
-	}
-	else if(g_Config.m_KxPfShowPath && !tasHasRun)
-	{
-		Graphics()->LinesBegin();
-		for(size_t i = 1; i < vPath.size(); i++)
+		for(size_t Player = 0; g_Config.m_KxPfShowPath && Player < Players; ++Player)
 		{
-			if(g_Config.m_KxPfShowSpeed)
+			for(size_t i = 1; i < Positions; ++i)
 			{
-				float speed = distance(vPath[i - 1], vPath[i]);
-				ColorRGBA c = fnSpeedColor(speed);
-				Graphics()->SetColor(c.r, c.g, c.b, ConfigAlpha);
+				const vec2 A = Position(Player, i - 1), B = Position(Player, i);
+				if(A == B || !Visible(A, B))
+					continue;
+				if(g_Config.m_KxPfShowSpeed)
+				{
+					const auto End = fnSpeedColor(distance(A, B)).WithAlpha(ConfigAlpha);
+					if(LineSize > 0)
+					{
+						const auto Start = i > 1 ? fnSpeedColor(distance(Position(Player, i - 2), A)).WithAlpha(ConfigAlpha) : End;
+						Graphics()->SetColor4(Start, Start, End, End);
+					}
+					else
+						Graphics()->SetColor(End);
+				}
+				else
+				{
+					ColorRGBA Color(KxLineColorAt(KX_LINE_PATHFINDER, (int)i - 1), true);
+					if(Player && !KxLineForceColor(KX_LINE_PATHFINDER))
+					{
+						auto Hsl = color_cast<ColorHSLA>(Color);
+						Hsl.h = std::fmod(Hsl.h + Player * 0.618034f, 1.0f);
+						Hsl.s = std::max(Hsl.s, 0.65f);
+						Hsl.l = std::clamp(Hsl.l, 0.4f, 0.65f);
+						Color = color_cast<ColorRGBA>(Hsl);
+					}
+					Graphics()->SetColor(Color.WithAlpha(ConfigAlpha));
+				}
+				Draw(A, B);
 			}
-			else
-			{
-				ColorRGBA segCol = ColorRGBA(KxLineColorAt(KX_LINE_PATHFINDER, (int)i - 1), true);
-				Graphics()->SetColor(segCol.r, segCol.g, segCol.b, ConfigAlpha);
-			}
-			IGraphics::CLineItem Line(vPath[i - 1], vPath[i]);
-			Graphics()->LinesDraw(&Line, 1);
 		}
-		Graphics()->LinesEnd();
+		if(LineSize > 0)
+			Graphics()->QuadsEnd();
+		else
+			Graphics()->LinesEnd();
 	}
 
-	if(m_PfState == PF_STATE_RUNNING && vPath.size() >= 2)
+	if(m_PfState == PF_STATE_RUNNING && Positions >= 2)
 	{
-		vec2 tip = vPath[vPath.size() - 1];
-		vec2 Dir = tip - vPath[vPath.size() - 2];
+		vec2 tip = Position(0, Positions - 1);
+		vec2 Dir = tip - Position(0, Positions - 2);
 		float Len = length(Dir);
 		if(Len > 0.001f)
 		{

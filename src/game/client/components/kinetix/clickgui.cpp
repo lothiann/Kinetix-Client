@@ -2386,6 +2386,7 @@ static SRow g_VisualsChildren[] = {
         {ERowType::Toggle, "Show branches", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Toggle, "Show speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
+static const char *const g_PfTypeOpts[] = {"Gores", "DDrace (Experimental)"};
 static const char *const g_PfEffortOpts[] = {"Very Low", "Low", "Medium", "High", "Ultra", "Max"};
 static SRow g_PfFreedomPathChildren[] = {
         {ERowType::Slider, "Ratio", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "x", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -2623,11 +2624,22 @@ static SRow g_PfTunnelChildren[] = {
         {ERowType::Button, "Generate tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Generate a tunnel using the tunnel size."},
 };
+enum
+{
+        PF_ROW_MAIN_SETTINGS,
+        PF_ROW_TYPE,
+        PF_ROW_EFFORT,
+        PF_ROW_DUMMIES,
+};
 static SRow g_PathfinderRows[] = {
         // ---- Main Settings ----
-        KX_CONTAINER_ROW("Main Settings", 1, "Search core settings."),
+        KX_CONTAINER_ROW("Main Settings", 3, "Search core settings."),
+        {ERowType::Dropdown, "Type", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfTypeOpts, 2, 0, nullptr, 0,
+                "Choose Gores for a single player or DDrace for a team."},
         {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 0, nullptr, 0,
                 "Search effort (Very Low … Max). Higher values give the search more work to improve its first complete route."},
+        {ERowType::Slider, "Dummies", nullptr, false, false, true, 2.0f, 6.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Total players including Main. Set to 2 for Main and one dummy."},
         // ---- Map Settings ----
         KX_CONTAINER_ROW("Map Settings", 2, "Map edit tools."),
         {ERowType::Expandable, "Freedom Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfFreedomPathChildren, 1,
@@ -3981,10 +3993,21 @@ static bool PfInfoRowVisible(const SRow &Row, const SPfInfoGraphs &Info)
         return true;
 }
 
+static void SyncPfMainSettings()
+{
+        // The last visible member carries the outline's bottom padding in both layout and hit-testing.
+        const int LastRow = g_Config.m_KxPfType == 1 ? PF_ROW_DUMMIES : PF_ROW_EFFORT;
+        g_PathfinderRows[PF_ROW_MAIN_SETTINGS].ContainerRows = LastRow - PF_ROW_MAIN_SETTINGS;
+        g_PathfinderRows[PF_ROW_TYPE].valueIdx = g_Config.m_KxPfType;
+        g_PathfinderRows[PF_ROW_DUMMIES].value = (float)g_Config.m_KxPfDummies;
+}
+
 static bool PfRowVisible(const SRow *pRows, int rowCount, int idx)
 {
         if(idx < 0 || idx >= rowCount)
                 return false;
+        if(idx == PF_ROW_DUMMIES)
+                return g_Config.m_KxPfType == 1;
         return PfInfoRowVisible(pRows[idx], g_PfInfoGraphs);
 }
 
@@ -6091,6 +6114,12 @@ static bool RowInContainerGroup(const SRow *pRows, int r)
         return ContainerStartOf(pRows, r) >= 0;
 }
 
+// Pathfinder's top-level dropdowns sit inside Main Settings unless search strips the outline.
+static float PfDropdownRightInset(const SPanel &Panel, int Row)
+{
+        return Panel.pRows == g_PathfinderRows && RowInContainerGroup(Panel.pRows, Row) ? CONT_PAD_R : 0.0f;
+}
+
 // Extra cursorY advance after row r (bottom padding of the last member so
 // the outline wraps it with a gap). 0 for everything else.
 static float RowContainerBottomPad(const SRow *pRows, int r)
@@ -7303,6 +7332,7 @@ static void KxUpdatePfInfoGraphs(SPfInfoGraphs &Info, const CBotNet::SPfUiStats 
 
 void CClickGui::UpdatePathfinderLabels()
 {
+        SyncPfMainSettings();
         CBotNet &BN = GameClient()->m_BotNet;
         CBotNet::SPfUiStats Stats;
         const int64_t Now = time_get();
@@ -8632,6 +8662,9 @@ void CClickGui::OnInit()
 			Row.m_pConfig = &g_Config.m_KxEmoteSpam;
 	}
 	UpdateFunRows();
+        // Direct binding bypasses the TAS and Dummy Manager limit handlers on click and drag.
+        g_PathfinderRows[PF_ROW_DUMMIES].m_pConfig = &g_Config.m_KxPfDummies;
+        SyncPfMainSettings();
         // Preload the ClickGUI during the client loading stage so the first
         // open does not hitch:
         //  - Dummy Manager row tables (lazily built otherwise)
@@ -11810,6 +11843,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 UpdateColorPopupDrag();
 
         // If dragging a slider, update its value from mouse X position.
+        if(m_DragSliderPanel >= 0 && g_Panels[m_DragSliderPanel].pRows == g_PathfinderRows &&
+                m_DragSliderRow == PF_ROW_DUMMIES && g_Config.m_KxPfType != 1)
+        {
+                // A console bind can switch to Gores during a drag.
+                m_DragSliderPanel = -1;
+                m_DragSliderRow = -1;
+        }
         if(m_DragSliderPanel >= 0 && m_DragSliderRow >= 0)
         {
                 SPanel &panel = g_Panels[m_DragSliderPanel];
@@ -15331,12 +15371,14 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                 }
                                 pTargetRow = &row.pChildren[m_DropdownChild];
                         }
-                        const float ddX = bodyX + ZoneX + ZoneW - DROPDOWN_W - 2.0f;
+                        const float ddX = bodyX + ZoneX + ZoneW - DROPDOWN_W - 2.0f - PfDropdownRightInset(panel, r);
                         const float ddY = cursorY + (rh - DROPDOWN_H) * 0.5f;
                         // Popup is a vertical list below the dropdown box.
                         SRow &target = *pTargetRow;
                         const float popupW = DROPDOWN_W;
-                        float itemY = ddY + DROPDOWN_H + 2.0f;
+                        const float popY = ddY + DROPDOWN_H + 2.0f;
+                        // Match the inner padding in RenderList for Pathfinder's selectors.
+                        float itemY = popY + (panel.pRows == g_PathfinderRows ? 2.0f : 0.0f);
                         for(int o = 0; o < target.optionCount; ++o)
                         {
                                 const float itemH = DropdownOptionHeight(target.pOptions[o]);
@@ -15428,6 +15470,11 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                                 g_Config.m_KxEspStyle = o;
                                         else if(str_comp(target.pName, "Box Style") == 0 && str_comp(row.pName, "ESP") == 0)
                                                 g_Config.m_KxEspBoxStyle = o;
+                                        else if(&target == &g_PathfinderRows[PF_ROW_TYPE])
+                                        {
+                                                g_Config.m_KxPfType = o;
+                                                SyncPfMainSettings();
+                                        }
                                         else if(str_comp(target.pName, "Effort") == 0)
                                         {
                                                 if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
@@ -16462,7 +16509,7 @@ if(!SearchKeepsRow(row))
                                         }
                                 }
                         }
-                        const float ddX = bodyX + ZoneX + ZoneW - DROPDOWN_W - 2.0f;
+                        const float ddX = bodyX + ZoneX + ZoneW - DROPDOWN_W - 2.0f - PfDropdownRightInset(panel, r);
                         const float ddY = cursorY + (rh - DROPDOWN_H) * 0.5f;
                         RenderList(row.type == ERowType::Custom && m_DropdownChild >= 0 ? row.pChildren[m_DropdownChild] : row, ddX, ddY);
                         return;

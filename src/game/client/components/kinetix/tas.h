@@ -80,6 +80,7 @@ struct CLaserState
 	bool ZeroEnergyBounce = false;
 };
 
+struct SPfRaceTrack;
 struct SSpawnedEntSnapshot;
 
 struct STasDummyState
@@ -520,6 +521,8 @@ public:
 	// Spawned tele/speedup tile self-draw, rendered after m_MapLayersForeground
 	// (called from CKinetixLines) so it stacks like native entity layers.
 	void RenderSpawnedTilesOverlay();
+	// Recreate map-placed pickups in an isolated world, beyond snapshot range.
+	static void AddMapPickups(CGameWorld &World);
 	// Playground access for the Trajectory Tee prediction inside the playground.
 	CGameWorld *Playground() { return &m_Playground; }
 	int PlaygroundLocalId() const { return m_LocalId; }
@@ -573,6 +576,7 @@ public:
 	void StepForward();
 	void StepRewind();
 	void PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::vector<vec2> &vPath, const std::vector<std::pair<vec2, vec2>> &vHookSegs);
+	void PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::vector<vec2> &vPath, const std::vector<std::pair<vec2, vec2>> &vHookSegs, const std::vector<SPfRaceTrack> &vTracks);
 	bool HasRun(const std::vector<CNetObj_PlayerInput> &vInputs) const;
 
 	bool FilePicked() const { return m_FilePicked; }
@@ -760,7 +764,7 @@ private:
 	void JoinPlayground();
 	void LeavePlayground();
 	// v6.18: playground-local dummy tees are created/destroyed with the sandbox.
-	void SyncPgDummies();
+	void SyncPgDummies(bool UseRecordedStarts = false);
 	void DestroyPgDummies();
 	// v6.18: local-world dummy functions (copy moves, dummy control, hammer
 	// fly, triple fly, AledBot). Operates only on the sandbox tick input.
@@ -1052,14 +1056,9 @@ private:
 	bool m_PrepRouteFailed = false;
 	int m_PrepFailedDummy = 0;
 
-	// Real-world execution state: replay position + the running fire
-	// counter (rebased onto the live one so the press/release parity edges
-	// reproduce exactly).
+	// Real-world playback. Slot zero shares the same counter history as the dummies.
 	bool m_RealPlaying = false;
 	int m_RealIdx = 0;
-	int m_RealFire = 0;
-	int m_RealNextWeapon = 0;
-	int m_RealPrevWeapon = 0;
 	int m_aRealDummyFire[MAX_DUMMIES] = {};
 	int m_aRealDummyNextWeapon[MAX_DUMMIES] = {};
 	int m_aRealDummyPrevWeapon[MAX_DUMMIES] = {};

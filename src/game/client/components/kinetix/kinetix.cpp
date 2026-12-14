@@ -63,6 +63,7 @@ CBotNet::CBotNet()
         m_PfAPathReady = false;
         m_PfAExpandCount = 0;
         m_PfFullInputs.clear();
+        m_pPfRaceTracks.reset();
         m_PfFullInputsIdx = 0;
 
         m_MapWidth = 0;
