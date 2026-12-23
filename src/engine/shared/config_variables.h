@@ -1336,6 +1336,85 @@ MACRO_CONFIG_INT(KxUiBlackout, kx_ui_blackout, 30, 0, 100, CFGFLAG_CLIENT | CFGF
 MACRO_CONFIG_INT(KxUiTheme, kx_ui_theme, 0, 0, 18, CFGFLAG_CLIENT | CFGFLAG_SAVE, "ClickGUI theme (0 = Custom, see ClickGUI Theme dropdown)")
 MACRO_CONFIG_INT(KxUiForceMainColor, kx_ui_force_main_color, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "ClickGUI: force main color for components")
 MACRO_CONFIG_INT(KxUiToggleStyle, kx_ui_toggle_style, 0, 0, 3, CFGFLAG_CLIENT | CFGFLAG_SAVE, "ClickGUI toggle style (0=Cross, 1=Check, 2=Fill, 3=Switch)")
+MACRO_CONFIG_INT(KxUiDropdownStyle, kx_ui_dropdown_style, 1, 0, 8, CFGFLAG_CLIENT | CFGFLAG_SAVE, "ClickGUI dropdown style (0=Classic, 1=Outline, 2=Underline, 3=Text, 4=Capsule, 5=Arrow Button, 6=Split, 7=Corners, 8=Full Row)")
+MACRO_CONFIG_INT(KxUiExpandableStyle, kx_ui_expandable_style, 1, 0, 9, CFGFLAG_CLIENT | CFGFLAG_SAVE, "ClickGUI expandable style (0=Classic, 1=Minimal, 2=Card, 3=Header Outline, 4=Left Accent, 5=Section, 6=Tab, 7=Brackets, 8=Soft Background, 9=Colored Header)")
+
+// Visuals -> Shaders -> Background. Palette colors are packed HSL without alpha.
+MACRO_CONFIG_INT(KxShaderBackground, kx_shader_background, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Enable the background shader")
+MACRO_CONFIG_INT(KxShaderBackgroundMode, kx_shader_background_mode, 0, 0, 7, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background shader (0=Liquid, 1=Fluid, 2=Aurora, 3=Contours, 4=Paper Cut, 5=Silk, 6=Nebula, 7=Peaks)")
+MACRO_CONFIG_INT(KxShaderSpeed, kx_shader_speed, 100, 0, 300, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background animation speed in percent")
+MACRO_CONFIG_INT(KxShaderScale, kx_shader_scale, 100, 25, 300, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background pattern scale in percent")
+MACRO_CONFIG_INT(KxShaderParallax, kx_shader_parallax, 0, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background parallax in percent (0=screen, 100=game layer)")
+MACRO_CONFIG_INT(KxShaderBrightness, kx_shader_brightness, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background brightness in percent")
+MACRO_CONFIG_INT(KxShaderResolution, kx_shader_resolution, 40, 15, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background rendering resolution in percent")
+MACRO_CONFIG_INT(KxShaderFps, kx_shader_fps, 30, 0, 240, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Background frame rate limit (0=unlimited)")
+MACRO_CONFIG_INT(KxShaderLiquidWaves, kx_shader_liquid_waves, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Liquid wave strength in percent")
+MACRO_CONFIG_COL(KxShaderLiquidColor1, kx_shader_liquid_color1, 0xAEB08F, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Liquid color 1") // #5141dc
+MACRO_CONFIG_COL(KxShaderLiquidColor2, kx_shader_liquid_color2, 0x85FA97, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Liquid color 2") // #30e2fd
+MACRO_CONFIG_COL(KxShaderLiquidColor3, kx_shader_liquid_color3, 0xECFFB3, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Liquid color 3") // #ff66ac
+MACRO_CONFIG_INT(KxShaderFluidSwirl, kx_shader_fluid_swirl, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Fluid swirl strength in percent")
+MACRO_CONFIG_COL(KxShaderFluidColor1, kx_shader_fluid_color1, 0x9AF487, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Fluid color 1") // #146afa
+MACRO_CONFIG_COL(KxShaderFluidColor2, kx_shader_fluid_color2, 0x78EB7E, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Fluid color 2") // #0af1c6
+MACRO_CONFIG_COL(KxShaderFluidColor3, kx_shader_fluid_color3, 0xEDF597, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Fluid color 3") // #fb3287
+MACRO_CONFIG_INT(KxShaderAuroraGlow, kx_shader_aurora_glow, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Aurora glow strength in percent")
+MACRO_CONFIG_INT(KxShaderAuroraStars, kx_shader_aurora_stars, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Aurora star intensity in percent")
+MACRO_CONFIG_COL(KxShaderAuroraColor1, kx_shader_aurora_color1, 0xA4E88F, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Aurora color 1") // #2847f5
+MACRO_CONFIG_COL(KxShaderAuroraColor2, kx_shader_aurora_color2, 0x75FF89, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Aurora color 2") // #13ffc3
+MACRO_CONFIG_COL(KxShaderAuroraColor3, kx_shader_aurora_color3, 0x70F77A, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Aurora color 3") // #04ef98
+MACRO_CONFIG_INT(KxShaderContoursFrequency, kx_shader_contours_frequency, 100, 25, 300, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Contour line frequency in percent")
+MACRO_CONFIG_INT(KxShaderContoursThickness, kx_shader_contours_thickness, 100, 15, 250, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Contour line thickness in percent")
+MACRO_CONFIG_COL(KxShaderContoursColor1, kx_shader_contours_color1, 0xAA8066, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Contours base color") // #333399
+MACRO_CONFIG_COL(KxShaderContoursColor2, kx_shader_contours_color2, 0x000019, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Contours line color") // #191919
+MACRO_CONFIG_INT(KxShaderPaperCutShadows, kx_shader_paper_cut_shadows, 100, 0, 150, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Paper Cut shadow strength in percent")
+MACRO_CONFIG_COL(KxShaderPaperCutColor1, kx_shader_paper_cut_color1, 0xB8AD22, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Paper Cut bottom layer color") // #1a0b39
+MACRO_CONFIG_COL(KxShaderPaperCutColor2, kx_shader_paper_cut_color2, 0xECA16D, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Paper Cut middle layer color") // #b22867
+MACRO_CONFIG_COL(KxShaderPaperCutColor3, kx_shader_paper_cut_color3, 0x1BFFC8, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Paper Cut top layer color") // #ffd691
+MACRO_CONFIG_INT(KxShaderSilkGlow, kx_shader_silk_glow, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Silk glow strength in percent")
+MACRO_CONFIG_INT(KxShaderSilkWidth, kx_shader_silk_width, 100, 25, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Silk ribbon width in percent")
+MACRO_CONFIG_COL(KxShaderSilkColor1, kx_shader_silk_color1, 0xADFF9B, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Silk first ribbon color") // #4537ff
+MACRO_CONFIG_COL(KxShaderSilkColor2, kx_shader_silk_color2, 0x88F583, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Silk second ribbon color") // #0bc9fa
+MACRO_CONFIG_COL(KxShaderSilkColor3, kx_shader_silk_color3, 0xF0F79C, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Silk third ribbon color") // #fc3b7f
+MACRO_CONFIG_INT(KxShaderNebulaDensity, kx_shader_nebula_density, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Nebula cloud density in percent")
+MACRO_CONFIG_INT(KxShaderNebulaStars, kx_shader_nebula_stars, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Nebula star intensity in percent")
+MACRO_CONFIG_COL(KxShaderNebulaColor1, kx_shader_nebula_color1, 0xA2DB5D, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Nebula first cloud color") // #0d2bad
+MACRO_CONFIG_COL(KxShaderNebulaColor2, kx_shader_nebula_color2, 0xEDCE69, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Nebula second cloud color") // #bd145a
+MACRO_CONFIG_COL(KxShaderNebulaColor3, kx_shader_nebula_color3, 0x15FFAF, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Nebula core color") // #ffac5e
+MACRO_CONFIG_INT(KxShaderPeaksHeight, kx_shader_peaks_height, 100, 25, 175, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Peaks mountain height in percent")
+MACRO_CONFIG_INT(KxShaderPeaksSun, kx_shader_peaks_sun, 100, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Peaks sun size in percent")
+MACRO_CONFIG_COL(KxShaderPeaksColor1, kx_shader_peaks_color1, 0xAF9C24, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Peaks night sky color") // #130e3a
+MACRO_CONFIG_COL(KxShaderPeaksColor2, kx_shader_peaks_color2, 0xF0D19C, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Peaks sunset color") // #ed4b84
+MACRO_CONFIG_COL(KxShaderPeaksColor3, kx_shader_peaks_color3, 0x13FFB5, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Peaks horizon color") // #ffad6b
+
+// Visuals -> Shaders -> Game.
+MACRO_CONFIG_INT(KxShaderGame, kx_shader_game, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Enable the game shader")
+MACRO_CONFIG_INT(KxShaderGameMode, kx_shader_game_mode, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Game shader (0=Bloom, 1=Motion Blur)")
+MACRO_CONFIG_INT(KxShaderBloomIntensity, kx_shader_bloom_intensity, 80, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Bloom intensity in percent")
+MACRO_CONFIG_INT(KxShaderBloomThreshold, kx_shader_bloom_threshold, 82, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Bloom brightness threshold in percent")
+MACRO_CONFIG_INT(KxShaderBloomRadius, kx_shader_bloom_radius, 100, 10, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Bloom radius in percent")
+MACRO_CONFIG_COL(KxShaderBloomColor, kx_shader_bloom_color, 0x0000FF, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Bloom tint") // #ffffff
+MACRO_CONFIG_INT(KxShaderMotionIntensity, kx_shader_motion_intensity, 80, 0, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion blur intensity in percent")
+MACRO_CONFIG_INT(KxShaderMotionShutter, kx_shader_motion_shutter, 20, 1, 60, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion blur shutter time in milliseconds")
+MACRO_CONFIG_INT(KxShaderMotionSamples, kx_shader_motion_samples, 9, 3, 17, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion blur sample count")
+MACRO_CONFIG_INT(KxShaderMotionFocus, kx_shader_motion_focus, 45, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Size of the sharp area around the local player in percent")
+
+// Visuals -> Shaders -> Trails.
+MACRO_CONFIG_INT(KxTrails, kx_trails, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Draw a trail behind moving tees")
+MACRO_CONFIG_INT(KxTrailMode, kx_trail_mode, 0, 0, 15, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Trail (0=Fireworks, 1=Constellation, 2=Wisps, 3=Fireflies, 4=Maple, 5=Morpho, 6=Feathers, 7=Splash, 8=Magma, 9=Sparks, 10=Frost, 11=Sakura, 12=Starfall, 13=Silk, 14=Mosaic, 15=Halftone)")
+MACRO_CONFIG_INT(KxTrailOthers, kx_trail_others, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show trails for other visible players")
+MACRO_CONFIG_INT(KxTrailOpacity, kx_trail_opacity, 100, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Trail opacity in percent")
+MACRO_CONFIG_INT(KxTrailLength, kx_trail_length, 100, 25, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Trail length and particle lifetime in percent")
+MACRO_CONFIG_INT(KxTrailWidth, kx_trail_width, 100, 25, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Trail width in percent")
+MACRO_CONFIG_INT(KxTrailSize, kx_trail_size, 100, 25, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Trail particle size in percent")
+MACRO_CONFIG_INT(KxTrailDensity, kx_trail_density, 100, 10, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Trail particle emission rate in percent")
+MACRO_CONFIG_INT(KxTrailCollision, kx_trail_collision, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Let trail particles interact with solid tiles")
+MACRO_CONFIG_INT(KxTrailBurst, kx_trail_burst, 100, 25, 200, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Firework burst speed in percent")
+MACRO_CONFIG_INT(KxTrailLinkDistance, kx_trail_link_distance, 96, 32, 192, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Maximum distance between linked stars in world units")
+MACRO_CONFIG_INT(KxTrailBlockSize, kx_trail_block_size, 32, 8, 64, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Largest mosaic block in world units")
+MACRO_CONFIG_INT(KxTrailGridSize, kx_trail_grid_size, 8, 4, 20, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Halftone dot spacing in world units")
+MACRO_CONFIG_INT(KxTrailDotSize, kx_trail_dot_size, 87, 20, 110, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Halftone dot diameter relative to grid size in percent")
+MACRO_CONFIG_INT(KxTrailOutline, kx_trail_outline, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Draw outlines around halftone dots")
+MACRO_CONFIG_COL(KxTrailHeadColor, kx_trail_head_color, 0xFEFF87, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Halftone head color")
+MACRO_CONFIG_COL(KxTrailTailColor, kx_trail_tail_color, 0xF5FF9D, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Halftone tail color")
 
 // v1.56.260: Visuals panel — world rainbow + hide particles.
 // v1.56.275: per-feature Color (hex RGB) + Opacity (0-100) + Rainbow anim

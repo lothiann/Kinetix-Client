@@ -52,9 +52,11 @@ static inline int pf_clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi
 static inline float pf_maxf(float a, float b) { return a > b ? a : b; }
 static inline float pf_minf(float a, float b) { return a < b ? a : b; }
 
-// INPUT_STATE_MASK may not be in scope; define locally if missing
+// Fallback for files that do not include the generated protocol header yet.
+// Must match the protocol enum (6-bit input counters); 3 truncated every
+// press/release counter to 2 bits.
 #ifndef INPUT_STATE_MASK
-#define INPUT_STATE_MASK 3
+#define INPUT_STATE_MASK 0x3f
 #endif
 
 

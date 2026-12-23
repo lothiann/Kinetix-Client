@@ -128,6 +128,7 @@ protected:
 	virtual void Cmd_FrameBuffer_SwitchTarget(const CCommandBuffer::SCommand_FrameBuffer_SwitchTarget *pCommand);
 	virtual void Cmd_FrameBuffer_CopyFromScreen(const CCommandBuffer::SCommand_FrameBuffer_CopyFromScreen *pCommand);
 	virtual void Cmd_FrameBuffer_Blit(const CCommandBuffer::SCommand_FrameBuffer_Blit *pCommand);
+	virtual void Cmd_ScreenEffect(const CCommandBuffer::SCommand_ScreenEffect *pCommand) { dbg_assert_failed("Call of unsupported Cmd_ScreenEffect"); }
 
 	virtual void Cmd_Update_Viewport(const CCommandBuffer::SCommand_Update_Viewport *pCommand);
 

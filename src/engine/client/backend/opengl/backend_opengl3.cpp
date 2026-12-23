@@ -81,6 +81,39 @@ void CCommandProcessorFragment_OpenGL3_3::InitPrimExProgram(CGLSLPrimitiveExProg
 	}
 }
 
+bool CCommandProcessorFragment_OpenGL3_3::InitScreenProgram(SScreenProgram &Screen, CGLSLCompiler *pCompiler, IStorage *pStorage, bool Background)
+{
+	CGLSL Vertex;
+	CGLSL Fragment;
+	if(Background)
+		pCompiler->AddDefine("TW_BACKGROUND", "");
+	const bool Loaded = Vertex.LoadShader(pCompiler, pStorage, "shader/screen.vert", GL_VERTEX_SHADER) &&
+		Fragment.LoadShader(pCompiler, pStorage, "shader/screen.frag", GL_FRAGMENT_SHADER);
+	pCompiler->ClearDefines();
+	if(!Loaded)
+		return false;
+
+	Screen.m_pProgram = new CGLSLTWProgram;
+	auto *pProgram = Screen.m_pProgram;
+	pProgram->CreateProgram();
+	pProgram->AddShader(&Vertex);
+	pProgram->AddShader(&Fragment);
+	if(!pProgram->LinkProgram())
+	{
+		glDeleteProgram(pProgram->GetProgramId());
+		return false;
+	}
+	UseProgram(pProgram);
+	Screen.m_Params = pProgram->GetUniformLoc("uParams[0]");
+	Screen.m_Flip = pProgram->GetUniformLoc("uFlip");
+	if(!Background)
+	{
+		pProgram->SetUniform(pProgram->GetUniformLoc("uSource"), 0);
+		pProgram->SetUniform(pProgram->GetUniformLoc("uAux"), 1);
+	}
+	return Screen.m_Params >= 0 && Screen.m_Flip >= 0;
+}
+
 bool CCommandProcessorFragment_OpenGL3_3::Cmd_Init(const SCommand_Init *pCommand)
 {
 	if(!InitOpenGL(pCommand))
@@ -412,6 +445,20 @@ bool CCommandProcessorFragment_OpenGL3_3::Cmd_Init(const SCommand_Init *pCommand
 		m_pSpriteProgramMultiple->SetUniformVec2(m_pSpriteProgramMultiple->m_LocCenter, 1, aCenter);
 	}
 
+	if(InitScreenProgram(m_BackgroundProgram, &ShaderCompiler, pCommand->m_pStorage, true) &&
+		InitScreenProgram(m_PostProgram, &ShaderCompiler, pCommand->m_pStorage, false))
+	{
+		glGenVertexArrays(1, &m_ScreenVertexArray);
+		glGenSamplers(1, &m_ScreenSampler);
+		glSamplerParameteri(m_ScreenSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glSamplerParameteri(m_ScreenSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glSamplerParameteri(m_ScreenSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glSamplerParameteri(m_ScreenSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		pCommand->m_pCapabilities->m_ScreenEffectSupport = true;
+	}
+	else
+		log_warn("gfx/opengl", "Screen effects unavailable, using the original map and blur renderer.");
+
 	m_LastStreamBuffer = 0;
 
 	glGenBuffers(MAX_STREAM_BUFFER_COUNT, m_aPrimitiveDrawBufferId);
@@ -480,6 +527,10 @@ bool CCommandProcessorFragment_OpenGL3_3::Cmd_Init(const SCommand_Init *pCommand
 void CCommandProcessorFragment_OpenGL3_3::Cmd_Shutdown(const SCommand_Shutdown *pCommand)
 {
 	glUseProgram(0);
+	delete m_BackgroundProgram.m_pProgram;
+	delete m_PostProgram.m_pProgram;
+	glDeleteVertexArrays(1, &m_ScreenVertexArray);
+	glDeleteSamplers(1, &m_ScreenSampler);
 
 	m_pPrimitiveProgram->DeleteProgram();
 	m_pPrimitiveProgramTextured->DeleteProgram();
@@ -771,6 +822,35 @@ void CCommandProcessorFragment_OpenGL3_3::Cmd_FrameBuffer_SwitchTarget(const CCo
 	// keep the clear color cache in sync, the switch target handler may have changed the clear color
 	if(pCommand->m_Clear && pCommand->m_FrameBufferIndex >= 0)
 		m_ClearColor = pCommand->m_ClearColor;
+}
+
+void CCommandProcessorFragment_OpenGL3_3::Cmd_ScreenEffect(const CCommandBuffer::SCommand_ScreenEffect *pCommand)
+{
+	const SScreenProgram &Screen = pCommand->m_Background ? m_BackgroundProgram : m_PostProgram;
+	UseProgram(Screen.m_pProgram);
+	Screen.m_pProgram->SetUniform(Screen.m_Flip, m_CurFrameBufferIndex < 0 ? 1.0f : 0.0f);
+	Screen.m_pProgram->SetUniformVec4(Screen.m_Params, std::size(pCommand->m_Params.m_aData), &pCommand->m_Params.m_aData[0].x);
+	if(!pCommand->m_Background)
+	{
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, m_vTextures[pCommand->m_Texture2].m_Tex);
+		glBindSampler(1, m_ScreenSampler);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, m_vTextures[pCommand->m_Texture].m_Tex);
+		glBindSampler(0, m_ScreenSampler);
+	}
+	if(m_LastClipEnable)
+	{
+		glDisable(GL_SCISSOR_TEST);
+		m_LastClipEnable = false;
+	}
+	if(m_LastBlendMode != EBlendMode::NONE)
+	{
+		glDisable(GL_BLEND);
+		m_LastBlendMode = EBlendMode::NONE;
+	}
+	glBindVertexArray(m_ScreenVertexArray);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
 void CCommandProcessorFragment_OpenGL3_3::UploadStreamBufferData(EPrimitiveType PrimitiveType, const void *pVertices, size_t VertSize, unsigned int PrimitiveCount, bool AsTex3D)

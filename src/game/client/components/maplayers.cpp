@@ -68,5 +68,6 @@ void CMapLayers::OnRender()
 	m_Params.m_DebugRenderClusterClips = g_Config.m_DbgRenderClusterClips;
 	m_Params.m_DebugRenderTileClips = g_Config.m_DbgRenderTileClips;
 
-	m_MapRenderer.Render(m_Params);
+	const bool ReplaceBackground = this == &GameClient()->m_MapLayersBackground && GameClient()->m_Shaders.RenderBackground();
+	m_MapRenderer.Render(m_Params, ReplaceBackground);
 }

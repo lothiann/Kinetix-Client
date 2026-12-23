@@ -16,12 +16,13 @@ public:
 
 	void Clear();
 	void Load(ERenderType Type, CLayers *pLayers, IMapImages *pMapImages, const IEnvelopeEval *pEnvelopeEval, std::optional<FCallbackMapRendererInit> CallbackMapRendererInitOptional);
-	void Render(const CRenderLayerParams &Params);
+	void Render(const CRenderLayerParams &Params, bool FromGameGroup = false);
 
 private:
 	int GetLayerType(const CMapItemLayer *pLayer) const;
 
 	std::vector<std::unique_ptr<CRenderLayer>> m_vpRenderLayers;
+	size_t m_GameGroupStart = 0;
 };
 
 #endif

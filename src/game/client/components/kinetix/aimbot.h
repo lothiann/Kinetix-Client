@@ -7,8 +7,11 @@
 #include <game/client/component.h>
 #include <game/gamecore.h>
 
+#include <cstdint>
+
 // v6.18: the TAS playground adapters take the sandbox world explicitly.
 class CGameWorld;
+class CCollision;
 
 class CAimBot : public CComponent
 {
@@ -33,11 +36,12 @@ public:
         // Unhookable, Freeze, Death, Others) each own a settings block in both
         // bots; entity mode 0 (Tee / players) keeps the Hook weapon block.
         static constexpr int NUM_HOOK_ENTITIES = 5;
+        static constexpr int MAX_PREDICT_TICKS = 20;
 
         struct SWeaponSettings
         {
                 bool m_Enabled = false;
-                int m_TriggerMode = 0; // 0=one_tick 1=hold 2=every_tick (TriggerBot only)
+                int m_TriggerMode = 0; // 0=one_tick 1=hold 2=hold_always 3=every_tick (TriggerBot only)
                 float m_Fov = 90.0f;
                 float m_Radius = 300.0f;
                 bool m_UseRaycastShow = false; // show: render FOV cone with wall collision
@@ -136,6 +140,30 @@ public:
         static constexpr float HOOK_TILE_REACH = 362.0f;
 
 private:
+        struct SPredictionCache
+        {
+                bool m_Valid = false;
+                int m_Tick = -1;
+                int m_LocalId = -1;
+                const CGameWorld *m_pSource = nullptr;
+                vec2 m_aPositions[MAX_CLIENTS][MAX_PREDICT_TICKS + 1]{};
+                bool m_aValid[MAX_CLIENTS]{};
+        };
+
+        struct SLineTraceCacheEntry
+        {
+                const CCollision *m_pCollision = nullptr;
+                vec2 m_From = vec2(0.0f, 0.0f);
+                vec2 m_To = vec2(0.0f, 0.0f);
+                vec2 m_HitPos = vec2(0.0f, 0.0f);
+                int m_HitTile = 0;
+                std::uint32_t m_Epoch = 0;
+                bool m_Hit = false;
+        };
+
+        static constexpr int LINE_TRACE_CACHE_SETS = 512;
+        static constexpr int LINE_TRACE_CACHE_WAYS = 4;
+
         struct SHookJitterState
         {
                 bool m_Valid = false;
@@ -159,6 +187,7 @@ private:
         struct STriggerChannelState
         {
                 bool m_WasActive = false; // edge detection for one_tick mode
+                bool m_InputHeld = false; // this channel currently drives the input bit
                 int m_ReleaseTick = -1; // one_tick: tick on which to release trigger (-1 = none)
                 int m_LatencyCounter = 0; // random latency countdown
                 bool m_LatencyPending = false; // sampled delay belongs to this zone-entry only
@@ -170,13 +199,18 @@ private:
                 unsigned m_ManualReleaseSeen = 0;
         };
         unsigned m_aManualHookReleases[MAX_DUMMIES] = {};
-        STriggerChannelState m_TriggerBotFireState;
+        // v6.26: one independent state per fire weapon (held weapon 0..5) and
+        // per hook entity channel (0 = Tee, 1..5 = per-entity blocks).
+        STriggerChannelState m_aTriggerBotFireStates[NUM_WEAPONS_TRIGGER - 1];
         STriggerChannelState m_TriggerBotHookStates[NUM_HOOK_ENTITIES + 1];
+        int m_TriggerBotLastTick = -1;
 
         // v6.18: separate playground state — the sandbox must never consume or
         // pollute the network bots' edge/latency/smooth state.
-        STriggerChannelState m_PgTriggerFireState;
+        STriggerChannelState m_aPgTriggerFireStates[NUM_WEAPONS_TRIGGER - 1];
         STriggerChannelState m_PgTriggerHookStates[NUM_HOOK_ENTITIES + 1];
+        int m_PgTriggerLastTick = -1;
+        unsigned m_PgManualHookReleases = 0;
         vec2 m_PgSmoothPos = vec2(0, 0);
         bool m_PgSmoothInit = false;
         vec2 m_PgSilentSmoothPos = vec2(0, 0);
@@ -186,16 +220,29 @@ private:
         bool m_PgSilentActive = false;
         vec2 m_PgSilentOffset = vec2(0, 0);
         int m_PgLastTick = -1;
+        SPredictionCache m_LivePrediction;
+        SPredictionCache m_PlaygroundPrediction;
+        SLineTraceCacheEntry m_aLineTraceCache[LINE_TRACE_CACHE_SETS * LINE_TRACE_CACHE_WAYS]{};
+        std::uint8_t m_aLineTraceReplacement[LINE_TRACE_CACHE_SETS]{};
+        std::uint32_t m_LineTraceCacheEpoch = 0;
+
+        void ResetPredictionCaches();
+        bool PreparePrediction(CGameWorld &World, int LocalId, SPredictionCache &Cache, bool Isolated);
+        bool TraceHookCached(const CCollision *pCollision, const vec2 &From, const vec2 &To, vec2 *pHitPos = nullptr, int *pHitTile = nullptr);
         int PgFindTarget(CGameWorld &World, const SWeaponSettings &Settings, int Weapon, int LocalId, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode, bool AnyOnly = false, SHookJitterState *pHookJitter = nullptr);
         bool PgPassesFilters(CGameWorld &World, int ClientId, int LocalId, const SWeaponSettings &Settings) const;
-        bool PgHookAimOnEntity(CGameWorld &World, int LocalId, const vec2 &MyPos, const vec2 &AimDir) const;
+        bool PgHookAimOnEntity(CGameWorld &World, int LocalId, const vec2 &MyPos, const vec2 &AimDir);
         void PgApplyAim(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimPoint, CNetObj_PlayerInput &Input, vec2 &Mouse, int Tick);
         void PgTriggerChannel(CGameWorld &World, const SWeaponSettings &s, int Weapon, bool HookChannel, int LocalId, const vec2 &MyPos, vec2 AimDir, vec2 AimPos, int HeldWeapon, bool WeFrozen, int EntityMode, STriggerChannelState &State, CNetObj_PlayerInput &Input, vec2 &Mouse);
 
         void Update();
         void UpdateAimBot();
         void UpdateTriggerBot();
-        int UpdateTeeHookHold(STriggerChannelState &State, const CCharacterCore &Core, int Target, int Tick, int Mode, unsigned ManualReleases);
+        void ReleaseTriggerChannelInput(STriggerChannelState &State, CNetObj_PlayerInput &Input, bool HookChannel, int BaseFire);
+        void StopTriggerChannel(STriggerChannelState &State, CNetObj_PlayerInput &Input, bool HookChannel, int BaseFire);
+        void ReleaseLiveTriggerBot();
+        bool UpdateManualHookRelease(STriggerChannelState &State, int Target, unsigned ManualReleases);
+        int UpdateTeeHookHold(STriggerChannelState &State, const CCharacterCore &Core, int Target, int Tick, int Mode);
         // v1.56.292: one TriggerBot channel (fire or hook) — all per-weapon
         // state lives in State so the two channels don't interfere.
         void UpdateTriggerBotChannel(const SWeaponSettings &Settings, int Weapon, bool HookChannel, int LocalId, const vec2 &MyPos, vec2 AimDir, vec2 AimPos, int HeldWeapon, bool WeFrozen, int EntityMode, STriggerChannelState &State);
@@ -211,31 +258,32 @@ private:
         // EntityMode != 0 additionally stops the ray at the first tile of the
         // selected Hook entity (also non-solid: freeze/death), so the shown
         // raycast matches the block being targeted.
-        vec2 RayShowEndPoint(const vec2 &From, const vec2 &To, int EntityMode = 0) const;
+        vec2 RayShowEndPoint(const vec2 &From, const vec2 &To, int Weapon, int EntityMode = 0);
         // v1.56.294: true when the CURRENT aim already sends the hook onto a
         // tile of an ENABLED Hook entity category (before any other hook
         // blocker) — the aim must not be moved then. On the block = the user
         // pointed it there; Priority only applies while the aim is elsewhere.
-        bool HookAimAlreadyOnEntity(const vec2 &MyPos, const vec2 &AimDir) const;
+        bool HookAimAlreadyOnEntity(const vec2 &MyPos, const vec2 &AimDir);
         bool PassesFilters(int ClientId, int LocalId, const SWeaponSettings &Settings);
         void ApplyAim(int ClientId, const vec2 &MyPos, const SWeaponSettings &Settings, const vec2 &AimPoint);
         void FireWeapon();
         void DoHook();
         // v1.56.292: EntityMode != 0 makes the show-raycast stop on a tile of
         // that entity category (mirrors the targeting of that channel).
-        void RenderFov(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimDir, float Alpha, int EntityMode = 0);
+        void RenderFov(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimDir, float Alpha, int Weapon, int EntityMode = 0);
 	// v1.56.291: block ("entity") targeting used when EntityMode != 0.
 	// Scans map tiles within FOV/radius for the selected category and returns a
 	// non-negative sentinel (0) with outAimPoint = the point where the hook ray
 	// meets the tile (the raycast angle; Jitter applied when set), or -1.
-	int FindEntityTarget(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode);
-	void RenderRadius(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimDir, float Alpha, int EntityMode = 0);
+	int FindEntityTarget(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimDir, const vec2 &AimPos, vec2 &outAimPoint, int EntityMode, const CCollision *pCollision = nullptr);
+	void RenderRadius(const SWeaponSettings &Settings, const vec2 &MyPos, const vec2 &AimDir, float Alpha, int Weapon, int EntityMode = 0);
 
 	// v1.56.255: per-weapon settings persistence (cvars <-> structs, pull once
 	// at startup / push every tick). See aimbot.cpp.
 	void SyncSavedSettings();
         // v1.56.196: Real Predict — uses full physics simulation (CopyWorld + Tick).
-        // Pre-rolls MAX_PREDICT_TICKS ticks ahead ONCE per FindTarget call,
+        // The result is cached once per source world, local tee and tick, then
+        // shared by AimBot, TriggerBot and AutoSwitch weapon channels.
         // recording each client's position after each tick. Then walks the table
         // forward: at each tick t, computes projectile flight time (FLOAT, not
         // ceil'd) to the target's position at tick t. When flightTime <= t,
@@ -243,8 +291,6 @@ private:
         // sub-tick moment via linear interp of flightTime and aim at
         // mix(pos[t-1], pos[t], u). Gravity, friction, wall collisions, and
         // hook physics all apply during the pre-roll.
-        static constexpr int MAX_PREDICT_TICKS = 20;
-
         static void ConAimBot(IConsole::IResult *pResult, void *pUserData);
         static void ConTriggerBot(IConsole::IResult *pResult, void *pUserData);
 };

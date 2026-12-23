@@ -99,7 +99,7 @@ void CBackground::OnRender()
 	if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
 		return;
 
-	if(g_Config.m_ClOverlayEntities != 100)
+	if(g_Config.m_ClOverlayEntities != 100 || GameClient()->m_Shaders.BackgroundEnabled())
 		return;
 
 	CMapLayers::OnRender();

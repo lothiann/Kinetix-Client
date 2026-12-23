@@ -17,6 +17,7 @@
 #include <game/client/components/kinetix/code_exec/file_dialog.h>
 #include <game/client/components/kinetix/map_exploit.h>
 #include <game/client/components/kinetix/media_info.h>
+#include <game/client/components/kinetix/trails/trails.h>
 
 #include <yoga/Yoga.h>
 
@@ -225,9 +226,8 @@ struct SRow
         // v6.15: Graph rows only — how many last points this row displays.
         int GraphPoints = 60;
         // v6.16: Color rows — swatch + picker popup. The value lives in ONE of
-        // the two bindings (pColorValue takes precedence): a MACRO_CONFIG_COL
-        // int (0xAARRGGBB — alpha in bits 24-31) or a MACRO_CONFIG_STR hex
-        // string buffer ("AARRGGBB", 9 bytes incl. NUL — the Array* cvars).
+        // the two bindings (pColorValue takes precedence): a packed color
+        // (legacy ARGB or HSL with m_PackedHsl) or an "AARRGGBB" string.
         unsigned int *pColorValue = nullptr; // v6.16: MACRO_CONFIG_COL members are unsigned
         char *pColorStr = nullptr;
         bool ColorAlpha = true; // allow editing the alpha channel (picker + hex)
@@ -252,13 +252,22 @@ struct SRow
 	char *m_pConfigText = nullptr;
 	int m_ConfigTextSize = 0;
 	int m_ConfigMask = 0;
+	bool m_PackedHsl = false; // pColorValue stores HSL without alpha instead of legacy ARGB.
+	int m_VisibleMode = -1; // Shader children shared by all modes use -1.
 	int m_SortId = -1;
 	bool m_SortNumbered = false;
 	int m_SortNumber = 0;
 	const char *m_pToggleContent = nullptr;
 	void (*m_pSortChanged)(SRow *, int) = nullptr;
 	float m_SortOffset = 0.0f;
+	int m_DropdownColumns = 1; // Dropdown / ToggleDropdown: fill each column from top to bottom.
 };
+
+static SRow DropdownColumns(SRow Row, int Columns)
+{
+	Row.m_DropdownColumns = Columns;
+	return Row;
+}
 
 static void ApplyRowConfig(SRow &Row)
 {
@@ -334,9 +343,8 @@ static int SliderStepDecimals(const SRow &Row)
 
 // =========================================================
 // v6.16: Color rows (ERowType::Color) — shared helpers.
-// Value bindings: pColorValue = MACRO_CONFIG_COL int (0xAARRGGBB, alpha in
-// bits 24-31 — the same layout ColorRGBA(v, true) reads) or pColorStr =
-// MACRO_CONFIG_STR hex buffer "AARRGGBB" (the Array* color cvars).
+// pColorValue holds legacy ARGB or a packed HSL shader color without alpha.
+// pColorStr is the "AARRGGBB" hex buffer used by the Array* cvars.
 // =========================================================
 static constexpr float COLOR_SW_W = 40.0f;
 static constexpr float COLOR_SW_H = 20.0f;
@@ -399,6 +407,14 @@ static const char *const g_ClickGuiThemeOpts[] = {
         "Black", "White", "Gray",
 };
 static const char *const g_ClickGuiToggleStyleOpts[] = {"Cross", "Check", "Fill", "Switch"};
+static const char *const g_ClickGuiDropdownStyleOpts[] = {
+        "Classic", "Outline", "Underline", "Text", "Capsule",
+        "Arrow Button", "Split", "Corners", "Full Row",
+};
+static const char *const g_ClickGuiExpandableStyleOpts[] = {
+        "Classic", "Minimal", "Card", "Header Outline", "Left Accent",
+        "Section", "Tab", "Brackets", "Soft Background", "Colored Header",
+};
 static const unsigned g_aKxUiThemeAccent[] = {
         0, 0xffc9a7ff, 0xff9d4edd, 0xccc9a7ff, 0xff58a6ff,
         0xffbd93f9, 0xff88c0d0, 0xff7aa2f7, 0xffcba6f7, 0xff61afef,
@@ -427,6 +443,8 @@ static unsigned KxUiThemePanel(int Theme)
 // Current swatch color of a Color row (nullptr-safe; falls back to white).
 static ColorRGBA KxColorRowGet(const SRow &Row)
 {
+        if(Row.m_PackedHsl && Row.pColorValue)
+                return color_cast<ColorRGBA>(ColorHSLA(*Row.pColorValue));
         if(Row.pColorValue)
                 return ColorRGBA((unsigned)*Row.pColorValue, true);
         if(Row.pColorStr)
@@ -442,6 +460,11 @@ static ColorRGBA KxColorRowGet(const SRow &Row)
 // channel is preserved (kept from the stored value) when ColorAlpha is off.
 static void KxColorRowSet(SRow &Row, ColorRGBA Col)
 {
+        if(Row.m_PackedHsl && Row.pColorValue)
+        {
+                *Row.pColorValue = color_cast<ColorHSLA>(Col).Pack(false);
+                return;
+        }
         const ColorRGBA Old = KxColorRowGet(Row);
         if(!Row.ColorAlpha)
                 Col.a = Old.a;
@@ -449,6 +472,11 @@ static void KxColorRowSet(SRow &Row, ColorRGBA Col)
                 *Row.pColorValue = Col.Pack(true); // 0xAARRGGBB
         else if(Row.pColorStr)
                 str_format(Row.pColorStr, 9, "%08x", Col.Pack(true));
+}
+
+static int KxColorRowHex(const SRow &Row, char *pBuffer, int BufferSize)
+{
+	return str_format(pBuffer, BufferSize, "%0*x", Row.m_PackedHsl ? 6 : 8, KxColorRowGet(Row).Pack(!Row.m_PackedHsl));
 }
 
 // ---------- Functions panel (4) ----------
@@ -2262,11 +2290,15 @@ static int *KxPanelXYSliderCvar(const SRow *pContainer, const char *pZoneName)
 static SRow g_ClickGuiSettingsChildren[] = {
         // v6.18: preset theme. Custom = the manual colors below stay visible;
         // every other option hides + ignores them and renders a fixed palette.
-        {ERowType::Dropdown, "ClickGUI Theme", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiThemeOpts,
+        DropdownColumns({ERowType::Dropdown, "ClickGUI Theme", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiThemeOpts,
                  (int)(sizeof(g_ClickGuiThemeOpts) / sizeof(g_ClickGuiThemeOpts[0])), 0, nullptr, 0,
-                 "Preset ClickGUI palette. Custom uses Main/Panel Color below; other themes hide and ignore them without changing the saved colors."},
+                 "Preset ClickGUI palette. Custom uses Main/Panel Color below; other themes hide and ignore them without changing the saved colors."}, 2),
         {ERowType::Dropdown, "Toggle Style", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiToggleStyleOpts, 4, 0, nullptr, 0,
                 "Toggle appearance: Cross, Check, Fill, or Switch."},
+        {ERowType::Dropdown, "Dropdown Style", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiDropdownStyleOpts, 9, 1, nullptr, 0,
+                "Dropdown row appearance. Default: Outline."},
+        {ERowType::Dropdown, "Expandable Style", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_ClickGuiExpandableStyleOpts, 10, 1, nullptr, 0,
+                "Expandable group appearance. All styles except Classic use full-width child rows. Default: Minimal."},
         // v6.16: Main/Panel Color are Color rows now (picker swatch); the alpha
         // channel of the color IS the opacity (the separate Opacity rows are gone).
         {ERowType::Color, "Main Color", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -3759,6 +3791,163 @@ static SRow g_ArrayPlayerChildren[] = {
         KX_ARRAY_COLOR_ROWS("Panel", KxArrayPlayerPanelColor),
 };
 static const int KX_ARRAYPLAYER_CHILD_COUNT = (int)(sizeof(g_ArrayPlayerChildren) / sizeof(g_ArrayPlayerChildren[0]));
+
+namespace ShaderRows
+{
+	static const char *const s_apBackgroundModes[] = {"Liquid", "Fluid", "Aurora", "Contours", "Paper Cut", "Silk", "Nebula", "Peaks"};
+	static const char *const s_apGameModes[] = {"Bloom", "Motion Blur"};
+	static const char *const s_apTrailModes[] = {
+		"Fireworks", "Constellation", "Wisps", "Fireflies", "Maple", "Morpho", "Feathers", "Splash",
+		"Magma", "Sparks", "Frost", "Sakura", "Starfall", "Silk", "Mosaic", "Halftone"};
+	static_assert(std::size(s_apTrailModes) == KxTrails::NUM_MODES);
+
+	template<int N>
+	static SRow Mode(int *pConfig, const char *const (&apOptions)[N])
+	{
+		SRow Row = BoundRow(ERowType::Dropdown, "Mode", pConfig);
+		Row.pOptions = apOptions;
+		Row.optionCount = N;
+		return Row;
+	}
+
+	static SRow Slider(const char *pName, int *pConfig, int Min, int Max, int VisibleMode = -1, const char *pSuffix = "%", const char *pToolTip = nullptr)
+	{
+		SRow Row = BoundRow(ERowType::Slider, pName, pConfig);
+		Row.min = static_cast<float>(Min);
+		Row.max = static_cast<float>(Max);
+		Row.step = 1.0f;
+		Row.m_VisibleMode = VisibleMode;
+		Row.pSuffix = pSuffix;
+		Row.pToolTip = pToolTip;
+		return Row;
+	}
+
+	static SRow Color(const char *pName, unsigned *pConfig, int VisibleMode)
+	{
+		SRow Row = BoundRow(ERowType::Color, pName, nullptr);
+		Row.pColorValue = pConfig;
+		Row.ColorAlpha = false;
+		Row.m_PackedHsl = true;
+		Row.m_VisibleMode = VisibleMode;
+		return Row;
+	}
+
+	template<int N>
+	static SRow Master(const char *pName, int *pConfig, SRow (&aChildren)[N], const char *pToolTip)
+	{
+		SRow Row = BoundRow(ERowType::Expandable, pName, pConfig);
+		Row.pChildren = aChildren;
+		Row.childCount = N;
+		Row.pToolTip = pToolTip;
+		return Row;
+	}
+
+	// The selector always comes first. Keep a separate row and picker for each palette entry.
+	static SRow s_aBackground[] = {
+		Mode(&g_Config.m_KxShaderBackgroundMode, s_apBackgroundModes),
+		Slider("Speed", &g_Config.m_KxShaderSpeed, 0, 300),
+		Slider("Scale", &g_Config.m_KxShaderScale, 25, 300),
+		Slider("Para", &g_Config.m_KxShaderParallax, 0, 100, -1, "%", "Camera parallax on both axes. 0% stays fixed on screen, 100% moves and zooms with the game layer."),
+		Slider("Brightness", &g_Config.m_KxShaderBrightness, 0, 200),
+		Slider("Resolution", &g_Config.m_KxShaderResolution, 15, 100, -1, "%", "Lower the background resolution to reduce GPU load."),
+		Slider("FPS", &g_Config.m_KxShaderFps, 0, 240, -1, nullptr, "Limit background updates per second. Set to 0 for unlimited updates."),
+		Slider("Waves", &g_Config.m_KxShaderLiquidWaves, 0, 200, 0),
+		Color("Color 1", &g_Config.m_KxShaderLiquidColor1, 0),
+		Color("Color 2", &g_Config.m_KxShaderLiquidColor2, 0),
+		Color("Color 3", &g_Config.m_KxShaderLiquidColor3, 0),
+		Slider("Swirl", &g_Config.m_KxShaderFluidSwirl, 0, 200, 1),
+		Color("Color 1", &g_Config.m_KxShaderFluidColor1, 1),
+		Color("Color 2", &g_Config.m_KxShaderFluidColor2, 1),
+		Color("Color 3", &g_Config.m_KxShaderFluidColor3, 1),
+		Slider("Glow", &g_Config.m_KxShaderAuroraGlow, 0, 200, 2),
+		Slider("Stars", &g_Config.m_KxShaderAuroraStars, 0, 200, 2),
+		Color("Color 1", &g_Config.m_KxShaderAuroraColor1, 2),
+		Color("Color 2", &g_Config.m_KxShaderAuroraColor2, 2),
+		Color("Color 3", &g_Config.m_KxShaderAuroraColor3, 2),
+		Slider("Frequency", &g_Config.m_KxShaderContoursFrequency, 25, 300, 3),
+		Slider("Thickness", &g_Config.m_KxShaderContoursThickness, 15, 250, 3),
+		Color("Base Color", &g_Config.m_KxShaderContoursColor1, 3),
+		Color("Line Color", &g_Config.m_KxShaderContoursColor2, 3),
+		Slider("Shadows", &g_Config.m_KxShaderPaperCutShadows, 0, 150, 4),
+		Color("Bottom Color", &g_Config.m_KxShaderPaperCutColor1, 4),
+		Color("Middle Color", &g_Config.m_KxShaderPaperCutColor2, 4),
+		Color("Top Color", &g_Config.m_KxShaderPaperCutColor3, 4),
+		Slider("Glow", &g_Config.m_KxShaderSilkGlow, 0, 200, 5),
+		Slider("Width", &g_Config.m_KxShaderSilkWidth, 25, 200, 5),
+		Color("Color 1", &g_Config.m_KxShaderSilkColor1, 5),
+		Color("Color 2", &g_Config.m_KxShaderSilkColor2, 5),
+		Color("Color 3", &g_Config.m_KxShaderSilkColor3, 5),
+		Slider("Density", &g_Config.m_KxShaderNebulaDensity, 0, 200, 6),
+		Slider("Stars", &g_Config.m_KxShaderNebulaStars, 0, 200, 6),
+		Color("Color 1", &g_Config.m_KxShaderNebulaColor1, 6),
+		Color("Color 2", &g_Config.m_KxShaderNebulaColor2, 6),
+		Color("Core Color", &g_Config.m_KxShaderNebulaColor3, 6),
+		Slider("Height", &g_Config.m_KxShaderPeaksHeight, 25, 175, 7),
+		Slider("Sun Size", &g_Config.m_KxShaderPeaksSun, 0, 200, 7),
+		Color("Sky Color", &g_Config.m_KxShaderPeaksColor1, 7),
+		Color("Sunset Color", &g_Config.m_KxShaderPeaksColor2, 7),
+		Color("Horizon Color", &g_Config.m_KxShaderPeaksColor3, 7),
+	};
+	static SRow s_aGame[] = {
+		Mode(&g_Config.m_KxShaderGameMode, s_apGameModes),
+		Slider("Intensity", &g_Config.m_KxShaderBloomIntensity, 0, 200, 0),
+		Slider("Threshold", &g_Config.m_KxShaderBloomThreshold, 0, 100, 0, "%", "Only areas brighter than this threshold contribute to bloom."),
+		Slider("Radius", &g_Config.m_KxShaderBloomRadius, 10, 200, 0),
+		Color("Tint", &g_Config.m_KxShaderBloomColor, 0),
+		Slider("Intensity", &g_Config.m_KxShaderMotionIntensity, 0, 200, 1),
+		Slider("Shutter", &g_Config.m_KxShaderMotionShutter, 1, 60, 1, " ms"),
+		Slider("Samples", &g_Config.m_KxShaderMotionSamples, 3, 17, 1, nullptr),
+		Slider("Focus", &g_Config.m_KxShaderMotionFocus, 0, 100, 1, "%", "Size of the area that stays sharp around your tee."),
+	};
+
+	static SRow s_aTrails[] = {
+		DropdownColumns(Mode(&g_Config.m_KxTrailMode, s_apTrailModes), 2),
+		BoundRow(ERowType::Toggle, "Show for other players", &g_Config.m_KxTrailOthers),
+		Slider("Opacity", &g_Config.m_KxTrailOpacity, 0, 100),
+		Slider("Length", &g_Config.m_KxTrailLength, 25, 200),
+		Slider("Width", &g_Config.m_KxTrailWidth, 25, 200),
+		Slider("Size", &g_Config.m_KxTrailSize, 25, 200),
+		Slider("Density", &g_Config.m_KxTrailDensity, 10, 200),
+		BoundRow(ERowType::Toggle, "Collision", &g_Config.m_KxTrailCollision),
+		Slider("Burst Speed", &g_Config.m_KxTrailBurst, 25, 200, KxTrails::FIREWORKS),
+		Slider("Link Distance", &g_Config.m_KxTrailLinkDistance, 32, 192, KxTrails::CONSTELLATION, nullptr),
+		Slider("Block Size", &g_Config.m_KxTrailBlockSize, 8, 64, KxTrails::MOSAIC, nullptr),
+		Slider("Grid Size", &g_Config.m_KxTrailGridSize, 4, 20, KxTrails::HALFTONE, nullptr),
+		Slider("Dot Size", &g_Config.m_KxTrailDotSize, 20, 110, KxTrails::HALFTONE),
+		BoundRow(ERowType::Toggle, "Outline", &g_Config.m_KxTrailOutline),
+		Color("Head Color", &g_Config.m_KxTrailHeadColor, KxTrails::HALFTONE),
+		Color("Tail Color", &g_Config.m_KxTrailTailColor, KxTrails::HALFTONE),
+	};
+
+	static bool IsMaster(const SRow &Row)
+	{
+		return Row.pChildren == s_aBackground || Row.pChildren == s_aGame || Row.pChildren == s_aTrails;
+	}
+
+	static bool UpdateVisibility(SRow &Row)
+	{
+		const int ModeIndex = Row.pChildren[0].valueIdx;
+		bool Changed = false;
+		for(int i = 1; i < Row.childCount; ++i)
+		{
+			SRow &Child = Row.pChildren[i];
+			bool Visible = Child.m_VisibleMode < 0 || Child.m_VisibleMode == ModeIndex;
+			if(Row.pChildren == s_aTrails)
+			{
+				if(Child.m_pConfig == &g_Config.m_KxTrailWidth)
+					Visible = ModeIndex >= KxTrails::STARFALL;
+				else if(Child.m_pConfig == &g_Config.m_KxTrailOutline)
+					Visible = ModeIndex == KxTrails::HALFTONE;
+				else if(Child.m_pConfig == &g_Config.m_KxTrailSize || Child.m_pConfig == &g_Config.m_KxTrailDensity || Child.m_pConfig == &g_Config.m_KxTrailCollision)
+					Visible = ModeIndex <= KxTrails::STARFALL;
+			}
+			Changed |= Child.visible != Visible;
+			Child.visible = Visible;
+		}
+		return Changed;
+	}
+} // namespace ShaderRows
+
 static SRow g_VisualsRows[] = {
         // ---- Array ----
         KX_CONTAINER_ROW("Array", 4, "On-screen HUD overlays."),
@@ -3791,6 +3980,10 @@ static SRow g_VisualsRows[] = {
                 "Bypass the asset (map) lock."},
         {ERowType::Expandable, "Admin Alarm", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_AdminAlarmChildren, 5,
                 "Local alarm when an admin/helper/moderator is present."},
+        KX_CONTAINER_ROW("Shaders", 3, "Background, game and tee effects."),
+        ShaderRows::Master("Background", &g_Config.m_KxShaderBackground, ShaderRows::s_aBackground, "Enable the animated background."),
+        ShaderRows::Master("Game", &g_Config.m_KxShaderGame, ShaderRows::s_aGame, "Apply a post-processing effect to the game."),
+        ShaderRows::Master("Trails", &g_Config.m_KxTrails, ShaderRows::s_aTrails, "Leave a trail behind moving tees."),
 };
 
 // v1.56.286: Search panel — real-time filtering of every other panel.
@@ -3936,12 +4129,20 @@ static bool SearchKeepsChild(const SRow &child)
 static void SearchUpdateRowMatches(SRow &Row, bool MatchAll)
 {
         Row.m_SearchMatch = MatchAll || SearchMatchName(Row.pName);
+        const bool Shader = ShaderRows::IsMaster(Row);
+        if(Shader && !Row.m_SearchMatch)
+                Row.m_SearchMatch = SearchMatchName("Shaders");
         Row.m_SearchChildMatch = false;
         for(int c = 0; Row.pChildren && c < Row.childCount; ++c)
         {
                 SRow &Child = Row.pChildren[c];
-                SearchUpdateRowMatches(Child, MatchAll);
-                if(!MatchAll && (Child.m_SearchMatch || Child.m_SearchChildMatch))
+                SearchUpdateRowMatches(Child, MatchAll || (Shader && Row.m_SearchMatch));
+                if(Shader && Child.type == ERowType::Dropdown)
+                {
+                        for(int i = 0; i < Child.optionCount && !Child.m_SearchMatch; ++i)
+                                Child.m_SearchMatch = SearchMatchName(Child.pOptions[i]);
+                }
+                if(!MatchAll && (!Shader || Child.visible) && (Child.m_SearchMatch || Child.m_SearchChildMatch))
                         Row.m_SearchChildMatch = true;
         }
 }
@@ -5631,10 +5832,32 @@ static constexpr float CHECK_W = 22.0f; // v1.56.61: enlarged from 18 for better
 static constexpr float ARROW_W = 18.0f;
 static constexpr float DROPDOWN_W = 120.0f;
 static constexpr float DROPDOWN_H = 24.0f;
+static int EffectiveDropdownStyle()
+{
+        return g_Config.m_KxUiSettingsOn ? std::clamp(g_Config.m_KxUiDropdownStyle, 0, 8) : 1;
+}
+
+static CScreenRect DropdownFieldRect(const CScreenRect &Rect)
+{
+        const float Width = std::min(DROPDOWN_W, std::max(0.0f, Rect.Width() - 4.0f));
+        return CScreenRect(Rect.m_BottomRight.x - Width - 2.0f,
+                Rect.m_TopLeft.y + (Rect.Height() - DROPDOWN_H) * 0.5f, Width, DROPDOWN_H);
+}
+
 static constexpr float SLIDER_TRACK_H = 6.0f;
 static constexpr float SLIDER_THUMB_W = 18.0f;
 static constexpr float SLIDER_THUMB_H = 10.0f;
 static constexpr float SUB_LIST_INDENT = 22.0f;
+static int EffectiveExpandableStyle()
+{
+        return g_Config.m_KxUiSettingsOn ? std::clamp(g_Config.m_KxUiExpandableStyle, 0, 9) : 1;
+}
+
+static float ExpandableChildIndent()
+{
+        return EffectiveExpandableStyle() == 0 ? SUB_LIST_INDENT : 0.0f;
+}
+
 // v6.17: container group geometry — top/bottom padding between the white
 // outline and the group label / the last wrapped row, the LEFT offset of the
 // wrapped rows (small — NOT the 22px expandable-child indent) and the RIGHT
@@ -5674,6 +5897,54 @@ static bool IsVisualExpandableName(const char *pName, const SPanel *pPanel = nul
                 str_comp(pName, "Tunnel") == 0 || // v6.17: Pathfinder — restored visual expandable
                 str_comp(pName, "Send Command (Beta)") == 0 || // v6.17: Dummy Manager — command tool
                 str_comp(pName, ".map Exploit") == 0; // v6.18: Functions -> Exploits
+}
+
+static bool ExpandableChildVisible(const SRow &Row, int Index)
+{
+        if(!TasRowChildrenVisible(Row, Index) || !SearchKeepsChild(Row.pChildren[Index]))
+                return false;
+        const char *pName = Row.pName;
+        if(str_comp(pName, "Fake Aim") == 0)
+                return FakeAimChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Auto Triple Fly") == 0)
+                return TripleFlyChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "AimBot") == 0)
+                return AimBotChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "TriggerBot") == 0)
+                return TriggerBotChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Dummies") == 0)
+                return DummiesChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "ESP") == 0 || str_comp(pName, "Hitboxes") == 0)
+                return EspChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Helpers") == 0)
+                return HelpersChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "IRC") == 0)
+                return IrcChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Spoofer") == 0)
+                return SpooferChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Spoof Spectate") == 0)
+                return SpoofSpectateChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Avoid Freeze") == 0)
+                return AfChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Trajectory") == 0)
+                return TrajectoryChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Line Rendering") == 0)
+                return LineRenderingChildVisible(Row.pChildren, Row.childCount, Index);
+        if(IsRainbowVisualRow(pName))
+                return VisualRainbowChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Smart Dummy Switch") == 0)
+                return BindsChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Smart Copy Moves") == 0)
+                return SmartCopyChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "Admin Alarm") == 0)
+                return AdminAlarmChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "BalanceBot") == 0)
+                return BalanceBotChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "AledBot") == 0)
+                return AledBotChildVisible(Row.pChildren, Row.childCount, Index);
+        if(str_comp(pName, "ArrayAgent") == 0)
+                return ArrayAgentChildVisible(Row.pChildren, Row.childCount, Index);
+        return true;
 }
 
 static float RowHeight(ERowType t)
@@ -6703,19 +6974,6 @@ void CClickGui::DrawText(float x, float y, float size, const char *pText, ColorR
         TextRender()->TextEx(&cursor, pText, -1);
 }
 
-std::vector<std::string> CClickGui::WrapDropdownOption(const char *pText)
-{
-        std::vector<std::string> vLines;
-        KxWrapText(pText, DROPDOWN_W - 16.0f, vLines);
-        return vLines;
-}
-
-float CClickGui::DropdownOptionHeight(const char *pText)
-{
-        const std::vector<std::string> vLines = WrapDropdownOption(pText);
-        return std::max(DROPDOWN_H, 6.0f + (float)vLines.size() * 17.0f);
-}
-
 // v1.56.60: UpdateAnimations — advance per-row (m_AnimExpand) and
 // per-panel (m_aPanelCollapseAnim) progress values toward their targets using
 // frame-rate-independent exponential approach. Easing is applied at draw-time
@@ -7537,7 +7795,7 @@ void CClickGui::UpdateCodeExecRows()
                         // and dropdown traversal heights read it while the cached
                         // Yoga layout keeps the height from the rebuild pass.
                         Row.m_LabelLines = KxLabelLineCount(pBuf,
-                                PANEL_WIDTH - BODY_PADDING * 2.0f - SUB_LIST_INDENT - 8.0f);
+                                PANEL_WIDTH - BODY_PADDING * 2.0f - ExpandableChildIndent() - 8.0f);
                         g_vGitHubChildren.push_back(Row);
                 };
                 auto AddButton = [&](char *pBuf) {
@@ -8116,7 +8374,7 @@ void CClickGui::UpdateTasRows()
 			// and dropdown traversal heights read it while the cached
 			// Yoga layout keeps the height from the rebuild pass.
 			Row.m_LabelLines = KxLabelLineCount(pBuf,
-				PANEL_WIDTH - BODY_PADDING * 2.0f - SUB_LIST_INDENT - 8.0f);
+				PANEL_WIDTH - BODY_PADDING * 2.0f - ExpandableChildIndent() - 8.0f);
 			g_vGitHubTasChildren.push_back(Row);
 		};
 		auto AddButton = [&](char *pBuf) {
@@ -8565,6 +8823,26 @@ void CClickGui::UpdateFunRows()
 	for(SRow &Row : g_FunctionsRows)
 		if(Row.m_pConfig)
 			Sync(Sync, Row);
+	// The layout signature includes the indices of visible children, even when
+	// switching between palettes with the same number of rows.
+	for(SRow &Row : g_VisualsRows)
+	{
+		if(!ShaderRows::IsMaster(Row))
+			continue;
+		Sync(Sync, Row);
+		if(!ShaderRows::UpdateVisibility(Row))
+			continue;
+		if(g_SearchQuery[0])
+			SearchUpdateRowMatches(Row, false);
+		// A console bind may change modes while a picker or drag is active.
+		if(m_ColorPopupOpen && m_pColorRow && !static_cast<SRow *>(m_pColorRow)->visible)
+			CloseColorPopup();
+		if(m_DragSliderPanel >= 0 && m_DragSliderRow >= 0 && m_DragSliderChild >= 0 &&
+			&g_Panels[m_DragSliderPanel].pRows[m_DragSliderRow] == &Row && !Row.pChildren[m_DragSliderChild].visible)
+		{
+			m_DragSliderPanel = m_DragSliderRow = m_DragSliderChild = -1;
+		}
+	}
 	g_BonkBotChildren[1].visible = g_Config.m_KxBonkHook != 0;
 	for(bool Bonk : {false, true})
 	{
@@ -8651,6 +8929,10 @@ void CClickGui::UpdateSortableDrag()
 
 void CClickGui::OnInit()
 {
+	char aClickGuiBind[64];
+	if(!GameClient()->m_Binds.GetKeySegment("toggle cl_clickgui 1 0", aClickGuiBind, sizeof(aClickGuiBind)))
+		GameClient()->m_Binds.AddBindSegment("rshift", "toggle cl_clickgui 1 0");
+
 	InitFunRows();
 	for(SRow &Row : g_FunctionsRows)
 	{
@@ -8668,14 +8950,15 @@ void CClickGui::OnInit()
         // Preload the ClickGUI during the client loading stage so the first
         // open does not hitch:
         //  - Dummy Manager row tables (lazily built otherwise)
-        //  - blur framebuffers (two full-resolution FBOs; expensive with blur on)
+        //  - legacy blur framebuffers on backends without screen effects
         //  - EXE SHA-256 (reads the whole executable once)
         //  - Yoga layout caches for all panels (the 93 yoga::Node allocations)
         InitDummyManagerRows();
         KxInitializeTestRows();
         KxCaptureStartupGraphics();
         UpdateDummyManagerRows();
-        EnsureBlurFbos();
+        if(!Graphics()->HasScreenEffectSupport())
+                EnsureBlurFbos();
         KxComputeExeHash();
         // v6.4: ArrayInfo logo icon (drawn inline in the info bar).
         m_ArrayInfoLogo = Graphics()->LoadTexture("kinetix_icon.png", IStorage::TYPE_ALL);
@@ -8775,20 +9058,8 @@ void CClickGui::EnsureBlurFbos()
 	m_BlurFbScreenHeight = ScreenH;
 }
 
-// v1.56.298: BG Blur — a true separable gaussian blur, the standard two-pass
-// algorithm. The screen (the game behind the GUI) is captured once, then blurred
-// with a 1D gaussian kernel: first horizontally, then vertically. Consecutive
-// texel pairs are fetched with a single bilinear tap (offset i + w1/(w0+w1),
-// combined weight w0+w1), which halves the draw count while keeping the kernel
-// exact. Unlike the old sparse 2D tap cloud this kernel is sampled densely (one
-// texel per step), so there is no undersampling -> no "worm" ghosting, and the
-// radius maps continuously to sigma (no level switches, strictly monotonic).
 void CClickGui::RenderBlurBackground(float Fade)
 {
-	EnsureBlurFbos();
-	if(!m_SceneFB.IsValid() || !m_BlurFbTmp.IsValid())
-		return;
-
 	// v1.56.289: the blur strength follows the ClickGUI open/close animation
 	// (m_AnimProgress is already the eased value, i.e. an ease-out curve), so
 	// the backdrop smoothly unblurs on close and blurs in on open instead of
@@ -8796,6 +9067,16 @@ void CClickGui::RenderBlurBackground(float Fade)
 	const float Radius = std::clamp((float)g_Config.m_KxUiBgBlurRadius, 0.0f, 100.0f) * std::clamp(Fade, 0.0f, 1.0f);
 	if(Radius <= 0.05f)
 		return; // no blur requested: leave the screen untouched
+	if(Graphics()->HasScreenEffectSupport())
+	{
+		GameClient()->m_Shaders.RenderMenuBlur(Radius);
+		return;
+	}
+
+	// Older GL contexts can have framebuffer blits but no full-screen shader support.
+	EnsureBlurFbos();
+	if(!m_SceneFB.IsValid() || !m_BlurFbTmp.IsValid())
+		return;
 
 	// save the current projection (restored below for the panel rendering)
 	const CScreenRect OldScreen = Graphics()->GetScreen();
@@ -10584,6 +10865,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 child.valueIdx = g_Config.m_KxUiTheme;
                                         else if(str_comp(child.pName, "Toggle Style") == 0)
                                                 child.valueIdx = g_Config.m_KxUiToggleStyle;
+                                        else if(str_comp(child.pName, "Dropdown Style") == 0)
+                                                child.valueIdx = g_Config.m_KxUiDropdownStyle;
+                                        else if(str_comp(child.pName, "Expandable Style") == 0)
+                                                child.valueIdx = g_Config.m_KxUiExpandableStyle;
                                         else if(str_comp(child.pName, "Force Main Color") == 0)
                                                 child.on = g_Config.m_KxUiForceMainColor != 0;
                                         // v6.16: Main/Panel Color are Color rows bound to the
@@ -11864,7 +12149,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 SRow *pTarget = (m_DragSliderChild >= 0 && row.pChildren) ? &row.pChildren[m_DragSliderChild] : &row;
                 SRow *pZoneRow = nullptr; // Custom container owning the zone layout
                 int ZoneChild = -1;
-                float ContainerIndent = 0.0f;
+                const float ContainerIndent = (row.type == ERowType::Expandable && m_DragSliderChild >= 0 ? ExpandableChildIndent() : 0.0f) +
+                        (RowInContainerGroup(panel.pRows, m_DragSliderRow) ? CONT_INNER_INDENT + CONT_PAD_R : 0.0f);
                 if(row.type == ERowType::Custom && m_DragSliderChild >= 0)
                 {
                         pZoneRow = &row;
@@ -11874,24 +12160,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 {
                         pZoneRow = pTarget;
                         ZoneChild = m_DragSliderSubChild;
-                        ContainerIndent = SUB_LIST_INDENT;
                         pTarget = &pTarget->pChildren[m_DragSliderSubChild];
                 }
-                // v6.17: sliders inside a container group sit on narrower rows:
-                // a member row is indented + right-inset, its child rows nest one
-                // level deeper (same track formula as the render).
-                else if(m_DragSliderChild >= 0)
-                        ContainerIndent = RowInContainerGroup(panel.pRows, m_DragSliderRow)
-                                ? CONT_INNER_INDENT + SUB_LIST_INDENT + CONT_PAD_R
-                                : SUB_LIST_INDENT;
-                else if(m_DragSliderChild < 0 && RowInContainerGroup(panel.pRows, m_DragSliderRow))
-                        ContainerIndent = CONT_INNER_INDENT + CONT_PAD_R;
                 if((pTarget->type == ERowType::Slider || pTarget->type == ERowType::RangeSlider) && pTarget->max > pTarget->min)
                 {
                         // Track width MUST match RenderPanel: the px→value scale is
-                        // derived from it. Child sliders are indented by
-                        // SUB_LIST_INDENT; a Custom-zone slider's track spans its
-                        // zone (recomputed from the same indices as the hit-test).
+                        // derived from it. Child sliders use the active group's
+                        // indent; Custom sliders use their own zone width.
                         float ZoneW = PANEL_WIDTH - BODY_PADDING * 2 - ContainerIndent;
                         if(pZoneRow)
                         {
@@ -14622,10 +14897,9 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                         }
                         if(pTarget->type == ERowType::Dropdown || pTarget->type == ERowType::ToggleDropdown)
                         {
-                                // Click on the dropdown box (right side) → open popup.
-                                const float ddX = rx + rw - DROPDOWN_W - 2.0f;
-                                const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
-                                if(PointInRect(mousePos, ddX, ddY, DROPDOWN_W, DROPDOWN_H))
+                                const CScreenRect Field = DropdownFieldRect(CScreenRect(rx, ry, rw, rh));
+                                const bool FullRow = EffectiveDropdownStyle() == 8 && pTarget->type == ERowType::Dropdown;
+                                if(FullRow || PointInRect(mousePos, Field.m_TopLeft.x, Field.m_TopLeft.y, Field.Width(), Field.Height()))
                                 {
                                         m_DropdownOpen = true;
                                         m_DropdownPanel = i;
@@ -14658,10 +14932,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         m_ColorSliderIdx = 0;
                                         // The hex field mirrors the current color when not edited.
                                         m_ColorHexEditing = false;
-                                        str_format(m_aColorHexBuf, sizeof(m_aColorHexBuf), "%08x",
-                                                KxColorRowGet(*pTarget).Pack(true));
-                                        m_ColorHexLen = 8;
-                                        m_ColorHexCursor = 8;
+                                        m_ColorHexLen = KxColorRowHex(*pTarget, m_aColorHexBuf, sizeof(m_aColorHexBuf));
+                                        m_ColorHexCursor = m_ColorHexLen;
                                         return;
                                 }
                                 return;
@@ -15322,6 +15594,59 @@ void *CClickGui::GetEditingInputRowPtr()
         return &row;
 }
 
+// All dropdowns share their wrapping, screen bounds and option hitboxes.
+struct SDropdownPopup
+{
+	struct SOption
+	{
+		vec2 m_Pos;
+		float m_Height;
+		std::vector<std::string> m_vLines;
+	};
+
+	vec2 m_Pos;
+	float m_ColumnWidth;
+	float m_Width;
+	float m_Height = 4.0f;
+	std::vector<SOption> m_vOptions;
+
+	SDropdownPopup(const SRow &Row, float X, float Y, float ScreenW, float ScreenH)
+	{
+		const int Count = Row.pOptions ? std::max(0, Row.optionCount) : 0;
+		const int Columns = std::clamp(Row.m_DropdownColumns, 1, std::max(1, Count));
+		m_ColumnWidth = Columns > 1 ? 144.0f : DROPDOWN_W;
+		if(Columns > 1)
+			for(int i = 0; i < Count; ++i)
+				m_ColumnWidth = std::max(m_ColumnWidth, std::min(240.0f, 20.0f + str_length(Row.pOptions[i]) * 8.0f));
+		m_ColumnWidth = std::min(m_ColumnWidth, std::max(1.0f, (ScreenW - 4.0f) / Columns));
+		m_Width = m_ColumnWidth * Columns;
+		m_vOptions.resize(Count);
+		int Index = 0;
+		for(int Column = 0; Column < Columns; ++Column)
+		{
+			float ItemY = 2.0f;
+			const int Rows = Count / Columns + (Column < Count % Columns);
+			for(int i = 0; i < Rows; ++i, ++Index)
+			{
+				auto &Option = m_vOptions[Index];
+				Option.m_Pos = vec2(m_ColumnWidth * Column, ItemY);
+				KxWrapText(Row.pOptions[Index], m_ColumnWidth - 16.0f, Option.m_vLines);
+				Option.m_Height = std::max(DROPDOWN_H, 6.0f + (float)Option.m_vLines.size() * 17.0f);
+				ItemY += Option.m_Height + 2.0f;
+			}
+			m_Height = std::max(m_Height, ItemY + 2.0f);
+		}
+		const float Below = Y + DROPDOWN_H + 2.0f;
+		m_Pos.x = std::clamp(X, 2.0f, std::max(2.0f, ScreenW - m_Width - 2.0f));
+		m_Pos.y = Below + m_Height + 2.0f <= ScreenH ? Below : std::max(2.0f, Y - m_Height - 2.0f);
+	}
+
+	vec2 Item(int Index) const
+	{
+		return m_Pos + m_vOptions[Index].m_Pos;
+	}
+};
+
 bool CClickGui::HandleDropdownClick(vec2 mousePos)
 {
 	// Find the dropdown box position (same as where we render it).
@@ -15371,27 +15696,29 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                 }
                                 pTargetRow = &row.pChildren[m_DropdownChild];
                         }
-                        const float ddX = bodyX + ZoneX + ZoneW - DROPDOWN_W - 2.0f - PfDropdownRightInset(panel, r);
-                        const float ddY = cursorY + (rh - DROPDOWN_H) * 0.5f;
-                        // Popup is a vertical list below the dropdown box.
+                        const CScreenRect Field = DropdownFieldRect(CScreenRect(bodyX + ZoneX, cursorY, ZoneW - PfDropdownRightInset(panel, r), rh));
                         SRow &target = *pTargetRow;
-                        const float popupW = DROPDOWN_W;
-                        const float popY = ddY + DROPDOWN_H + 2.0f;
-                        // Match the inner padding in RenderList for Pathfinder's selectors.
-                        float itemY = popY + (panel.pRows == g_PathfinderRows ? 2.0f : 0.0f);
+                        const SDropdownPopup Popup(target, Field.m_TopLeft.x, Field.m_TopLeft.y, VScreenWidth(), VScreenHeight());
                         for(int o = 0; o < target.optionCount; ++o)
                         {
-                                const float itemH = DropdownOptionHeight(target.pOptions[o]);
-                                        if(PointInRect(mousePos, ddX, itemY, popupW, itemH))
+                                const auto &Option = Popup.m_vOptions[o];
+                                const vec2 Item = Popup.Item(o);
+                                        if(PointInRect(mousePos, Item.x, Item.y, Popup.m_ColumnWidth, Option.m_Height))
                                         {
                                                 target.valueIdx = o;
-                                                if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Avoid Freeze") == 0)
+                                                if(target.m_pConfig)
+							ApplyRowConfig(target);
+                                                else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Avoid Freeze") == 0)
                                                         g_Config.m_KxAfMode = o;
                                                 // v6.18: ClickGUI Theme preset (0 = Custom).
                                                 else if(str_comp(target.pName, "ClickGUI Theme") == 0)
                                                         g_Config.m_KxUiTheme = o;
                                         else if(str_comp(target.pName, "Toggle Style") == 0)
                                                 g_Config.m_KxUiToggleStyle = o;
+                                        else if(str_comp(target.pName, "Dropdown Style") == 0)
+                                                g_Config.m_KxUiDropdownStyle = o;
+                                        else if(str_comp(target.pName, "Expandable Style") == 0)
+                                                g_Config.m_KxUiExpandableStyle = o;
                                         // v6.18: TAS output format selector.
                                         else if(str_comp(target.pName, "Format") == 0 && str_comp(panel.pTitle, "TAS") == 0)
                                                 g_Config.m_KxTasFormat = o;
@@ -15489,17 +15816,17 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                         m_DropdownOpen = false;
                                         return true;
                                 }
-                                itemY += itemH + 2.0f;
                         }
                         return false;
                 }
                 cursorY += rh + ROW_GAP + RowContainerBottomPad(panel.pRows, r); // v6.17: group bottom pad
-                if(row.type == ERowType::Expandable && row.expanded && row.pChildren)
+                if(row.type == ERowType::Expandable && row.pChildren && row.m_AnimExpand > 0.0f)
                 {
+                        const float ChildrenStart = cursorY;
                         for(int c = 0; c < row.childCount; ++c)
                         {
                                 SRow &child = row.pChildren[c];
-                                if(!TasRowChildrenVisible(row, c))
+                                if(!SearchKeepsChild(child) || !TasRowChildrenVisible(row, c))
                                         continue;
                                 if(str_comp(row.pName, "Fake Aim") == 0 && !FakeAimChildVisible(row.pChildren, row.childCount, c))
                                         continue;
@@ -15531,7 +15858,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         // one level deeper + right inset (mirrors
                                         // HitTestRow / the Yoga margins).
                                         const bool DDContMember = RowInContainerGroup(panel.pRows, r);
-                                        const float cInd = SUB_LIST_INDENT + (DDContMember ? CONT_INNER_INDENT : 0.0f);
+                                        const float cInd = ExpandableChildIndent() + (DDContMember ? CONT_INNER_INDENT : 0.0f);
                                         const float crw = rw - cInd - (DDContMember ? CONT_PAD_R : 0.0f);
                                         // v6.17: dropdown inside a Custom row nested in
                                         // this expandable — anchor to the zone rect and
@@ -15554,14 +15881,14 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 }
                                                 pTargetRow = &child.pChildren[m_DropdownSubChild];
                                         }
-                                        const float ddX = bodyX + cInd + ZoneX + ZoneW - DROPDOWN_W - 2.0f;
-                                        const float ddY = cursorY + (crh - DROPDOWN_H) * 0.5f;
+                                        const CScreenRect Field = DropdownFieldRect(CScreenRect(bodyX + cInd + ZoneX, cursorY, ZoneW, crh));
                                         SRow &target = *pTargetRow;
-                                        float itemY = ddY + DROPDOWN_H + 2.0f;
+                                        const SDropdownPopup Popup(target, Field.m_TopLeft.x, Field.m_TopLeft.y, VScreenWidth(), VScreenHeight());
                                         for(int o = 0; o < target.optionCount; ++o)
                                         {
-                                                const float itemH = DropdownOptionHeight(target.pOptions[o]);
-                                                if(PointInRect(mousePos, ddX, itemY, DROPDOWN_W, itemH))
+                                                const auto &Option = Popup.m_vOptions[o];
+                                                const vec2 Item = Popup.Item(o);
+                                                if(PointInRect(mousePos, Item.x, Item.y, Popup.m_ColumnWidth, Option.m_Height))
                                                 {
                                                         target.valueIdx = o;
 							if(target.m_pConfig)
@@ -15575,6 +15902,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                                 g_Config.m_KxUiTheme = o;
                                                         else if(str_comp(target.pName, "Toggle Style") == 0)
                                                                 g_Config.m_KxUiToggleStyle = o;
+                                                        else if(str_comp(target.pName, "Dropdown Style") == 0)
+                                                                g_Config.m_KxUiDropdownStyle = o;
+                                                        else if(str_comp(target.pName, "Expandable Style") == 0)
+                                                                g_Config.m_KxUiExpandableStyle = o;
                                                         else if(str_comp(target.pName, "Aim mode") == 0)
                                                                 g_Config.m_KxDummyCopyAimMode = o;
                                                         else if(str_comp(target.pName, "Dummy mode") == 0)
@@ -15927,12 +16258,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         m_DropdownOpen = false;
                                                         return true;
                                                 }
-                                                itemY += itemH + 2.0f;
                                         }
                                         return false;
                                 }
                                 cursorY += crh + ROW_GAP;
                         }
+                        cursorY -= (cursorY - ChildrenStart) * (1.0f - row.m_AnimExpand);
                 }
         }
         return false;
@@ -16016,9 +16347,9 @@ void CClickGui::RenderColorPopup(float alpha)
 	DrawRoundedRect(px, py, CP_POP_W, CP_POP_H, 4.0f,
 		IGraphics::CORNER_ALL, ColorRGBA(0xff0d0d18, true).WithAlpha(pa));
 
-	ColorRGBA rgb = KxColorRowGet(row);
-	ColorHSVA hsv = color_cast<ColorHSVA>(rgb);
-	ColorHSLA hsl = color_cast<ColorHSLA>(rgb);
+	const ColorRGBA rgb = KxColorRowGet(row);
+	const ColorHSLA hsl = row.m_PackedHsl && row.pColorValue ? ColorHSLA(*row.pColorValue) : color_cast<ColorHSLA>(rgb);
+	const ColorHSVA hsv = color_cast<ColorHSVA>(hsl);
 
 	// ---- SV square: white->hue horizontally, transparent->black vertically ----
 	{
@@ -16098,7 +16429,7 @@ void CClickGui::RenderColorPopup(float alpha)
 	}
 	aVal[3] = round_to_int(rgb.a * 255.0f);
 	const float rx0 = aSlider[0][0] - 24.0f;
-	for(int i = 0; i < 4; i++)
+	for(int i = 0; i < (row.m_PackedHsl ? 3 : 4); i++)
 	{
 		const float tx = aSlider[i][0], ty = aSlider[i][1], tw = aSlider[i][2], th = aSlider[i][3];
 		const bool AlphaRow = (i == 3);
@@ -16136,7 +16467,6 @@ void CClickGui::RenderColorPopup(float alpha)
 		}
 		else
 		{
-			const ColorHSLA h = color_cast<ColorHSLA>(rgb);
 			if(i == 0)
 			{
 				LCol = color_cast<ColorRGBA>(ColorHSLA(0.0f, 1.0f, 0.5f, 1.0f));
@@ -16144,13 +16474,13 @@ void CClickGui::RenderColorPopup(float alpha)
 			}
 			else if(i == 1)
 			{
-				LCol = color_cast<ColorRGBA>(ColorHSLA(h.h, 0.0f, h.l, 1.0f));
-				RCol = color_cast<ColorRGBA>(ColorHSLA(h.h, 1.0f, h.l, 1.0f));
+				LCol = color_cast<ColorRGBA>(ColorHSLA(hsl.h, 0.0f, hsl.l, 1.0f));
+				RCol = color_cast<ColorRGBA>(ColorHSLA(hsl.h, 1.0f, hsl.l, 1.0f));
 			}
 			else
 			{
-				LCol = color_cast<ColorRGBA>(ColorHSLA(h.h, h.s, 0.0f, 1.0f));
-				RCol = color_cast<ColorRGBA>(ColorHSLA(h.h, h.s, 1.0f, 1.0f));
+				LCol = color_cast<ColorRGBA>(ColorHSLA(hsl.h, hsl.s, 0.0f, 1.0f));
+				RCol = color_cast<ColorRGBA>(ColorHSLA(hsl.h, hsl.s, 1.0f, 1.0f));
 			}
 		}
 		const float Pct = aVal[i] / 255.0f;
@@ -16233,7 +16563,7 @@ void CClickGui::RenderColorPopup(float alpha)
 			ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(pa * (m_ColorHexEditing ? 0.9f : 0.5f)));
 		const char *pShown = m_ColorHexEditing ? m_aColorHexBuf : ([&]() {
 			static char aBuf[16];
-			str_format(aBuf, sizeof(aBuf), "%08x", KxColorRowGet(row).Pack(true));
+			KxColorRowHex(row, aBuf, sizeof(aBuf));
 			return aBuf;
 		})();
 		const vec2 TextPos(tx + 6.0f, ty + (th - 14.0f) * 0.5f);
@@ -16312,8 +16642,7 @@ bool CClickGui::HandleColorPopupClick(vec2 mousePos)
 		if(!m_ColorHexEditing)
 		{
 			m_ColorHexEditing = true;
-			str_format(m_aColorHexBuf, sizeof(m_aColorHexBuf), "%08x", KxColorRowGet(row).Pack(true));
-			m_ColorHexLen = 8;
+			m_ColorHexLen = KxColorRowHex(row, m_aColorHexBuf, sizeof(m_aColorHexBuf));
 			m_ColorHexCursor = m_ColorHexLen;
 			Input()->StartTextInput();
 		}
@@ -16349,8 +16678,8 @@ void CClickGui::UpdateColorPopupDrag()
 	KxColorPopupRects(m_ColorPopupX, m_ColorPopupY, aSv, aHue, aSlider, aHex, aMode);
 
 	ColorRGBA rgb = KxColorRowGet(row);
-	ColorHSVA hsv = color_cast<ColorHSVA>(rgb);
-	ColorHSLA hsl = color_cast<ColorHSLA>(rgb);
+	ColorHSLA hsl = row.m_PackedHsl && row.pColorValue ? ColorHSLA(*row.pColorValue) : color_cast<ColorHSLA>(rgb);
+	ColorHSVA hsv = color_cast<ColorHSVA>(hsl);
 	const unsigned OldA = round_to_int(rgb.a * 255.0f);
 
 	if(m_ColorDragMode == 1) // SV square
@@ -16402,13 +16731,16 @@ void CClickGui::UpdateColorPopupDrag()
 		if(m_ColorDragMode != 3)
 			rgb = color_cast<ColorRGBA>(hsv);
 	}
-	KxColorRowSet(row, rgb);
+	// Preserve the chosen hue on white or gray (e.g. the default bloom tint).
+	if(row.m_PackedHsl && row.pColorValue && (m_ColorDragMode != 3 || row.ColorMode != 1))
+		*row.pColorValue = (m_ColorDragMode == 3 && row.ColorMode == 2 ? hsl : color_cast<ColorHSLA>(hsv)).Pack(false);
+	else
+		KxColorRowSet(row, rgb);
 	// Keep the hex field mirroring the color while it is not edited.
 	if(!m_ColorHexEditing)
 	{
-		str_format(m_aColorHexBuf, sizeof(m_aColorHexBuf), "%08x", KxColorRowGet(row).Pack(true));
-		m_ColorHexLen = 8;
-		m_ColorHexCursor = 8;
+		m_ColorHexLen = KxColorRowHex(row, m_aColorHexBuf, sizeof(m_aColorHexBuf));
+		m_ColorHexCursor = m_ColorHexLen;
 	}
 }
 void CClickGui::RenderDropdownPopup(float alpha)
@@ -16418,35 +16750,36 @@ void CClickGui::RenderDropdownPopup(float alpha)
         const float animT = std::clamp(m_DropdownAnim, 0.0f, 1.0f);
         const float openT = 1.0f - (1.0f - animT) * (1.0f - animT) * (1.0f - animT);
         auto RenderList = [&](SRow &target, float ddX, float ddY) {
-                const float popY = ddY + DROPDOWN_H + 2.0f;
-                float popupH = 4.0f;
-                for(int o = 0; o < target.optionCount; ++o)
-                        popupH += DropdownOptionHeight(target.pOptions[o]) + 2.0f;
-                const float bgH = popupH * openT;
-                DrawRoundedRect(ddX + 4.0f, popY + 4.0f, DROPDOWN_W, bgH, 4.0f,
+                const SDropdownPopup Popup(target, ddX, ddY, VScreenWidth(), VScreenHeight());
+                const float popY = Popup.m_Pos.y;
+                const float popX = Popup.m_Pos.x;
+                const float popW = Popup.m_Width;
+                const float itemW = Popup.m_ColumnWidth;
+                const float bgH = Popup.m_Height * openT;
+                DrawRoundedRect(popX + 4.0f, popY + 4.0f, popW, bgH, 4.0f,
                         IGraphics::CORNER_ALL,
                         ColorRGBA(0xff000000, true).WithAlpha(alpha * 0.15f * openT));
-                DrawRoundedRect(ddX - 1.0f, popY - 1.0f, DROPDOWN_W + 2.0f, bgH + 2.0f, 4.0f,
+                DrawRoundedRect(popX - 1.0f, popY - 1.0f, popW + 2.0f, bgH + 2.0f, 4.0f,
                         IGraphics::CORNER_ALL,
                         ColorRGBA(COL_INPUT_BORDER, true).WithAlpha(alpha * openT));
-                DrawRoundedRect(ddX, popY, DROPDOWN_W, bgH, 4.0f,
+                DrawRoundedRect(popX, popY, popW, bgH, 4.0f,
                         IGraphics::CORNER_ALL,
                         ColorRGBA(0xff0d0d18, true).WithAlpha(alpha * openT));
-                float itemY = popY + 2.0f;
                 for(int o = 0; o < target.optionCount; ++o)
                 {
-                        const float itemH = DropdownOptionHeight(target.pOptions[o]);
+                        const auto &Option = Popup.m_vOptions[o];
+                        const vec2 Item = Popup.Item(o);
+                        ddX = Item.x;
+                        const float itemY = Item.y;
+                        const float itemH = Option.m_Height;
                         const float reveal = (popY + bgH - itemY) / itemH;
                         if(reveal <= 0.0f)
-                        {
-                                itemY += itemH + 2.0f;
                                 continue;
-                        }
                         const float ia = std::clamp(reveal, 0.0f, 1.0f) * openT;
-                        const bool hovered = PointInRect(m_MousePos, ddX, itemY, DROPDOWN_W, itemH);
+                        const bool hovered = PointInRect(m_MousePos, ddX, itemY, itemW, itemH);
                         if(hovered)
                         {
-                                DrawRoundedRect(ddX + 2.0f, itemY, DROPDOWN_W - 4.0f, itemH, 3.0f,
+                                DrawRoundedRect(ddX + 2.0f, itemY, itemW - 4.0f, itemH, 3.0f,
                                         IGraphics::CORNER_ALL,
                                         KxColorWithAlpha(m_AccentColorRGBA, alpha * 0.4f * ia * m_MainOpacity));
                         }
@@ -16459,12 +16792,11 @@ void CClickGui::RenderDropdownPopup(float alpha)
                         const ColorRGBA optCol = (o == target.valueIdx)
                                 ? KxColorWithAlpha(m_AccentColorRGBA, alpha * ia * m_MainOpacity)
                                 : ColorRGBA(0xffd8d8e8, true).WithAlpha(alpha * ia);
-                        const std::vector<std::string> vLines = WrapDropdownOption(target.pOptions[o]);
-                        ClipEnableVirtual(ddX + 8.0f, itemY + 2.0f, DROPDOWN_W - 16.0f, itemH - 4.0f);
+                        const auto &vLines = Option.m_vLines;
+                        ClipEnableVirtual(ddX + 8.0f, itemY + 2.0f, itemW - 16.0f, itemH - 4.0f);
                         for(size_t Line = 0; Line < vLines.size(); ++Line)
                                 DrawText(ddX + 10.0f, itemY + 2.0f + (float)Line * 17.0f, 16.0f, vLines[Line].c_str(), optCol);
                         Graphics()->ClipDisable();
-                        itemY += itemH + 2.0f;
                 }
         };
         // Locate the dropdown box position (mirror HandleDropdownClick traversal).
@@ -16509,18 +16841,18 @@ if(!SearchKeepsRow(row))
                                         }
                                 }
                         }
-                        const float ddX = bodyX + ZoneX + ZoneW - DROPDOWN_W - 2.0f - PfDropdownRightInset(panel, r);
-                        const float ddY = cursorY + (rh - DROPDOWN_H) * 0.5f;
-                        RenderList(row.type == ERowType::Custom && m_DropdownChild >= 0 ? row.pChildren[m_DropdownChild] : row, ddX, ddY);
+                        const CScreenRect Field = DropdownFieldRect(CScreenRect(bodyX + ZoneX, cursorY, ZoneW - PfDropdownRightInset(panel, r), rh));
+                        RenderList(row.type == ERowType::Custom && m_DropdownChild >= 0 ? row.pChildren[m_DropdownChild] : row, Field.m_TopLeft.x, Field.m_TopLeft.y);
                         return;
                 }
                 cursorY += rh + ROW_GAP + RowContainerBottomPad(panel.pRows, r); // v6.17: group bottom pad
-                if(row.type == ERowType::Expandable && row.expanded && row.pChildren)
+                if(row.type == ERowType::Expandable && row.pChildren && row.m_AnimExpand > 0.0f)
                 {
+                        const float ChildrenStart = cursorY;
                         for(int c = 0; c < row.childCount; ++c)
                         {
                                 SRow &child = row.pChildren[c];
-                                if(!TasRowChildrenVisible(row, c))
+                                if(!SearchKeepsChild(child) || !TasRowChildrenVisible(row, c))
                                         continue;
                                 if(str_comp(row.pName, "Fake Aim") == 0 && !FakeAimChildVisible(row.pChildren, row.childCount, c))
                                         continue;
@@ -16551,7 +16883,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         // v6.17: member-child indent + right inset
                                         // (mirrors HitTestRow / the Yoga margins).
                                         const bool DDContMember = RowInContainerGroup(panel.pRows, r);
-                                        const float cInd = SUB_LIST_INDENT + (DDContMember ? CONT_INNER_INDENT : 0.0f);
+                                        const float cInd = ExpandableChildIndent() + (DDContMember ? CONT_INNER_INDENT : 0.0f);
                                         const float crw = rw - cInd - (DDContMember ? CONT_PAD_R : 0.0f);
                                         // v6.17: dropdown inside a Custom row — anchor
                                         // to the zone rect (mirrors HandleDropdownClick).
@@ -16573,13 +16905,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 }
                                                 pTargetRow = &child.pChildren[m_DropdownSubChild];
                                         }
-                                        const float ddX = bodyX + cInd + ZoneX + ZoneW - DROPDOWN_W - 2.0f;
-                                        const float ddY = cursorY + (crh - DROPDOWN_H) * 0.5f;
-                                        RenderList(*pTargetRow, ddX, ddY);
+                                        const CScreenRect Field = DropdownFieldRect(CScreenRect(bodyX + cInd + ZoneX, cursorY, ZoneW, crh));
+                                        RenderList(*pTargetRow, Field.m_TopLeft.x, Field.m_TopLeft.y);
                                         return;
                                 }
                                 cursorY += crh + ROW_GAP;
                         }
+                        cursorY -= (cursorY - ChildrenStart) * (1.0f - row.m_AnimExpand);
                 }
         }
 }
@@ -16828,7 +17160,9 @@ void CClickGui::HandleTextInput(const IInput::CEvent &Event)
         {
                 if(Event.m_Flags & IInput::FLAG_TEXT)
                 {
-                        for(const char *p = Event.m_aText; *p && m_ColorHexLen < (int)sizeof(m_aColorHexBuf) - 1; ++p)
+                        SRow *pColorRow = static_cast<SRow *>(m_pColorRow);
+                        const int MaxDigits = pColorRow && pColorRow->m_PackedHsl ? 6 : (int)sizeof(m_aColorHexBuf) - 1;
+                        for(const char *p = Event.m_aText; *p && m_ColorHexLen < MaxDigits; ++p)
                         {
                                 if(KxHexDigit(*p) == 16)
                                         continue; // hex field accepts hex digits only
@@ -16840,7 +17174,6 @@ void CClickGui::HandleTextInput(const IInput::CEvent &Event)
                         }
                         m_aColorHexBuf[m_ColorHexLen] = 0;
                         // Live-apply: 8 digits = AARRGGBB, 6 digits = RRGGBB (alpha kept).
-                        SRow *pColorRow = (SRow *)m_pColorRow;
                         if(pColorRow)
                         {
                                 unsigned v = KxParseHexArgb(m_aColorHexBuf);
@@ -17277,7 +17610,7 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
 			const float ChildrenStart = cursorY;
 			// Children keep their full layout positions while the block is cropped.
 			// Defer the hit until its total height, and thus the clip, is known.
-			const float ChildIndent = SUB_LIST_INDENT + (ContMember ? CONT_INNER_INDENT : 0.0f);
+			const float ChildIndent = ExpandableChildIndent() + (ContMember ? CONT_INNER_INDENT : 0.0f);
 			const float ChildW = rw - ChildIndent - (ContMember ? CONT_PAD_R : 0.0f);
 			int HitChild = -1;
 			float HitY = 0.0f, HitH = 0.0f;
@@ -17770,6 +18103,340 @@ void CClickGui::RenderToolTip(float alpha)
                         ColorRGBA(1.0f, 1.0f, 1.0f, alpha * TextOp));
 }
 
+void CClickGui::DrawDropdownRow(const void *pRow, const CScreenRect &Rect, float LabelOffset, float FontSize, ColorRGBA TextColor, float Alpha)
+{
+        const SRow &Row = *static_cast<const SRow *>(pRow);
+        const SKxPanelColors Colors(m_PanelBgRGBA);
+        const int Style = EffectiveDropdownStyle();
+        const CScreenRect Field = DropdownFieldRect(Rect);
+        if(Field.Width() <= 0.0f)
+                return;
+
+        bool Open = false;
+        if(m_DropdownOpen && m_DropdownPanel >= 0 && m_DropdownPanel < NUM_PANELS &&
+                m_DropdownRow >= 0 && m_DropdownRow < g_Panels[m_DropdownPanel].rowCount)
+        {
+                const SRow *pOpen = &g_Panels[m_DropdownPanel].pRows[m_DropdownRow];
+                if(m_DropdownChild >= 0)
+                        pOpen = pOpen->pChildren && m_DropdownChild < pOpen->childCount ? &pOpen->pChildren[m_DropdownChild] : nullptr;
+                if(pOpen && m_DropdownSubChild >= 0)
+                        pOpen = pOpen->pChildren && m_DropdownSubChild < pOpen->childCount ? &pOpen->pChildren[m_DropdownSubChild] : nullptr;
+                Open = pOpen == &Row;
+        }
+        const bool Hovered = !m_DropdownOpen && PointInRect(m_MousePos, Rect.m_TopLeft.x, Rect.m_TopLeft.y, Rect.Width(), Rect.Height());
+        const ColorRGBA Accent = KxColorWithAlpha(m_AccentColorRGBA, Alpha * m_MainOpacity);
+        const ColorRGBA Edge = Open ? Accent : Colors.Control(0xff414355, 0.70f).WithAlpha(Alpha * (Hovered ? 1.0f : 0.75f));
+        const ColorRGBA Arrow = Open || Hovered ? Accent : Colors.Text(COL_EXPAND_ARROW, true).WithAlpha(Alpha);
+        const char *pValue = Row.pOptions && Row.valueIdx >= 0 && Row.valueIdx < Row.optionCount ? Row.pOptions[Row.valueIdx] : "";
+
+        // Keep text inside its own space without replacing the enclosing body/child clip.
+        auto FittedText = [&](float X, float Width, const char *pText, float Size, bool RightAligned = false) {
+                if(Width <= 0.0f)
+                        return;
+                float TextWidth = TextRender()->TextWidth(Size, pText);
+                if(TextWidth > Width)
+                {
+                        Size = std::max(11.0f, Size * Width / TextWidth);
+                        TextWidth = TextRender()->TextWidth(Size, pText);
+                }
+                CTextCursor Cursor;
+                Cursor.SetPosition(vec2(X + (RightAligned ? std::max(0.0f, Width - TextWidth) : 0.0f),
+                        Rect.m_TopLeft.y + (Rect.Height() - Size) * 0.5f));
+                Cursor.m_FontSize = Size;
+                Cursor.m_LineWidth = Width;
+                Cursor.m_MaxLines = 1;
+                Cursor.m_Flags = TEXTFLAG_RENDER | TEXTFLAG_DISALLOW_NEWLINE | TEXTFLAG_ELLIPSIS_AT_END;
+                TextRender()->TextColor(TextColor);
+                TextRender()->TextEx(&Cursor, pText);
+        };
+
+        const float LabelX = Rect.m_TopLeft.x + (Style == 8 ? std::max(6.0f, LabelOffset) : LabelOffset);
+        const float LabelWidth = Field.m_TopLeft.x - LabelX - 6.0f;
+        float X = Field.m_TopLeft.x, Y = Field.m_TopLeft.y;
+        float Width = Field.Width();
+        const float Height = Field.Height();
+        const float CenterY = Y + Height * 0.5f;
+
+        if(Style == 0)
+        {
+                DrawRoundedRect(X, Y, Width, Height, 2.0f, IGraphics::CORNER_ALL,
+                        Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(Alpha));
+                FittedText(LabelX, LabelWidth, Row.pName, FontSize);
+                FittedText(X + 4.0f, Width - 8.0f, pValue, 17.0f);
+                return;
+        }
+
+        IGraphics::CLineItem aLines[8];
+        int NumLines = 0;
+        auto Line = [&](float X0, float Y0, float X1, float Y1) {
+                aLines[NumLines++] = IGraphics::CLineItem(X0, Y0, X1, Y1);
+        };
+        auto Outline = [&](float Radius) {
+                DrawRoundedOutline(X + 0.5f, Y + 0.5f, Width - 1.0f, Height - 1.0f, Radius, Edge, true, true);
+        };
+        float ValueX = X + 8.0f;
+        float ValueWidth = Width - 32.0f;
+        bool RightAligned = false;
+        switch(Style)
+        {
+        case 1: // Outline
+                DrawRoundedRect(X, Y, Width, Height, 4.0f, IGraphics::CORNER_ALL, Colors.Hover(Alpha * 0.02f));
+                Outline(3.5f);
+                break;
+        case 2: // Underline
+                Line(X, Y + Height - 1.0f, X + Width, Y + Height - 1.0f);
+                ValueX = X + 3.0f;
+                ValueWidth = Width - 27.0f;
+                break;
+        case 3: // Text
+                ValueX = X + 2.0f;
+                ValueWidth = Width - 26.0f;
+                RightAligned = true;
+                break;
+        case 4: // Capsule
+        {
+                const float CapsuleWidth = std::min(Width, TextRender()->TextWidth(17.0f, pValue) + 40.0f);
+                X += Width - CapsuleWidth;
+                Width = CapsuleWidth;
+                DrawRoundedRect(X, Y, Width, Height, Height * 0.5f, IGraphics::CORNER_ALL,
+                        Accent.WithMultipliedAlpha(Open ? 0.11f : 0.055f));
+                Outline((Height - 1.0f) * 0.5f);
+                ValueX = X + 11.0f;
+                ValueWidth = Width - 35.0f;
+                break;
+        }
+        case 5: // Arrow Button
+                DrawRoundedRect(X + Width - Height, Y, Height, Height, 5.0f, IGraphics::CORNER_ALL,
+                        Accent.WithMultipliedAlpha(Open ? 0.13f : 0.04f));
+                DrawRoundedOutline(X + Width - Height + 0.5f, Y + 0.5f, Height - 1.0f, Height - 1.0f, 4.5f, Edge, true, true);
+                ValueX = X + 2.0f;
+                ValueWidth = Width - 35.0f;
+                RightAligned = true;
+                break;
+        case 6: // Split
+                DrawRoundedRect(X, Y, Width, Height, 4.0f, IGraphics::CORNER_ALL,
+                        Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(Alpha * 0.30f));
+                Outline(3.5f);
+                Line(X + Width - 25.0f, Y + 5.0f, X + Width - 25.0f, Y + Height - 5.0f);
+                ValueX = X + 7.0f;
+                ValueWidth = Width - 38.0f;
+                break;
+        case 7: // Corners
+                for(int Side = 0; Side < 2; ++Side)
+                {
+                        const float CornerX = Side ? X + Width - 0.5f : X + 0.5f;
+                        const float Arm = Side ? -5.0f : 5.0f;
+                        Line(CornerX + Arm, Y + 0.5f, CornerX, Y + 0.5f);
+                        Line(CornerX, Y + 0.5f, CornerX, Y + 5.0f);
+                        Line(CornerX, Y + Height - 5.0f, CornerX, Y + Height - 0.5f);
+                        Line(CornerX, Y + Height - 0.5f, CornerX + Arm, Y + Height - 0.5f);
+                }
+                break;
+        case 8: // Full Row
+                if(Open)
+                        DrawRoundedRect(Rect.m_TopLeft.x - 2.0f, Rect.m_TopLeft.y, Rect.Width() + 4.0f, Rect.Height(),
+                                4.0f, IGraphics::CORNER_ALL, Accent.WithMultipliedAlpha(0.025f));
+                DrawRoundedOutline(Rect.m_TopLeft.x - 1.5f, Rect.m_TopLeft.y + 0.5f, Rect.Width() + 3.0f, Rect.Height() - 1.0f,
+                        3.5f, Open || Hovered ? Edge : Edge.WithMultipliedAlpha(0.45f), true, true);
+                ValueX = X + 2.0f;
+                ValueWidth = Width - 29.0f;
+                RightAligned = true;
+                break;
+        }
+
+        const float ArrowX = X + Width - 12.0f;
+        const float Direction = Open ? -1.0f : 1.0f;
+        const IGraphics::CLineItem aArrow[] = {
+                IGraphics::CLineItem(ArrowX - 3.5f, CenterY - Direction * 1.75f, ArrowX, CenterY + Direction * 1.75f),
+                IGraphics::CLineItem(ArrowX, CenterY + Direction * 1.75f, ArrowX + 3.5f, CenterY - Direction * 1.75f),
+        };
+        Graphics()->TextureClear();
+        Graphics()->LinesBegin();
+        if(NumLines > 0)
+        {
+                Graphics()->SetColor(Edge);
+                Graphics()->LinesDraw(aLines, NumLines);
+        }
+        Graphics()->SetColor(Arrow);
+        Graphics()->LinesDraw(aArrow, 2);
+        Graphics()->LinesEnd();
+        FittedText(LabelX, LabelWidth, Row.pName, FontSize);
+        FittedText(ValueX, ValueWidth, pValue, 17.0f, RightAligned);
+}
+
+void CClickGui::DrawExpandableGroup(const CScreenRect &Header, float ChildrenHeight, float Alpha)
+{
+        const int Style = EffectiveExpandableStyle();
+        if(Style == 0 || ChildrenHeight <= 0.5f || Header.Width() <= 0.0f)
+                return;
+
+        const SKxPanelColors Colors(m_PanelBgRGBA);
+        const ColorRGBA Accent = KxColorWithAlpha(m_AccentColorRGBA, Alpha * m_MainOpacity);
+        const ColorRGBA Base = Colors.Control(0xff414355, 0.70f);
+        const ColorRGBA Edge(mix(Base.r, Accent.r, 0.25f), mix(Base.g, Accent.g, 0.25f), mix(Base.b, Accent.b, 0.25f), Alpha * m_PanelOpacity);
+        const ColorRGBA Subtle = Colors.Control(COL_INPUT_BORDER, 0.78f).WithAlpha(Alpha * m_PanelOpacity);
+        const float X = Header.m_TopLeft.x, Y = Header.m_TopLeft.y;
+        const float Width = Header.Width(), Height = Header.Height() + ChildrenHeight;
+        const float ChildrenY = Header.m_BottomRight.y;
+        const float Bottom = Y + Height;
+        IGraphics::CLineItem aLines[8];
+        int NumLines = 0;
+        auto Line = [&](float X0, float Y0, float X1, float Y1) {
+                aLines[NumLines++] = IGraphics::CLineItem(X0, Y0, X1, Y1);
+        };
+        ColorRGBA LineColor = Edge;
+        switch(Style)
+        {
+        case 1: // Minimal
+        case 3: // Header Outline
+                LineColor = Subtle;
+                Line(X, Bottom, X + Width, Bottom);
+                break;
+        case 2: // Card
+                DrawRoundedRect(X - 2.0f, Y, Width + 4.0f, Height, 5.0f, IGraphics::CORNER_ALL,
+                        Accent.WithMultipliedAlpha(0.02f * m_PanelOpacity));
+                DrawRoundedOutline(X - 1.5f, Y + 0.5f, Width + 3.0f, Height - 1.0f, 4.5f, Edge, true, true);
+                Line(X, ChildrenY + 1.0f, X + Width, ChildrenY + 1.0f);
+                break;
+        case 4: // Left Accent
+                DrawRoundedRect(X - 4.0f, Y + 2.0f, 2.0f, Height - 4.0f, 1.0f, IGraphics::CORNER_ALL, Accent);
+                break;
+        case 5: // Section
+        case 9: // Colored Header
+                Line(X, Bottom, X + Width, Bottom);
+                break;
+        case 6: // Tab
+                DrawRoundedRect(X - 2.0f, ChildrenY, Width + 4.0f, ChildrenHeight, 3.0f, IGraphics::CORNER_B,
+                        Accent.WithMultipliedAlpha(0.025f * m_PanelOpacity));
+                Line(X, ChildrenY, X + Width, ChildrenY);
+                Line(X, Bottom, X + Width, Bottom);
+                break;
+        case 7: // Brackets
+                for(int Side = 0; Side < 2; ++Side)
+                {
+                        const float CornerX = Side ? X + Width + 2.0f : X - 2.0f;
+                        const float Arm = Side ? -7.0f : 7.0f;
+                        Line(CornerX + Arm, Y, CornerX, Y);
+                        Line(CornerX, Y, CornerX, Y + 7.0f);
+                        Line(CornerX, Bottom - 7.0f, CornerX, Bottom);
+                        Line(CornerX, Bottom, CornerX + Arm, Bottom);
+                }
+                break;
+        case 8: // Soft Background
+                DrawRoundedRect(X - 2.0f, Y, Width + 4.0f, Height, 6.0f, IGraphics::CORNER_ALL,
+                        Accent.WithMultipliedAlpha(0.045f * m_PanelOpacity));
+                LineColor = Subtle;
+                Line(X, ChildrenY + 1.0f, X + Width, ChildrenY + 1.0f);
+                break;
+        }
+        if(NumLines > 0)
+        {
+                Graphics()->TextureClear();
+                Graphics()->LinesBegin();
+                Graphics()->SetColor(LineColor);
+                Graphics()->LinesDraw(aLines, NumLines);
+                Graphics()->LinesEnd();
+        }
+}
+
+void CClickGui::DrawExpandableHeader(const void *pRow, const CScreenRect &Rect, float LabelOffset, ColorRGBA TextColor, float Alpha)
+{
+        const SRow &Row = *static_cast<const SRow *>(pRow);
+        const SKxPanelColors Colors(m_PanelBgRGBA);
+        const int Style = EffectiveExpandableStyle();
+        const float X = Rect.m_TopLeft.x, Y = Rect.m_TopLeft.y, Width = Rect.Width();
+        const float LabelX = X + LabelOffset;
+        if(Style == 0)
+        {
+                DrawText(LabelX, Y + 5.0f, 18.0f, Row.pName, TextColor);
+                const char *pArrow = Row.expanded ? "\xe2\x96\xbc" : "\xe2\x96\xb6";
+                DrawText(X + Width - ARROW_W - 2.0f, Y + 5.0f, 14.0f, pArrow,
+                        Colors.Text(Row.expanded ? 0xffb8b8e8 : COL_EXPAND_ARROW, !Row.expanded).WithAlpha(Alpha));
+                return;
+        }
+
+        const float Open = std::clamp(Row.m_AnimExpand, 0.0f, 1.0f);
+        const bool Hovered = !m_DropdownOpen && PointInRect(m_MousePos, X, Y, Width, Rect.Height());
+        const ColorRGBA Accent = KxColorWithAlpha(m_AccentColorRGBA, Alpha * m_MainOpacity);
+        const ColorRGBA Base = Colors.Control(0xff414355, 0.70f);
+        const ColorRGBA Edge(mix(Base.r, Accent.r, 0.25f), mix(Base.g, Accent.g, 0.25f), mix(Base.b, Accent.b, 0.25f), Alpha * Open * m_PanelOpacity);
+        const float LabelWidth = std::max(0.0f, Width - LabelOffset - ARROW_W - 10.0f);
+        float FontSize = 18.0f;
+        float TextWidth = TextRender()->TextWidth(FontSize, Row.pName);
+        if(TextWidth > LabelWidth && TextWidth > 0.0f)
+        {
+                FontSize = std::max(11.0f, FontSize * LabelWidth / TextWidth);
+                TextWidth = TextRender()->TextWidth(FontSize, Row.pName);
+        }
+        const float TitleWidth = std::min(TextWidth, LabelWidth);
+        if(Open > 0.0f)
+        {
+                switch(Style)
+                {
+                case 3: // Header Outline
+                        DrawRoundedRect(X - 2.0f, Y, Width + 4.0f, Rect.Height(), 4.0f, IGraphics::CORNER_ALL,
+                                Accent.WithMultipliedAlpha(0.025f * Open));
+                        DrawRoundedOutline(X - 1.5f, Y + 0.5f, Width + 3.0f, Rect.Height() - 1.0f, 3.5f, Edge, true, true);
+                        break;
+                case 4: // Left Accent
+                        DrawRoundedRect(X - 1.0f, Y, Width + 2.0f, Rect.Height(), 3.0f, IGraphics::CORNER_ALL,
+                                Accent.WithMultipliedAlpha(0.075f * Open));
+                        break;
+                case 6: // Tab
+                        DrawRoundedRect(X - 2.0f, Y, std::min(Width - ARROW_W - 4.0f, LabelOffset + TitleWidth + 16.0f), Rect.Height(),
+                                5.0f, IGraphics::CORNER_T, Accent.WithMultipliedAlpha(0.12f * Open));
+                        break;
+                case 9: // Colored Header
+                        DrawRoundedRect(X - 2.0f, Y, Width + 4.0f, Rect.Height(), 4.0f, IGraphics::CORNER_ALL,
+                                Accent.WithMultipliedAlpha(0.24f * Open));
+                        break;
+                }
+        }
+        if(Style == 1 || Style == 5 || Style == 7)
+        {
+                const float Tint = 0.4f * Open * m_MainOpacity;
+                TextColor = ColorRGBA(mix(TextColor.r, Accent.r, Tint), mix(TextColor.g, Accent.g, Tint), mix(TextColor.b, Accent.b, Tint), TextColor.a);
+        }
+        if(LabelWidth > 0.0f)
+        {
+                CTextCursor Cursor;
+                Cursor.SetPosition(vec2(LabelX, Y + (Rect.Height() - FontSize) * 0.5f));
+                Cursor.m_FontSize = FontSize;
+                Cursor.m_LineWidth = LabelWidth;
+                Cursor.m_MaxLines = 1;
+                Cursor.m_Flags = TEXTFLAG_RENDER | TEXTFLAG_DISALLOW_NEWLINE | TEXTFLAG_ELLIPSIS_AT_END;
+                TextRender()->TextColor(TextColor);
+                TextRender()->TextEx(&Cursor, Row.pName);
+        }
+
+        const float ArrowX = X + Width - 12.0f, CenterY = Y + Rect.Height() * 0.5f;
+        const ColorRGBA Arrow = Open > 0.0f || Hovered ? Accent : Colors.Text(COL_EXPAND_ARROW, true).WithAlpha(Alpha);
+        IGraphics::CLineItem aLines[3];
+        int NumLines = 0;
+        if(Style == 5 && LabelX + TitleWidth + 12.0f < ArrowX - 15.0f)
+                aLines[NumLines++] = IGraphics::CLineItem(LabelX + TitleWidth + 12.0f, CenterY, ArrowX - 15.0f, CenterY);
+        if(Style == 7)
+        {
+                aLines[NumLines++] = IGraphics::CLineItem(ArrowX - 4.0f, CenterY, ArrowX + 4.0f, CenterY);
+                if(Open < 1.0f)
+                        aLines[NumLines++] = IGraphics::CLineItem(ArrowX, CenterY - 4.0f * (1.0f - Open), ArrowX, CenterY + 4.0f * (1.0f - Open));
+        }
+        else
+        {
+                const float Angle = Open * 3.14159265f;
+                const float Cos = std::cos(Angle), Sin = std::sin(Angle);
+                auto Point = [&](float DX, float DY) { return vec2(ArrowX + DX * Cos - DY * Sin, CenterY + DX * Sin + DY * Cos); };
+                const vec2 A = Point(-3.5f, -1.75f), B = Point(0.0f, 1.75f), C = Point(3.5f, -1.75f);
+                aLines[NumLines++] = IGraphics::CLineItem(A.x, A.y, B.x, B.y);
+                aLines[NumLines++] = IGraphics::CLineItem(B.x, B.y, C.x, C.y);
+        }
+        Graphics()->TextureClear();
+        Graphics()->LinesBegin();
+        Graphics()->SetColor(Arrow);
+        Graphics()->LinesDraw(aLines, NumLines);
+        Graphics()->LinesEnd();
+}
+
 // ============================================================================
 // CClickGui — RenderPanel (Yoga layout + IGraphics draw)
 // ============================================================================
@@ -17778,6 +18445,7 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
         const SPanel &panel = g_Panels[panelIdx];
         const SKxPanelColors Colors(m_PanelBgRGBA);
         const int ToggleStyle = g_Config.m_KxUiSettingsOn ? std::clamp(g_Config.m_KxUiToggleStyle, 0, 3) : 0;
+        const int ExpandableStyle = EffectiveExpandableStyle();
         const float ToggleLabelOffset = ToggleStyle == 3 ? CHECK_W * 2.0f + 4.0f : CHECK_W + 4.0f;
         auto DrawToggleControl = [&](float x, float y, float progress, float a, const char *pContent = nullptr) {
                 progress = std::clamp(progress, 0.0f, 1.0f);
@@ -17874,7 +18542,9 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
 
         // Build the layout signature: hash of (row index, child included?) bits.
         // Children are included when m_AnimExpand > 0 (covers expanded + animating).
-        unsigned sig = 0;
+        // A search can match every row and still remove container margins.
+        unsigned sig = ContainerGroupsActive() ? 1u : 0u;
+        sig = sig * 31u + (unsigned)ExpandableStyle;
         for(int r = 0; r < panel.rowCount; ++r)
         {
                 const SRow &row = panel.pRows[r];
@@ -17935,7 +18605,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 // (GitHub Scripts/TASes descriptions etc.).
                                 if(row.pChildren[c].type == ERowType::Label)
                                         sig = sig * 31u + (unsigned)KxLabelLineCount(row.pChildren[c].pName,
-                                                PANEL_WIDTH - BODY_PADDING * 2.0f - SUB_LIST_INDENT - 8.0f);
+                                                PANEL_WIDTH - BODY_PADDING * 2.0f - ExpandableChildIndent() - 8.0f);
                         }
                 }
         }
@@ -17971,12 +18641,12 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 YGNodeRef n = YGNodeNew();
                                 if(row.type == ERowType::Label)
                                 {
-                                        const float LabelW = PANEL_WIDTH - BODY_PADDING * 2.0f - (isChild ? SUB_LIST_INDENT : 0.0f) - 8.0f;
+                                        const float LabelW = PANEL_WIDTH - BODY_PADDING * 2.0f - (isChild ? ExpandableChildIndent() : 0.0f) - 8.0f;
                                         row.m_LabelLines = KxLabelLineCount(row.pName, LabelW);
                                 }
                                 YGNodeStyleSetHeight(n, RowHeightForRow(row));
                                 if(isChild)
-                                        YGNodeStyleSetMargin(n, YGEdgeLeft, SUB_LIST_INDENT);
+                                        YGNodeStyleSetMargin(n, YGEdgeLeft, ExpandableChildIndent());
                                 YGNodeInsertChild(bodyRoot, n, (size_t)cache.rowCount);
                                 cache.aRowNodes[cache.rowCount++] = n;
                         };
@@ -18047,7 +18717,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 if(RowInContainerGroup(panel.pRows, r))
                                                 {
                                                         YGNodeRef n = cache.aRowNodes[cache.rowCount - 1];
-                                                        YGNodeStyleSetMargin(n, YGEdgeLeft, CONT_INNER_INDENT + SUB_LIST_INDENT);
+                                                        YGNodeStyleSetMargin(n, YGEdgeLeft, CONT_INNER_INDENT + ExpandableChildIndent());
                                                         YGNodeStyleSetMargin(n, YGEdgeRight, CONT_PAD_R);
                                                 }
                                         }
@@ -18112,6 +18782,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // v6.12: the TAS panel was missing here — hidden TAS rows must
                 // not contribute expand/hidden height like in the other passes.
                 if(str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r))
+                        continue;
+                if(!SearchKeepsRow(row))
                         continue;
                 if(row.type == ERowType::Expandable && row.pChildren && row.m_AnimExpand > 0.0f && row.m_AnimExpand < 1.0f)
                 {
@@ -18360,6 +19032,30 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 const float rx = bodyX + rxLocal;
                 const float ry = bodyY + ryLocal + rowYOffset + row.m_SortOffset;
                 ++rowIdx;
+
+                // Decorations share the children's actual Yoga bounds and follow
+                // the cropped block while it opens, closes, or scrolls.
+                float childBlockTop = -1.0f, childBlockBottom = -1.0f;
+                if(row.type == ERowType::Expandable && row.pChildren && row.m_AnimExpand > 0.0f)
+                {
+                        int ChildNode = rowIdx;
+                        for(int c = 0; c < row.childCount && ChildNode < rowCount; ++c)
+                        {
+                                if(!ExpandableChildVisible(row, c))
+                                        continue;
+                                const YGNodeRef Child = rowNodes[ChildNode++];
+                                const float Top = bodyY + YGNodeLayoutGetTop(Child) + rowYOffset;
+                                if(ChildNode == rowIdx + 1)
+                                        childBlockTop = Top;
+                                childBlockBottom = Top + YGNodeLayoutGetHeight(Child);
+                        }
+                        if(ChildNode > rowIdx)
+                        {
+                                const float ChildrenHeight = (childBlockBottom - ry - rh) * row.m_AnimExpand;
+                                if(ry + rh + ChildrenHeight > bodyY && ry < bodyY + visibleBodyHeight)
+                                        DrawExpandableGroup(CScreenRect(rx, ry, rw, rh), ChildrenHeight, alpha);
+                        }
+                }
 
                 // v6.17: container group rect — every drawn row inside the
                 // group extends it; a Container row opens it.
@@ -18723,23 +19419,13 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 case ERowType::Dropdown:
                                 case ERowType::ToggleDropdown:
                                 {
-                                        float tx = zx + 2.0f;
+                                        DrawDropdownRow(&Child, CScreenRect(zx, ry, zw, rh),
+                                                Child.type == ERowType::ToggleDropdown ? 1.0f + ToggleLabelOffset : 2.0f, 17.0f, cText, alpha);
                                         if(Child.type == ERowType::ToggleDropdown)
                                         {
                                                 const float cbY = ry + (rh - CHECK_W) * 0.5f;
                                                 DrawToggleControl(zx + 1.0f, cbY, Child.m_AnimToggle, alpha);
-                                                tx = zx + 1.0f + ToggleLabelOffset;
                                         }
-                                        DrawText(tx, ry + 5.0f, 17.0f, Child.pName, cText);
-                                        const float ddX = zx + zw - DROPDOWN_W - 2.0f;
-                                        const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
-                                        DrawRoundedRect(ddX, ddY, DROPDOWN_W, DROPDOWN_H, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                                        const char *pVal = (Child.optionCount > 0 && Child.valueIdx >= 0 && Child.valueIdx < Child.optionCount)
-                                                ? Child.pOptions[Child.valueIdx]
-                                                : "";
-                                        DrawText(ddX + 4.0f, ddY + 4.0f, 17.0f, pVal, cText);
                                         break;
                                 }
                                 case ERowType::Color:
@@ -18781,19 +19467,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 }
                 case ERowType::ToggleDropdown:
                 {
+                        DrawDropdownRow(&row, CScreenRect(rx, ry, rw, rh), ToggleLabelOffset, 18.0f, textCol, alpha);
                         DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
-                        DrawText(rx + ToggleLabelOffset, ry + 5.0f, 18.0f, row.pName, textCol);
-
-                        // Dropdown box on the right.
-                        const float ddX = rx + rw - DROPDOWN_W - 2.0f;
-                        const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
-                        DrawRoundedRect(ddX, ddY, DROPDOWN_W, DROPDOWN_H, 2.0f,
-                                IGraphics::CORNER_ALL,
-                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                        const char *pVal = (row.optionCount > 0 && row.valueIdx >= 0 && row.valueIdx < row.optionCount)
-                                ? row.pOptions[row.valueIdx]
-                                : "";
-                        DrawText(ddX + 4.0f, ddY + 4.0f, 17.0f, pVal, textCol);
                         break;
                 }
                 case ERowType::Slider:
@@ -18894,18 +19569,7 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 }
                 case ERowType::Dropdown:
                 {
-                        // [name] [select box] — name aligned with the checkbox
-                        // column of toggle rows (rx + 1).
-                        DrawText(rx + 1.0f, ry + 5.0f, 18.0f, row.pName, textCol);
-                        const float ddX = rx + rw - DROPDOWN_W - 2.0f;
-                        const float ddY = ry + (rh - DROPDOWN_H) * 0.5f;
-                        DrawRoundedRect(ddX, ddY, DROPDOWN_W, DROPDOWN_H, 2.0f,
-                                IGraphics::CORNER_ALL,
-                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                        const char *pVal = (row.optionCount > 0 && row.valueIdx >= 0 && row.valueIdx < row.optionCount)
-                                ? row.pOptions[row.valueIdx]
-                                : "";
-                        DrawText(ddX + 4.0f, ddY + 4.0f, 17.0f, pVal, textCol);
+                        DrawDropdownRow(&row, CScreenRect(rx, ry, rw, rh), 1.0f, 18.0f, textCol, alpha);
                         break;
                 }
                 case ERowType::Color: // v6.16: [name] [rounded swatch]
@@ -18932,22 +19596,11 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 }
                 case ERowType::Expandable:
                 {
-                        // [✕ or empty] [name] [▶ or ▼]
-                        // v6.2: visual expandables (Spawner, Visuals, ...) have no
-                        // checkbox — the row only opens/closes.
                         const bool VisualRow = IsVisualExpandableName(row.pName, &panel);
+                        DrawExpandableHeader(&row, CScreenRect(rx, ry, rw, rh), VisualRow ? 1.0f : ToggleLabelOffset,
+                                row.on ? Colors.Text(COL_ROW_TEXT_ON).WithAlpha(alpha) : textCol, alpha);
                         if(!VisualRow)
                                 DrawToggleControl(rx + 1.0f, ry + 3.0f, row.m_AnimToggle, alpha);
-                        // Visual expandables have no checkbox — their text starts
-                        // at the same column as the checkbox of toggle rows.
-                        DrawText(rx + (VisualRow ? 1.0f : ToggleLabelOffset), ry + 5.0f, 18.0f, row.pName,
-                                row.on ? Colors.Text(COL_ROW_TEXT_ON).WithAlpha(alpha) : textCol);
-                        // Arrow on the right (▶ collapsed, ▼ expanded).
-                        const char *pArrow = row.expanded ? "\xe2\x96\xbc" : "\xe2\x96\xb6";
-                        const ColorRGBA arrowCol = row.expanded
-                                ? Colors.Text(0xffb8b8e8).WithAlpha(alpha)
-                                : Colors.Text(COL_EXPAND_ARROW, true).WithAlpha(alpha);
-                        DrawText(rx + rw - ARROW_W - 2.0f, ry + 5.0f, 14.0f, pArrow, arrowCol);
                         break;
                 }
                 case ERowType::Button:
@@ -19253,36 +19906,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         const float ChildVisTop = useChildClip ? childClipY : bodyY;
                         const float ChildVisBottom = useChildClip ? (childClipY + childClipH) : (bodyY + visibleBodyHeight);
 
-                        // v1.56.118: merged children background + left stripe.
-                        float childBlockTop = -1.0f, childBlockBottom = -1.0f;
-                        int preIdx = rowIdx;
-                        for(int c = 0; c < row.childCount; ++c)
-                        {
-                                if(!TasRowChildrenVisible(row, c))
-                                        continue;
-                                if(str_comp(row.pName, "Fake Aim") == 0 && !FakeAimChildVisible(row.pChildren, row.childCount, c)) continue;
-                                if(str_comp(row.pName, "Auto Triple Fly") == 0 && !TripleFlyChildVisible(row.pChildren, row.childCount, c))
-                                        continue;
-                                if(str_comp(row.pName, "AimBot") == 0 && !AimBotChildVisible(row.pChildren, row.childCount, c)) continue;
-                                if(str_comp(row.pName, "TriggerBot") == 0 && !TriggerBotChildVisible(row.pChildren, row.childCount, c)) continue;
-                                if(str_comp(row.pName, "Dummies") == 0 && !DummiesChildVisible(row.pChildren, row.childCount, c)) continue;
-                                if(((str_comp(row.pName, "ESP") == 0 || str_comp(row.pName, "Hitboxes") == 0) && !EspChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "Helpers") == 0 && !HelpersChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "IRC") == 0 && !IrcChildVisible(row.pChildren, row.childCount, c))) continue;
-                                if(str_comp(row.pName, "Spoofer") == 0 && !SpooferChildVisible(row.pChildren, row.childCount, c) || (str_comp(row.pName, "Spoof Spectate") == 0 && !SpoofSpectateChildVisible(row.pChildren, row.childCount, c))) continue;
-                                if(str_comp(row.pName, "Avoid Freeze") == 0 && !AfChildVisible(row.pChildren, row.childCount, c)) continue;
-                                if(str_comp(row.pName, "Trajectory") == 0 && !TrajectoryChildVisible(row.pChildren, row.childCount, c)) continue;
-                                if(str_comp(row.pName, "Line Rendering") == 0 && !LineRenderingChildVisible(row.pChildren, row.childCount, c) || IsRainbowVisualRow(row.pName) && !VisualRainbowChildVisible(row.pChildren, row.childCount, c))
-                                        continue;
-                                if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "Smart Copy Moves") == 0 && !SmartCopyChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "Admin Alarm") == 0 && !AdminAlarmChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "BalanceBot") == 0 && !BalanceBotChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "AledBot") == 0 && !AledBotChildVisible(row.pChildren, row.childCount, c)) || (str_comp(row.pName, "ArrayAgent") == 0 && !ArrayAgentChildVisible(row.pChildren, row.childCount, c))) continue;
-                                if(!SearchKeepsChild(row.pChildren[c]))
-                                        continue;
-                                const YGNodeRef pn = rowNodes[preIdx];
-                                const float py2 = bodyY + YGNodeLayoutGetTop(pn) + rowYOffset;
-                                const float ph2 = YGNodeLayoutGetHeight(pn);
-                                if(childBlockTop < 0.0f) childBlockTop = py2;
-                                childBlockBottom = py2 + ph2;
-                                ++preIdx;
-                        }
-                        if(childBlockTop >= 0.0f && childBlockBottom > childBlockTop &&
+                        // Classic keeps its original indented fill and stripe.
+                        if(ExpandableStyle == 0 && childBlockBottom > childBlockTop &&
                                 childBlockBottom > ChildVisTop && childBlockTop < ChildVisBottom)
                         {
                                 // v6.17: for a member expandable the children
@@ -19476,21 +20101,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 case ERowType::Dropdown:
                                 case ERowType::ToggleDropdown:
                                 {
+                                        DrawDropdownRow(&child, CScreenRect(crx, cry, crw, crh),
+                                                child.type == ERowType::ToggleDropdown ? ToggleLabelOffset : 2.0f, 17.0f, cText, alpha);
                                         if(child.type == ERowType::ToggleDropdown)
                                                 DrawToggleControl(crx + 1.0f, cry + 3.0f, child.m_AnimToggle, alpha);
-                                        if(child.type == ERowType::ToggleDropdown)
-                                                DrawText(crx + ToggleLabelOffset, cry + 5.0f, 17.0f, child.pName, cText);
-                                        else
-                                                DrawText(crx + 2.0f, cry + 5.0f, 17.0f, child.pName, cText);
-                                        const float ddx = crx + crw - DROPDOWN_W - 2.0f;
-                                        const float ddy = cry + (crh - DROPDOWN_H) * 0.5f;
-                                        DrawRoundedRect(ddx, ddy, DROPDOWN_W, DROPDOWN_H, 2.0f,
-                                                IGraphics::CORNER_ALL,
-                                                Colors.Control(COL_INPUT_BG, 0.88f).WithAlpha(alpha));
-                                        const char *pV = (child.optionCount > 0 && child.valueIdx >= 0 && child.valueIdx < child.optionCount)
-                                                ? child.pOptions[child.valueIdx]
-                                                : "";
-                                        DrawText(ddx + 4.0f, ddy + 3.0f, 17.0f, pV, cText);
                                         break;
                                 }
                                 case ERowType::Color: // v6.16: [name] [rounded swatch] (child rows)

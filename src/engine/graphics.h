@@ -423,6 +423,8 @@ public:
 	enum EFrameBufferCreateFlags
 	{
 		FRAMEBUFFER_CREATE_FLAG_NONE = 0,
+		// Keep the shader's alpha when sampling the attachment in a regular quad.
+		FRAMEBUFFER_CREATE_FLAG_ALPHA = 1 << 0,
 	};
 
 	// Typical usage:
@@ -447,6 +449,18 @@ public:
 	virtual void CopyScreenToFrameBuffer(CFrameBufferHandle FrameBuffer) = 0;
 	virtual void FrameBufferBlit(CFrameBufferHandle SrcFrameBuffer, CFrameBufferHandle DstFrameBuffer) = 0;
 	virtual bool HasFrameBufferSupport() = 0;
+
+	// Full-viewport triangle. Framebuffer sources have their origin at the top left.
+	// Keep this block identical to the fragment uniforms in shader/screen.frag.
+	struct SScreenEffectParams
+	{
+		vec4 m_aData[5]{};
+	};
+	static_assert(sizeof(SScreenEffectParams) == 80);
+	virtual bool HasScreenEffectSupport() = 0;
+	// No source selects the procedural background shader. A missing second
+	// source aliases the first one, so every post-process sampler is valid.
+	virtual void ScreenEffect(const SScreenEffectParams &Params, CFrameBufferHandle Source = {}, CFrameBufferHandle Auxiliary = {}) = 0;
 
 	// returns true if the driver age type is supported, passing BACKEND_TYPE_AUTO for BackendType will query the values for the currently used backend
 	virtual bool GetDriverVersion(EGraphicsDriverAgeType DriverAgeType, int &Major, int &Minor, int &Patch, const char *&pName, EBackendType BackendType) = 0;
@@ -551,6 +565,8 @@ public:
 	virtual void RenderQuadContainerAsSpriteMultiple(int ContainerIndex, int QuadOffset, int DrawCount, SRenderSpriteInfo *pRenderInfo) = 0;
 
 	virtual void QuadsDrawFreeform(const CFreeformItem *pArray, int Num) = 0;
+	// Four vertices per quad in perimeter order (TL, TR, BR, BL), with explicit UVs and colors.
+	virtual void QuadsDrawVertices(const GL_SVertex *pVertices, int NumQuads) = 0;
 	virtual void QuadsText(float x, float y, float Size, const char *pText) = 0;
 
 	// sprites

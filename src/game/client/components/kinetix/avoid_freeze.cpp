@@ -465,12 +465,11 @@ std::vector<CNetObj_PlayerInput> CAvoidFreeze::Candidates(const CWorld &World, c
 	};
 	std::vector<CNetObj_PlayerInput> vResult;
 	std::vector<CScored> vScored;
-	// Both passes below score the same candidate set on the same world, so every
-	// (Direction, Hook) pair is evaluated once and reused. Recomputing it in the
-	// second pass doubled the whole ConstantLife cost of the search.
 	bool aaScored[3][2] = {};
 	int aaLife[3][2] = {};
 	const auto vGroups = CandidateGroups(Input);
+	vScored.reserve(vGroups.size() * 2);
+	vResult.reserve(vGroups.size() + 2);
 	for(int Pass = 0; Pass < 2; ++Pass)
 	{
 		for(const auto &Group : vGroups)
@@ -490,9 +489,7 @@ std::vector<CNetObj_PlayerInput> CAvoidFreeze::Candidates(const CWorld &World, c
 					Life = aaLife[Direction][Hook];
 				}
 				else
-				{
 					Life = ConstantLife(World, Candidate, m_Settings.m_CheckTicks);
-				}
 				vScored.push_back({Candidate, Life});
 			}
 			CScored Best{};
@@ -690,7 +687,13 @@ void CAvoidFreeze::OnReset()
 	m_AssistPoint.reset();
 	m_AutoAimPoint.reset();
 	m_LastEvalTick = -1;
+	m_LastEvalSlot = -1;
+	m_LastEvalClientId = -1;
 	m_LastEvalInput = {};
+	m_LastDecisionInput = {};
+	m_LastDecisionAim = vec2(0.0f, 0.0f);
+	m_LastDecisionValid = false;
+	m_LastDecisionUpdatesMouse = false;
 	m_LastInputChangeTime = 0.0;
 }
 
@@ -814,6 +817,7 @@ void CAvoidFreeze::ApplyOverride()
 	m_LastEvalInput = *pInput;
 	if(InputChanged)
 		m_LastInputChangeTime = (double)time_get() / (double)time_freq();
+	const int CurrentTick = Client()->GameTick(Slot);
 
 	ReadSettings();
 
@@ -832,15 +836,6 @@ void CAvoidFreeze::ApplyOverride()
 	m_LastClientId = LocalId;
 	m_LastSlot = Slot;
 
-	CWorld World;
-	const bool Ultra = m_Settings.m_Mode == 1;
-	World.CopyFrom(pGame->m_PredictedWorld, LocalId, pGame, m_Settings.m_PlayerPrediction || Ultra, Ultra);
-	if(!World.Valid())
-		return;
-	World.m_AvoidFreeze = m_Settings.m_AvoidFreeze;
-	World.m_AvoidTeleport = m_Settings.m_AvoidTeleport;
-	World.m_AvoidDeath = m_Settings.m_AvoidDeath;
-
 	// Reference gate: KRX decides from the predicted world but refuses to steer
 	// while the authoritative character is already frozen.
 	const CCharacter *pAuthoritative = pGame->m_GameWorld.GetCharacterById(LocalId);
@@ -855,8 +850,36 @@ void CAvoidFreeze::ApplyOverride()
 			? (pAuthoritative->m_FreezeTime > 0 || pAuthoritative->Core()->m_DeepFrozen || pAuthoritative->Core()->m_IsInFreeze)
 			: (pAuthoritative->m_FreezeTime > 0 || pGame->m_Snap.m_aCharacters[LocalId].m_Cur.m_Weapon == WEAPON_NINJA);
 		if(AuthoritativeFrozen)
+		{
+			m_LastDecisionValid = false;
 			return;
+		}
 	}
+
+	// The world copy is the expensive part of this path, so check the validated
+	// same-tick result before constructing it.
+	// SnapInput may call this method more than once while rebuilding the same
+	// game tick. Reapply the already validated result to the freshly rebuilt raw
+	// input instead of copying and simulating the world again. The raw input,
+	// slot, client and game tick all have to match before this fast path is used.
+	if(!InputChanged && m_LastEvalTick == CurrentTick && m_LastEvalSlot == Slot &&
+		m_LastEvalClientId == LocalId && m_LastDecisionValid)
+	{
+		*pInput = m_LastDecisionInput;
+		if(m_LastDecisionUpdatesMouse)
+			pGame->m_Controls.m_aMousePos[Slot] = m_LastDecisionAim;
+		return;
+	}
+
+	m_LastDecisionValid = false;
+	CWorld World;
+	const bool Ultra = m_Settings.m_Mode == 1;
+	World.CopyFrom(pGame->m_PredictedWorld, LocalId, pGame, m_Settings.m_PlayerPrediction || Ultra, Ultra);
+	if(!World.Valid())
+		return;
+	World.m_AvoidFreeze = m_Settings.m_AvoidFreeze;
+	World.m_AvoidTeleport = m_Settings.m_AvoidTeleport;
+	World.m_AvoidDeath = m_Settings.m_AvoidDeath;
 
 	// Fire is a live edge counter: the stored NSIF tail must simulate the
 	// current press, not the one it was recorded with.
@@ -875,6 +898,14 @@ void CAvoidFreeze::ApplyOverride()
 		// Silent the visible aim follows the decision (the reference behavior).
 		if(!m_Settings.m_Silent && (Decision->m_TargetX != RawTargetX || Decision->m_TargetY != RawTargetY))
 			pGame->m_Controls.m_aMousePos[Slot] = vec2((float)Decision->m_TargetX, (float)Decision->m_TargetY);
+		m_LastEvalTick = CurrentTick;
+		m_LastEvalSlot = Slot;
+		m_LastEvalClientId = LocalId;
+		m_LastDecisionInput = *Decision;
+		m_LastDecisionAim = vec2((float)Decision->m_TargetX, (float)Decision->m_TargetY);
+		m_LastDecisionValid = true;
+		m_LastDecisionUpdatesMouse = !m_Settings.m_Silent &&
+			(Decision->m_TargetX != RawTargetX || Decision->m_TargetY != RawTargetY);
 	}
 }
 

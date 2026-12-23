@@ -49,6 +49,8 @@ public:
 
         void OnInit() override;
         void OnReset() override;
+        void OnShutdown() override { DestroyBlurFbos(); }
+        void OnWindowResize() override { DestroyBlurFbos(); }
         void OnRender() override;
         bool OnInput(const IInput::CEvent &Event) override;
         bool OnCursorMove(float x, float y, IInput::ECursorType CursorType) override;
@@ -632,8 +634,12 @@ private:
         bool HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChild, int &outSubChild, float &outRowX, float &outRowY, float &outRowW, float &outRowH, bool SortVisuals = true);
 
         // Dropdown popup rendering + hit testing.
+        void DrawDropdownRow(const void *pRow, const CScreenRect &Rect, float LabelOffset, float FontSize, ColorRGBA TextColor, float Alpha);
         void RenderDropdownPopup(float alpha);
         bool HandleDropdownClick(vec2 mousePos);
+
+        void DrawExpandableHeader(const void *pRow, const CScreenRect &Rect, float LabelOffset, ColorRGBA TextColor, float Alpha);
+        void DrawExpandableGroup(const CScreenRect &Header, float ChildrenHeight, float Alpha);
 
         // v6.16: Color row picker popup (SRow lives in the .cpp anon namespace,
         // so the open row is held as void* like the tooltip/input machinery).
@@ -684,14 +690,11 @@ private:
         // suppressing the top/bottom edges for touching blocks.
         void DrawRoundedOutline(float x, float y, float w, float h, float radius, ColorRGBA color, bool DrawTop, bool DrawBottom);
         void DrawText(float x, float y, float size, const char *pText, ColorRGBA color, int align = 0);
-        std::vector<std::string> WrapDropdownOption(const char *pText);
-        float DropdownOptionHeight(const char *pText);
-
         // v1.56.284: ClickGUI-styled ToolTip near the cursor (word-wrapped,
         // rounded panel + accent border). Drawn on top of all panels.
         void RenderToolTip(float alpha);
 
-        // v1.56.298: BG Blur — m_SceneFB holds the raw screen capture (horizontal
+        // Legacy BG Blur fallback. m_SceneFB holds the raw screen capture (horizontal
         // pass source), m_BlurFbTmp receives the horizontally blurred screen
         // (vertical pass source). Two separate images are used because re-writing
         // the same frame buffer image twice in one frame is not reliably visible

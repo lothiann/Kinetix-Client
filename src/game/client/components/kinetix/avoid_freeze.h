@@ -138,7 +138,13 @@ private:
 	std::optional<vec2> m_AssistPoint;
 	std::optional<vec2> m_AutoAimPoint;
 	int m_LastEvalTick = -1;
+	int m_LastEvalSlot = -1;
+	int m_LastEvalClientId = -1;
 	CNetObj_PlayerInput m_LastEvalInput{};
+	CNetObj_PlayerInput m_LastDecisionInput{};
+	vec2 m_LastDecisionAim = vec2(0.0f, 0.0f);
+	bool m_LastDecisionValid = false;
+	bool m_LastDecisionUpdatesMouse = false;
 	double m_LastInputChangeTime = 0.0;
 	// The reference clears the stored plan when the local tee or the active
 	// slot changes: a respawn or dummy switch must not consume another tee's

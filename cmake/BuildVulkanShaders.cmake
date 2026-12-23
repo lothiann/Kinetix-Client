@@ -66,7 +66,7 @@ function(generate_shader_file FILE_ARGS1 FILE_ARGS2 FILE_NAME FILE_OUTPUT_NAME)
     COMMAND ${GLSLANG_VALIDATOR_PROGRAM} --quiet --client ${TW_VULKAN_VERSION} ${FILE_ARGS1} ${FILE_ARGS2} "${INPUT_PATH}" -o "${TMP_OUTPUT_PATH}"
     COMMAND ${SPIRV_OPTIMIZER_PROGRAM} -O "${TMP_OUTPUT_PATH}" -o "${OUTPUT_PATH}"
     COMMAND ${CMAKE_COMMAND} -E remove "${TMP_OUTPUT_PATH}"
-    DEPENDS "${INPUT_PATH}"
+    DEPENDS "${INPUT_PATH}" ${ARGN}
     COMMENT "Compiling Vulkan shader ${FILE_OUTPUT_NAME}"
     VERBATIM
   )
@@ -78,6 +78,11 @@ function(generate_shader_file FILE_ARGS1 FILE_ARGS2 FILE_NAME FILE_OUTPUT_NAME)
 endfunction()
 
 # Register all Vulkan shaders to compile
+
+# Fullscreen effects share their shader bodies with OpenGL.
+generate_shader_file("" "" "screen.vert" "screen.vert.spv" "${PROJECT_SOURCE_DIR}/data/shader/screen.vert")
+generate_shader_file("" "" "screen.frag" "screen.frag.spv" "${PROJECT_SOURCE_DIR}/data/shader/screen.frag")
+generate_shader_file("-DTW_BACKGROUND" "" "screen.frag" "screen_background.frag.spv" "${PROJECT_SOURCE_DIR}/data/shader/screen.frag")
 
 # Primitives
 generate_shader_file("" "" "prim.frag" "prim.frag.spv")

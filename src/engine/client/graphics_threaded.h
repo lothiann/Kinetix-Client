@@ -174,6 +174,7 @@ public:
 	CMD_FRAMEBUFFER_SWITCH_TARGET,
 	CMD_FRAMEBUFFER_COPY_FROM_SCREEN,
     CMD_FRAMEBUFFER_BLIT,
+		CMD_SCREEN_EFFECT,
 
 	CMD_COUNT,
 	};
@@ -597,6 +598,17 @@ public:
 		uint32_t m_WindowId;
 	};
 
+	struct SCommand_ScreenEffect : public SCommand
+	{
+		SCommand_ScreenEffect() :
+			SCommand(CMD_SCREEN_EFFECT) {}
+
+		IGraphics::SScreenEffectParams m_Params;
+		int m_Texture;
+		int m_Texture2;
+		bool m_Background;
+	};
+
 	struct SCommand_FrameBuffer_Create : public SCommand
 	{
 		SCommand_FrameBuffer_Create() :
@@ -606,6 +618,7 @@ public:
 		int m_TextureSlot; // the color attachment texture is stored in this texture slot
 		size_t m_Width;
 		size_t m_Height;
+		int m_CreateFlags;
 	};
 
 	struct SCommand_FrameBuffer_Destroy : public SCommand
@@ -785,6 +798,7 @@ public:
 	virtual bool Uses2DTextureArrays() { return false; }
 	virtual bool HasTextureArraysSupport() { return false; }
 	virtual bool HasFrameBufferSupport() { return false; }
+	virtual bool HasScreenEffectSupport() { return false; }
 	virtual const char *GetErrorString() { return nullptr; }
 
 	virtual const char *GetVendorString() = 0;
@@ -1156,6 +1170,7 @@ public:
 	void QuadsTex3DDrawTL(const CQuadItem *pArray, int Num) override;
 
 	void QuadsDrawFreeform(const CFreeformItem *pArray, int Num) override;
+	void QuadsDrawVertices(const GL_SVertex *pVertices, int NumQuads) override;
 	void QuadsText(float x, float y, float Size, const char *pText) override;
 
 	void DrawRectExt(float x, float y, float w, float h, float r, int Corners) override;
@@ -1283,6 +1298,7 @@ public:
 	void FrameBufferBegin(IGraphics::CFrameBufferHandle FrameBuffer, ColorRGBA ClearColor, bool Clear) override;
 	void FrameBufferEnd() override;
 	void CopyScreenToFrameBuffer(IGraphics::CFrameBufferHandle FrameBuffer) override;
+	void ScreenEffect(const SScreenEffectParams &Params, CFrameBufferHandle Source, CFrameBufferHandle Auxiliary) override;
     void FrameBufferBlit(IGraphics::CFrameBufferHandle SrcFrameBuffer, IGraphics::CFrameBufferHandle DstFrameBuffer) override;
 
 	int GetNumScreens() const override;
@@ -1347,6 +1363,7 @@ public:
 	bool IsTextBufferingEnabled() override { return m_GLTextBufferingEnabled; }
 	bool IsQuadContainerBufferingEnabled() override { return m_GLQuadContainerBufferingEnabled; }
 	bool HasFrameBufferSupport() override { return m_pBackend->HasFrameBufferSupport(); }
+	bool HasScreenEffectSupport() override { return HasFrameBufferSupport() && m_pBackend->HasScreenEffectSupport(); }
 	bool Uses2DTextureArrays() override { return m_GLUses2DTextureArrays; }
 	int TextureLoadFlags() override { return Uses2DTextureArrays() ? IGraphics::TEXLOAD_TO_2D_ARRAY_TEXTURE : IGraphics::TEXLOAD_TO_3D_TEXTURE; }
 	bool HasTextureArraysSupport() override { return m_GLHasTextureArraysSupport; }

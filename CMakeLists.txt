@@ -1843,6 +1843,8 @@ set(EXPECTED_DATA
   shader/primex.vert
   shader/quad.frag
   shader/quad.vert
+  shader/screen.frag
+  shader/screen.vert
   shader/spritemulti.frag
   shader/spritemulti.vert
   shader/text.frag
@@ -1859,6 +1861,8 @@ set(EXPECTED_DATA
   shader/vulkan/primex.vert
   shader/vulkan/quad.frag
   shader/vulkan/quad.vert
+  shader/vulkan/screen.frag
+  shader/vulkan/screen.vert
   shader/vulkan/spritemulti.frag
   shader/vulkan/spritemulti.vert
   shader/vulkan/text.frag
@@ -2112,6 +2116,7 @@ set(EXPECTED_DATA
   themes/winter_day.map
   themes/winter_night.map
   touch_controls.json
+  trails.png
   wordlist.txt
   # tidy-alphabetical-end
 )
@@ -2786,10 +2791,16 @@ if(CLIENT)
     components/kinetix/laser_unfreeze.cpp
     components/kinetix/fly_ride.cpp
     components/kinetix/triple_fly.cpp
+    components/kinetix/shaders.cpp
+    components/kinetix/shaders.h
     components/kinetix/socks5_proxy.cpp
     components/kinetix/socks5_proxy.h
     components/kinetix/tas.cpp
     components/kinetix/tas.h
+    components/kinetix/trails/particles.cpp
+    components/kinetix/trails/render.cpp
+    components/kinetix/trails/trails.cpp
+    components/kinetix/trails/trails.h
     components/kinetix/trajectory.cpp
     components/kinetix/trajectory.h
     components/kinetix/macro/macro_commands.cpp

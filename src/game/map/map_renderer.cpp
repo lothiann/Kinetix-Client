@@ -14,6 +14,7 @@ void CMapRenderer::Clear()
 	for(auto &pLayer : m_vpRenderLayers)
 		pLayer->Unload();
 	m_vpRenderLayers.clear();
+	m_GameGroupStart = 0;
 }
 
 void CMapRenderer::Load(ERenderType Type, CLayers *pLayers, IMapImages *pMapImages, const IEnvelopeEval *pEnvelopeEval, std::optional<FCallbackMapRendererInit> CallbackMapRendererInitOptional)
@@ -26,6 +27,10 @@ void CMapRenderer::Load(ERenderType Type, CLayers *pLayers, IMapImages *pMapImag
 	for(int GroupId = 0; GroupId < pLayers->NumGroups(); GroupId++)
 	{
 		CMapItemGroup *pGroup = pLayers->GetGroup(GroupId);
+		// Preserve design layers before the physics layer in the game group,
+		// even if that group has no entries in the background renderer.
+		if(pGroup && pGroup == pLayers->GameGroup())
+			m_GameGroupStart = m_vpRenderLayers.size();
 		std::unique_ptr<CRenderLayer> pRenderLayerGroup = std::make_unique<CRenderLayerGroup>(GroupId, pGroup);
 
 		std::optional<FCallbackLayerInit> CallbackLayerInitOptional;
@@ -151,13 +156,14 @@ void CMapRenderer::Load(ERenderType Type, CLayers *pLayers, IMapImages *pMapImag
 	}
 }
 
-void CMapRenderer::Render(const CRenderLayerParams &Params)
+void CMapRenderer::Render(const CRenderLayerParams &Params, bool FromGameGroup)
 {
 	CScreenRect ScreenRect = Graphics()->GetScreen();
 
 	bool DoRenderGroup = true;
-	for(auto &pRenderLayer : m_vpRenderLayers)
+	for(size_t i = FromGameGroup ? m_GameGroupStart : 0; i < m_vpRenderLayers.size(); ++i)
 	{
+		auto &pRenderLayer = m_vpRenderLayers[i];
 		if(pRenderLayer->IsGroup())
 			DoRenderGroup = pRenderLayer->DoRender(Params);
 

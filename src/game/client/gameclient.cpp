@@ -179,6 +179,7 @@ void CGameClient::OnConsoleInit()
                                               &m_Censor,
                                               &m_Background, // render instead of m_MapLayersBackground when g_Config.m_ClOverlayEntities == 100
                                               &m_MapLayersBackground, // first to render
+                                              &m_Trails, // Mosaic captures the map before items, hooks and tees.
                                               &m_Particles.m_RenderTrail,
                                               &m_Particles.m_RenderTrailExtra,
                                               &m_Items,
@@ -199,6 +200,7 @@ void CGameClient::OnConsoleInit()
                                               &m_Particles.m_RenderGeneral,
                                               &m_FreezeBars,
                                               &m_DamageInd,
+                                              &m_Shaders, // Post-process the complete world before the HUD.
                                               &m_Hud,
                                               &m_Spectator,
                                               &m_Emoticon,
@@ -1487,6 +1489,10 @@ void CGameClient::OnRender()
 
         UpdateSpectatorCursor();
 
+        // Prepare offscreen patterns before drawing the world. A Vulkan MSAA
+        // target cannot retain its transient samples across a pass switch.
+        m_Trails.PrepareRibbons();
+
         // Render Test measures CPU-side component work, grouped by the kind
         // of work rather than GPU execution time.
         const bool MeasureRender = m_ClickGui.RenderTestRunning();
@@ -1505,7 +1511,7 @@ void CGameClient::OnRender()
                         pCategory = "Map";
                 else if(pComponent == &m_BotNet || pComponent == &m_Tas || pComponent == &m_AimBot ||
                         pComponent == &m_AvoidFreeze || pComponent == &m_Esp || pComponent == &m_Trajectory ||
-                        pComponent == &m_KinetixLines)
+                        pComponent == &m_KinetixLines || pComponent == &m_Shaders || pComponent == &m_Trails)
                         pCategory = "Kinetix";
                 else if(pComponent == &m_Items || pComponent == &m_Players || pComponent == &m_Ghost ||
                         pComponent == &m_Particles || pComponent == &m_Particles.m_RenderTrail ||

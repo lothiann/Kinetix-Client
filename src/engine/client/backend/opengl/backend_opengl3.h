@@ -38,6 +38,16 @@ protected:
 	CGLSLPrimitiveExProgram *m_pPrimitiveExProgramRotationless;
 	CGLSLPrimitiveExProgram *m_pPrimitiveExProgramTexturedRotationless;
 	CGLSLSpriteMultipleProgram *m_pSpriteProgramMultiple;
+	struct SScreenProgram
+	{
+		CGLSLTWProgram *m_pProgram = nullptr;
+		int m_Params = -1;
+		int m_Flip = -1;
+	};
+	SScreenProgram m_BackgroundProgram;
+	SScreenProgram m_PostProgram;
+	TWGLuint m_ScreenVertexArray = 0;
+	TWGLuint m_ScreenSampler = 0;
 
 	TWGLuint m_LastProgramId;
 
@@ -72,6 +82,7 @@ protected:
 	CCommandBuffer::SColorf m_ClearColor;
 
 	void InitPrimExProgram(CGLSLPrimitiveExProgram *pProgram, class CGLSLCompiler *pCompiler, class IStorage *pStorage, bool Textured, bool Rotationless);
+	bool InitScreenProgram(SScreenProgram &Screen, CGLSLCompiler *pCompiler, IStorage *pStorage, bool Background);
 
 	bool IsNewApi() override { return true; }
 
@@ -91,6 +102,7 @@ protected:
 	void Cmd_TextTextures_Create(const CCommandBuffer::SCommand_TextTextures_Create *pCommand) override;
 	void Cmd_Clear(const CCommandBuffer::SCommand_Clear *pCommand) override;
 	void Cmd_FrameBuffer_SwitchTarget(const CCommandBuffer::SCommand_FrameBuffer_SwitchTarget *pCommand) override;
+	void Cmd_ScreenEffect(const CCommandBuffer::SCommand_ScreenEffect *pCommand) override;
 	void Cmd_Render(const CCommandBuffer::SCommand_Render *pCommand) override;
 	void Cmd_RenderTex3D(const CCommandBuffer::SCommand_RenderTex3D *pCommand) override;
 

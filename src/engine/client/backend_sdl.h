@@ -133,6 +133,7 @@ struct SBackendCapabilities
 
 	// support for rendering into frame buffers (offscreen render targets)
 	bool m_FrameBufferSupport;
+	bool m_ScreenEffectSupport = false;
 
 	int m_ContextMajor;
 	int m_ContextMinor;
@@ -284,6 +285,7 @@ public:
 	bool Uses2DTextureArrays() override { return m_Capabilities.m_2DArrayTextures; }
 	bool HasTextureArraysSupport() override { return m_Capabilities.m_2DArrayTextures || m_Capabilities.m_3DTextures; }
 	bool HasFrameBufferSupport() override { return m_Capabilities.m_FrameBufferSupport; }
+	bool HasScreenEffectSupport() override { return m_Capabilities.m_ScreenEffectSupport; }
 
 	const char *GetErrorString() override
 	{

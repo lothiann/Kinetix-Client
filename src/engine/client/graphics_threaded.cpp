@@ -340,6 +340,7 @@ IGraphics::CFrameBufferHandle CGraphics_Threaded::CreateFrameBuffer(size_t Width
 	Cmd.m_TextureSlot = ColorTexture.Id();
 	Cmd.m_Width = Width;
 	Cmd.m_Height = Height;
+	Cmd.m_CreateFlags = CreateFlags;
 	AddCmd(Cmd);
 
 	return CreateFrameBufferHandle(Index);
@@ -422,6 +423,23 @@ void CGraphics_Threaded::CopyScreenToFrameBuffer(IGraphics::CFrameBufferHandle F
 	CCommandBuffer::SCommand_FrameBuffer_CopyFromScreen Cmd;
 	Cmd.m_FrameBufferIndex = FrameBuffer.Id();
 	AddCmd(Cmd);
+}
+
+void CGraphics_Threaded::ScreenEffect(const SScreenEffectParams &Params, CFrameBufferHandle Source, CFrameBufferHandle Auxiliary)
+{
+	dbg_assert(m_Drawing == EDrawing::NONE, "ScreenEffect during drawing");
+	if(!HasScreenEffectSupport())
+		return;
+	dbg_assert(!Auxiliary.IsValid() || Source.IsValid(), "Missing primary screen effect source");
+	dbg_assert(m_CurFrameBuffer < 0 || (Source.Id() != m_CurFrameBuffer && Auxiliary.Id() != m_CurFrameBuffer), "Screen effect feedback loop");
+
+	CCommandBuffer::SCommand_ScreenEffect Cmd;
+	Cmd.m_Params = Params;
+	Cmd.m_Background = !Source.IsValid();
+	Cmd.m_Texture = GetFrameBufferTexture(Source).Id();
+	Cmd.m_Texture2 = Auxiliary.IsValid() ? GetFrameBufferTexture(Auxiliary).Id() : Cmd.m_Texture;
+	AddCmd(Cmd);
+	m_pCommandBuffer->AddRenderCalls(1);
 }
 
 void CGraphics_Threaded::FrameBufferBlit(IGraphics::CFrameBufferHandle SrcFrameBuffer, IGraphics::CFrameBufferHandle DstFrameBuffer)
@@ -1118,6 +1136,38 @@ void CGraphics_Threaded::QuadsDrawFreeform(const CFreeformItem *pArray, int Num)
 		}
 
 		AddVertices(4 * Num);
+	}
+}
+
+void CGraphics_Threaded::QuadsDrawVertices(const GL_SVertex *pVertices, int NumQuads)
+{
+	dbg_assert(m_Drawing == EDrawing::QUADS, "called Graphics()->QuadsDrawVertices without begin");
+	const bool Triangles = g_Config.m_GfxQuadAsTriangle && !m_GLUseTrianglesAsQuad;
+	const int Stride = Triangles ? 6 : 4;
+	while(NumQuads > 0)
+	{
+		if(m_NumVertices + Stride > CCommandBuffer::MAX_VERTICES)
+			FlushVertices();
+		const int Count = std::min(NumQuads, (CCommandBuffer::MAX_VERTICES - m_NumVertices) / Stride);
+		GL_SVertex *pDest = &m_aVertices[m_NumVertices];
+		if(Triangles)
+		{
+			for(int i = 0; i < Count; ++i)
+			{
+				const GL_SVertex *pQuad = &pVertices[i * 4];
+				*pDest++ = pQuad[0];
+				*pDest++ = pQuad[1];
+				*pDest++ = pQuad[2];
+				*pDest++ = pQuad[0];
+				*pDest++ = pQuad[2];
+				*pDest++ = pQuad[3];
+			}
+		}
+		else
+			mem_copy(pDest, pVertices, Count * 4 * sizeof(GL_SVertex));
+		AddVertices(Count * Stride);
+		pVertices += Count * 4;
+		NumQuads -= Count;
 	}
 }
 

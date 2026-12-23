@@ -339,6 +339,7 @@ bool CCommandProcessorFragment_OpenGL::GetPresentedImageData(uint32_t &Width, ui
 bool CCommandProcessorFragment_OpenGL::InitOpenGL(const SCommand_Init *pCommand)
 {
 	m_IsOpenGLES = pCommand->m_RequestedBackend == BACKEND_TYPE_OPENGL_ES;
+	pCommand->m_pCapabilities->m_ScreenEffectSupport = false;
 
 	*pCommand->m_pReadPresentedImageDataFunc = [this](uint32_t &Width, uint32_t &Height, CImageInfo::EImageFormat &Format, std::vector<uint8_t> &vDstData) {
 		return GetPresentedImageData(Width, Height, Format, vDstData);
@@ -1253,19 +1254,22 @@ void CCommandProcessorFragment_OpenGL::Cmd_FrameBuffer_CopyFromScreen(const CCom
 	if(FrameBuffer.m_FBO == 0 || m_CanvasWidth == 0 || m_CanvasHeight == 0)
 		return;
 
-	// remember the current draw framebuffer binding, restored after the copy.
-	// the copy reads from the current read framebuffer (the screen by default)
-	GLint aOldDraw = 0;
-	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &aOldDraw);
+	if(m_CurFrameBufferIndex >= 0)
+		return;
+	if(m_LastClipEnable)
+	{
+		glDisable(GL_SCISSOR_TEST);
+		m_LastClipEnable = false;
+	}
 
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, FrameBuffer.m_FBO);
 	// the destination rect is vertically flipped, so the captured texture has
 	// v=0 at the top of the screen (matches the Vulkan copy path)
-	glBlitFramebuffer(0, 0, (GLint)m_CanvasWidth, (GLint)m_CanvasHeight,
+	glBlitFramebuffer(m_ViewportX, m_ViewportY, m_ViewportX + (GLint)m_CanvasWidth, m_ViewportY + (GLint)m_CanvasHeight,
 		0, (GLint)FrameBuffer.m_Height, (GLint)FrameBuffer.m_Width, 0,
-		GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, aOldDraw);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 }
 
 void CCommandProcessorFragment_OpenGL::Cmd_FrameBuffer_Blit(const CCommandBuffer::SCommand_FrameBuffer_Blit *pCommand)
@@ -1351,6 +1355,9 @@ case CCommandBuffer::CMD_FRAMEBUFFER_SWITCH_TARGET:
 		break;
 	case CCommandBuffer::CMD_FRAMEBUFFER_COPY_FROM_SCREEN:
 		Cmd_FrameBuffer_CopyFromScreen(static_cast<const CCommandBuffer::SCommand_FrameBuffer_CopyFromScreen *>(pBaseCommand));
+		break;
+	case CCommandBuffer::CMD_SCREEN_EFFECT:
+		Cmd_ScreenEffect(static_cast<const CCommandBuffer::SCommand_ScreenEffect *>(pBaseCommand));
 		break;
 
 	case CCommandBuffer::CMD_CREATE_BUFFER_OBJECT: Cmd_CreateBufferObject(static_cast<const CCommandBuffer::SCommand_CreateBufferObject *>(pBaseCommand)); break;

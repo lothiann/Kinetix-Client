@@ -39,6 +39,8 @@
 #include "components/kinetix/kinetix_lines.h"
 #include "components/kinetix/kinetix.h"
 #include "components/kinetix/irc.h"
+#include "components/kinetix/shaders.h"
+#include "components/kinetix/trails/trails.h"
 #include "components/kinetix/trajectory.h" // v1.56.178: per-type trajectory prediction component
 #include "components/kinetix/tas.h"
 #include "components/broadcast.h"
@@ -179,6 +181,8 @@ public:
 	CTas m_Tas;
 	CAimBot m_AimBot;
 	CFun m_Fun;
+	CShaders m_Shaders;
+	CTrails m_Trails;
 	CAvoidFreeze m_AvoidFreeze;
 	CEsp m_Esp;
 	CTrajectory m_Trajectory; // v1.56.178: per-type trajectory prediction (Tee/Pistol/Shotgun/Grenade/Laser)
