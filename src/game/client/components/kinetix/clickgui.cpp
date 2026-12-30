@@ -166,7 +166,7 @@ struct KxGraphSeries
 
 // v1.56.176: Kinetix client version string (shown in Info panel).
 // Bumped manually per release. Matches the commit-message version scheme.
-#define KINETIX_VERSION "v7"
+#define KINETIX_VERSION "v8"
 
 struct SRow
 {
