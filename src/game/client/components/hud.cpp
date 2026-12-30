@@ -630,7 +630,14 @@ void CHud::RenderCursor()
 			CurWeapon = std::max(0, GameClient()->m_Tas.PlaygroundActiveWeapon());
 		else
 			CurWeapon = std::max(0, GameClient()->m_aClients[GameClient()->m_Snap.m_LocalClientId].m_Predicted.m_ActiveWeapon);
-		TargetPos = GameClient()->m_Controls.m_aTargetPos[GameClient()->m_Tas.IsJoined() ? 0 : g_Config.m_ClDummy];
+		const int Slot = GameClient()->m_Tas.IsJoined() ? 0 : g_Config.m_ClDummy;
+		const CControls &Controls = GameClient()->m_Controls;
+		TargetPos = Controls.m_aTargetPos[Slot];
+		// Replace just the displayed mouse offset. Keep the camera/zoom
+		// correction and the player's live mouse position intact.
+		vec2 TasCursor;
+		if(GameClient()->m_Tas.PlaybackCursorOffset(&TasCursor))
+			TargetPos += TasCursor - Controls.m_aMousePos[Slot];
         }
         else
         {

@@ -453,22 +453,36 @@ public:
 
 	// UI wiring (the ClickGUI TAS panel owns these values).
 	void SetTps(float Tps) { m_Tps = std::clamp(Tps, 1.0f, 50.0f); }
-	void SetPaused(bool Paused) { m_Paused = Paused; }
+	void SetPaused(bool Paused)
+	{
+		m_Paused = Paused;
+		if(Paused)
+			m_PgFirePresses = 0;
+	}
 	void SetMode(int Mode) { m_Mode = Mode; } // 0 = Play, 1 = Record
 	float Tps() const { return m_Tps; }
 	bool Paused() const { return m_Paused; }
 	int Mode() const { return m_Mode; }
 
-	// TAS Fake Aim (expandable in the panel, shown in Play mode only). While
-	// active it masks the RENDERED aim of the replaying tee; the physics
-	// input stays the recorded one. Persisted in the KxTasFakeAim* cvars.
-	void SetFakeAimEnabled(bool On) { g_Config.m_KxTasFakeAim = On ? 1 : 0; }
-	void SetFakeAimMode(int Mode) { g_Config.m_KxTasFakeAimMode = std::clamp(Mode, 0, 5); }
-	bool FakeAimEnabled() const { return g_Config.m_KxTasFakeAim != 0; }
-	int FakeAimMode() const { return g_Config.m_KxTasFakeAimMode; }
-	bool FakeAimActive() const { return FakeAimEnabled() && (m_Playing || m_RealPlaying); }
-	// Rendered aim offset for the current playback position; false = inactive.
-	bool FakeAimOffset(vec2 *pOffset);
+	// TAS Fake Aim has its own persisted mode IDs, distinct from Functions.
+	enum
+	{
+		FAKE_AIM_REAL = 0,
+		FAKE_AIM_SMOOTH,
+		FAKE_AIM_RANDOM,
+		FAKE_AIM_ROBOT,
+		FAKE_AIM_SPIN,
+		FAKE_AIM_LAG,
+		FAKE_AIM_CHAOS,
+	};
+	bool FakeAimActive() const
+	{
+		return (m_Playing || m_RealPlaying) && (g_Config.m_KxTasFakeAimShowForMe ||
+			(m_RealPlaying && g_Config.m_KxTasFakeAimSend) || (!g_Config.m_KxTasSilent && g_Config.m_KxTasSilentAimChannel == 1));
+	}
+	// Conn is a real connection during playback or a playground slot in the sandbox.
+	bool FakeAimOffset(int Conn, vec2 *pOffset);
+	bool PlaybackCursorOffset(vec2 *pOffset);
 	void RenderPlaygroundNamePlates();
 	// TAS release version is stored as two digits: 30 = v3.0. This is
 	// independent of the KXT binary layout version used by the parser, which
@@ -532,6 +546,7 @@ public:
 	vec2 PlaygroundSlotPos(int Slot) const;
 	vec2 PlaygroundActiveTeeRenderPos();
 	vec2 PlaygroundSlotRenderPos(int Slot);
+	void OnPlaygroundFire();
 	CNetObj_PlayerInput PlaygroundKeyboardInput();
 	int PlaygroundActiveWeapon() const;
 	// v6.18: playground-local dummy pool. These dummies are simulated CCharacter
@@ -554,8 +569,7 @@ public:
 	bool PlaygroundHudState(CCharacterCore *pCore, CNetObj_Character *pPlayer);
 	bool PlaygroundSolo() const;
 
-	// Real-world execution (Play outside the playground): the saved inputs
-	// are fed to the real player through CControls::SnapInput.
+	// Real-world execution: OnSnapInput consumes one input per connection.
 	bool IsRealPlaying() const { return m_RealPlaying; }
 	int RealPlayIdx() const { return m_RealIdx; }
 	// v6.18: real-world playback can be held in a "Preparation" state while
@@ -563,8 +577,6 @@ public:
 	bool IsPreparing() const { return m_RealPreparing; }
 	const char *PreparationWarning() const { return m_aPreparationWarning; }
 	void CancelPreparation();
-	bool ApplyTasRealInput(CNetObj_PlayerInput *pInput);
-	// v6.18: replay the second (dummy) stream onto dummy slot 1.
 	bool ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput);
 	// v6.18: feed the tab Pathfinder's recorded inputs to a staging dummy.
 	bool ApplyTasPreparationInput(int Conn, CNetObj_PlayerInput *pInput);
@@ -976,6 +988,8 @@ private:
 	int m_aPgDummyIds[MAX_DUMMIES] = {};
 	CNetObj_PlayerInput m_aPgDummyInputs[MAX_DUMMIES] = {};
 	CNetObj_PlayerInput m_PgLastKeyboardInput{};
+	int m_PgFirePresses = 0;
+	vec2 m_PgFireAim = vec2(0, 0);
 	CNetObj_PlayerInput m_aPgPendingSwitchInput[MAX_DUMMIES] = {};
 	bool m_aPgPendingSwitchInputActive[MAX_DUMMIES] = {};
 	int m_LocalId = -1;
@@ -1016,9 +1030,8 @@ private:
 	// Rewind rebasing of the global client counters (fire / weapon switch):
 	// clicks undone by a rewind stay baked into m_aInputData, so LiveInput
 	// subtracts these offsets and the fake timeline sees no ghost presses.
-	// Fire is derived from the physical held bit in LiveInput() (an absolute
-	// rebase could flip that bit and invert the bind). Weapon-switch counters
-	// are pure press counters: accumulate the real edge deltas instead.
+	// Fire uses the active tee's own baseline and pending physical presses.
+	// Weapon-switch counters accumulate the real edge deltas instead.
 	int m_FakeNextWeapon = 0;
 	int m_FakePrevWeapon = 0;
 	int m_LastLiveNextWeapon = 0;
@@ -1063,6 +1076,26 @@ private:
 	int m_aRealDummyNextWeapon[MAX_DUMMIES] = {};
 	int m_aRealDummyPrevWeapon[MAX_DUMMIES] = {};
 	int m_aRealDummyIdx[MAX_DUMMIES] = {};
+
+	struct SFakeAim
+	{
+		// One contiguous interval between recorded actions, also valid on rewind.
+		int m_Anchor = -1;
+		int m_Next = -1;
+		vec2 m_From = vec2(0, 0);
+		vec2 m_To = vec2(0, 0);
+		vec2 m_Sent = vec2(0, 0);
+	};
+	SFakeAim m_aFakeAim[MAX_DUMMIES]; // Indexed by recorded slot, after Auto Sync.
+	enum class EAimSource
+	{
+		RECORDED,
+		FAKE,
+		SENT,
+	};
+	bool PlaybackAimOffset(int Conn, EAimSource Source, vec2 *pOffset);
+	vec2 FakeAimAt(int Slot, int Idx, const CNetObj_PlayerInput &Recorded, float Fraction);
+	void ApplyFakeAim(int Conn, int Slot, int Idx, const CNetObj_PlayerInput &Previous, CNetObj_PlayerInput &Input);
 
 	bool m_FilePicked = false;
 	std::vector<STasStartLoadout> m_vFileStartLoadouts;

@@ -120,7 +120,10 @@ void CControls::ConKeyInputPfEditFire(IConsole::IResult *pResult, void *pUserDat
                 return;
         }
         BN.m_PfEditFireHeld = false;
+        const int Before = pState->m_pControls->m_aInputData[0].m_Fire;
         ConKeyInputCounter(pResult, pUserData);
+        if(!(Before & 1) && (pState->m_pControls->m_aInputData[0].m_Fire & 1))
+                pState->m_pControls->GameClient()->m_Tas.OnPlaygroundFire();
 }
 
 void CControls::ConKeyInputPfEditHook(IConsole::IResult *pResult, void *pUserData)
@@ -284,9 +287,8 @@ int CControls::SnapInput(int *pData)
         // rewrite moves the server-side view (see the dist_center incident —
         // it pinned the view around the map origin and tees vanished).
         const bool SpecActive = GameClient()->m_Snap.m_SpecInfo.m_Active;
-        // A real TAS replay owns the sent input: no live input function may
-        // rewrite it (the recorded take is applied last, but the bots must not
-        // run at all — their state and the visible crosshair stay untouched).
+        // An unassigned active connection can still reach this pipeline while
+        // other tees are replaying. Don't run live aim overrides over the take.
         const bool TasReplay = GameClient()->m_Tas.IsRealPlaying();
 
         // update player state
@@ -1207,27 +1209,8 @@ int CControls::SnapInput(int *pData)
                 //       pData modified after mem_copy for server-only fake.
         }
 
-        // TAS Fake Aim: while a take is executed the rendered aim comes from
-        // the TAS (Real/Smooth/...) instead of the live mouse. Render-only —
-        // the input sent to the server stays the recorded one.
-        if(GameClient()->m_Tas.IsRealPlaying() && GameClient()->m_Tas.FakeAimActive())
-        {
-                vec2 TasAim(0.0f, 0.0f);
-                if(GameClient()->m_Tas.FakeAimOffset(&TasAim))
-                {
-                        m_FakeAimRenderActive = true;
-                        m_FakeAimRenderOffset = TasAim;
-                }
-        }
-
-        // TAS real replay: execute the recorded take on the real player.
-        // Last among the overrides (right before mem_copy) so the recorded
-        // movement/aim/fire win over every other input source.
-        GameClient()->m_Tas.ApplyTasRealInput(&m_aInputData[g_Config.m_ClDummy]);
-
-        // RT Pathfinder real-time playback: apply the next planned input to the
-        // live player (same override slot as the TAS real replay; TAS wins when
-        // both are active — ApplyRtPfRealInput bails while TAS replays).
+        // TAS streams are handled directly in OnSnapInput, before this pipeline.
+        // ApplyRtPfRealInput also bails during TAS on an unassigned connection.
         const bool RtOwnsInput = GameClient()->m_BotNet.ApplyRtPfRealInput(&m_aInputData[g_Config.m_ClDummy]);
 
         // RT Fake Aim is render-only: follow the aim produced by the RT plan,

@@ -664,6 +664,8 @@ CBotNet::PfAStarRunContext CBotNet::PfMakeAStarRunContext()
 	Context.ExactGoal = m_PfUseExactGoal;
 	Context.ExactGoalPos = m_PfExactGoal;
 	Context.Algorithm = 0;
+	Context.Raceline = !Context.ExactGoal && g_Config.m_KxPfType == 0 && g_Config.m_KxPfAlgorithm == 0;
+	Context.UseWeapons = Context.Raceline && g_Config.m_KxPfUseWeapons != 0;
 	Context.Effort = g_Config.m_KxPfEffort;
 	Context.Weight = g_Config.m_KxPfAStarWeight;
 	Context.NodeBudget = g_Config.m_KxPfAStarNodeBudget;
@@ -1393,11 +1395,25 @@ static bool PfNativeSameInput(const CNetObj_PlayerInput &A, const CNetObj_Player
 void CBotNet::RtPfPublishVerifiedPrefix(PfAStarRunContext &Context, const PfChunkResult &Replay)
 {
 	if(!Context.LivePrefix || PfSearchCancelled(Context) || Replay.inputs.empty() || Replay.died ||
-		Replay.freezeTicks != 0 || Replay.forbiddenTicks != 0 || Replay.endFreezeTime != 0 ||
+		Replay.forbiddenTicks != 0 || (Replay.endFreezeTime != 0 && !(Context.Raceline && Replay.reachedFinish)) ||
 		Replay.inputs.size() > (size_t)std::numeric_limits<int>::max() ||
 		Replay.traj.size() != Replay.inputs.size() + 1 || Replay.ticksSimulated != (int)Replay.inputs.size() ||
 		Replay.states.size() != Replay.inputs.size() || Replay.freezes.size() != Replay.inputs.size() ||
 		Replay.hookTicks.size() != Replay.hookSegs.size() || Replay.traj.front() != Context.RootCore.Pos)
+		return;
+	// Only Retake replays verified frozen intervals through to thaw or the goal.
+	// Validate the whole segment even if only a short buffer will be published.
+	if(Replay.endFreezeTime != Replay.freezes.back() || Replay.freezeTicks < 0 ||
+		(Replay.freezeTicks > 0 && !Context.Raceline))
+		return;
+	int FrozenTicks = 0;
+	for(int Freeze : Replay.freezes)
+	{
+		if(Freeze < 0)
+			return;
+		FrozenTicks += Freeze > 0;
+	}
+	if(FrozenTicks != Replay.freezeTicks)
 		return;
 	std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
 	if(PfSearchCancelled(Context) || m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
@@ -1425,14 +1441,21 @@ void CBotNet::RtPfPublishVerifiedPrefix(PfAStarRunContext &Context, const PfChun
 			return;
 		BufferedEnd = std::max(BufferedEnd, (int64_t)m_RtPfOutTruncateTo + (int64_t)m_RtPfOutInputs.size());
 	}
-	if(End <= Keep || End <= BufferedEnd)
+	// A verified Raceline finish can supersede a longer provisional route.
+	// With a capped buffer even a faster finish often has the same visible end.
+	// Keep still protects both sent packets and the committed future ticks.
+	const bool ReplaceTail = Context.Raceline && Replay.reachedFinish;
+	if(End <= Keep || (End <= BufferedEnd && !ReplaceTail))
+		return;
+	if(End == BufferedEnd && !m_RtPfOutValid &&
+		std::equal(Replay.inputs.begin() + Keep, Replay.inputs.begin() + End, m_RtPfInputs.begin() + Keep, PfNativeSameInput))
 		return;
 	for(int I = 0; I < Keep; ++I)
 		if(!PfNativeSameInput(m_RtPfInputs[I], Replay.inputs[I]) ||
-			Replay.states[I].Pos != Replay.traj[(size_t)I + 1] || Replay.freezes[I] != 0)
+			Replay.states[I].Pos != Replay.traj[(size_t)I + 1])
 			return;
 	for(int I = Keep; I < End; ++I)
-		if(Replay.states[I].Pos != Replay.traj[(size_t)I + 1] || Replay.freezes[I] != 0)
+		if(Replay.states[I].Pos != Replay.traj[(size_t)I + 1])
 			return;
 	std::vector<RtPfHookSeg> Segments;
 	int PreviousHookTick = -1;
@@ -3005,6 +3028,50 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 		}
 		Publish(Path, Segments);
 	};
+	auto NextVisual = TClock::now();
+	auto DrawFrontier = [&]() {
+		if(!Context.InfoRunId || Frontier.empty())
+			return;
+		const bool Branches = m_aPfWantBranches[Context.LivePrefix].load(std::memory_order_relaxed);
+		if(!Branches && !Found)
+			return;
+		SPfSearchPreview Frame{};
+		const auto Sample = [](const SRecord &Record, int Tick) {
+			const auto &Net = Record.m_aSamples[Tick].m_Net;
+			return vec2(Net.m_X, Net.m_Y);
+		};
+		if(Found)
+		{
+			std::vector<int> Chain;
+			if(BuildChain(History, Frontier.begin()->m_Record, Chain))
+			{
+				Frame.m_vAttempt.push_back(Position(Root));
+				for(int Id : Chain)
+					for(int Tick = 0; Tick < History[Id].m_Hold; ++Tick)
+						Frame.m_vAttempt.push_back(Sample(History[Id], Tick));
+			}
+		}
+		if(Branches)
+		{
+			for(const auto &Front : Frontier)
+			{
+				if(Frame.m_Tips == SPfSearchPreview::MAX_BRANCHES)
+					break;
+				if(Front.m_Record == Endpoint || !Frame.TakeTip(Position(Front.m_State)))
+					continue;
+				int Left = SPfSearchPreview::TAIL_TICKS;
+				for(int Id = Front.m_Record; Id > 0 && Left > 0; Id = History[Id].m_Parent)
+				{
+					const auto &Record = History[Id];
+					const auto &Parent = History[Record.m_Parent];
+					const auto Start = Record.m_Parent ? Sample(Parent, Parent.m_Hold - 1) : Position(Root);
+					for(int i = Record.m_Hold - 1; i >= 0 && Left > 0; --i, --Left)
+						Frame.AddSegment(i ? Sample(Record, i - 1) : Start, Sample(Record, i));
+				}
+			}
+		}
+		PfPublishSearchPreview(Context.LivePrefix, Context.InfoRunId, std::move(Frame));
+	};
 	std::vector<CNetObj_PlayerInput> RequiredPrefix;
 	std::vector<int> PrefixChain;
 	const float InfoRootDistance = Guide.Distance(Position(Root));
@@ -3278,9 +3345,18 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 				break;
 			if(Context.LivePrefix && !Found)
 				Complete = false;
-			if(Expanded <= 8 || (Expanded & 255) == 0 || Complete)
+			const auto Now = TClock::now();
+			if(Now >= NextVisual || Complete)
+			{
+				NextVisual = Now + std::chrono::milliseconds(SPfSearchPreview::INTERVAL_MS);
+				if(!Context.LivePrefix)
+					Preview();
+				DrawFrontier();
+			}
+			// Display cadence is independent of the verified RT input buffer.
+			if(Context.LivePrefix && (Expanded <= 8 || (Expanded & 255) == 0 || Complete))
 				Preview();
-			if(Context.InfoRunId && (Complete || TClock::now() >= InfoNext))
+			if(Context.InfoRunId && (Complete || Now >= InfoNext))
 				PublishInfo(&Pool, Parent.m_pWorld.get(), CandidateActions.capacity() * sizeof(SAction));
 			if(Complete || !BatchComplete)
 				break;
@@ -4346,7 +4422,7 @@ void CBotNet::PfThreadWorker(PfAStarRunContext Context)
 	std::vector<SPfRaceTrack> vTracks;
 	const bool Found = !Ordinary ? PfRunSearch(Context, Refined) :
 		!Context.m_vParticipants.empty() ? PfRunDDraceSearch(Context, Refined, vTracks) :
-						    PfRunOrdinarySearch(Context, Refined);
+		Context.Raceline ? PfRunRacelineSearch(Context, Refined) : PfRunOrdinarySearch(Context, Refined);
 	m_PfAGoalIdx = Context.GoalIdx;
 	m_PfSimStartTick = Context.SimStartTick;
 	m_PfAChunkCur = Context.ChunkSize;
@@ -5126,6 +5202,8 @@ void CBotNet::PfThreadStart(std::vector<SPfParticipant> vParticipants)
 	m_PfThreadRunning.store(true);
 	PfAStarRunContext Context = PfMakeAStarRunContext();
 	Context.m_vParticipants = std::move(vParticipants);
+	if(Context.Raceline && Context.m_vParticipants.empty())
+		Context.pOwner = this;
 	if(!Context.m_vParticipants.empty())
 		Context.FreezeSupport = 1;
 	if(!Context.ExactGoal)

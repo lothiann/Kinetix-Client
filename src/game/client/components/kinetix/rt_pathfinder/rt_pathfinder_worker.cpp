@@ -100,7 +100,10 @@ void CBotNet::RtPfThreadWorker()
 			Run.RootFreeze = curFreeze;
 			Run.RootJumpedTotal = cur.JumpedTotal;
 			Run.SimStartTick = simTick;
-			PfRunOrdinarySearch(Run, Plan);
+			if(Run.Raceline)
+				PfRunRacelineSearch(Run, Plan);
+			else
+				PfRunOrdinarySearch(Run, Plan);
 			PfInfoFinish(true, Run.InfoRunId, PfInfoRetainedBytes(true) + PfInfoResultBytes(Plan),
 				!Plan.traj.empty() && Plan.traj.size() == Plan.inputs.size() + 1);
 			if(m_RtPfThreadCancel.load(std::memory_order_relaxed))

@@ -237,9 +237,9 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 	m_RtPfBufferLimit = g_Config.m_KxRtPfFutureLimit ? pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 300) : 0;
 	m_RtPfEffortSetting = g_Config.m_KxRtPfEffort;
 	const int InitialEffort = pf_clamp(m_RtPfEffortSetting, 0, 5);
-	// RT uses the same native search as the ordinary Pathfinder. The legacy
-	// algorithm setting remains readable from old configs but cannot select it.
 	m_RtPfAStar.Run.Algorithm = 0;
+	m_RtPfAStar.Run.Raceline = g_Config.m_KxRtPfAlgorithm == 0;
+	m_RtPfAStar.Run.UseWeapons = m_RtPfAStar.Run.Raceline && g_Config.m_KxRtPfUseWeapons != 0;
 	m_RtPfAStar.Run.Threads = pf_clamp(g_Config.m_KxRtPfThreads, 1, 32);
 	m_RtPfAStar.Run.Performance = pf_clamp(g_Config.m_KxRtPfPerf, 1, 100);
 	m_RtPfAStar.Run.RtBudgetMs = g_Config.m_KxRtPfBudgetMs;
@@ -307,6 +307,8 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 		return;
 	}
 	RtPfFilterPlayers(*m_RtPfAStar.BaseWorld, LocalID, m_RtPfAStar.Run.RtPlayerPrediction);
+	if(m_RtPfAStar.Run.Raceline)
+		PfPrepareRacelineWorld(*m_RtPfAStar.BaseWorld, LocalID);
 	m_RtPfModelInputs = m_RtPfAStar.Run.RtPlayerPrediction ?
 				    RtPfCaptureExternalInputs(*pGame, *Client(), LocalID, pGame->m_PredictedWorld.GameTick(), pGame->m_PredictedWorld.GameTick() + 1) :
 				    std::vector<SRtPfExternalInput>{};
@@ -651,6 +653,8 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 	const int BufferLimit = g_Config.m_KxRtPfFutureLimit ? pf_clamp(g_Config.m_KxRtPfFutureTicks, 1, 300) : 0;
 	if(LocalID != m_RtPfLocalID || m_RtPfRunMode != g_Config.m_KxRtPfMode ||
 		m_RtPfEffortSetting != g_Config.m_KxRtPfEffort ||
+		m_RtPfAStar.Run.Raceline != (g_Config.m_KxRtPfAlgorithm == 0) ||
+		m_RtPfAStar.Run.UseWeapons != (g_Config.m_KxRtPfAlgorithm == 0 && g_Config.m_KxRtPfUseWeapons != 0) ||
 		m_RtPfAStar.Run.Threads != pf_clamp(g_Config.m_KxRtPfThreads, 1, 32) ||
 		m_RtPfAStar.Run.Performance != pf_clamp(g_Config.m_KxRtPfPerf, 1, 100) ||
 		m_RtPfAStar.Run.FastSim != g_Config.m_KxPfFastSim ||
@@ -678,6 +682,8 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 			return false;
 		}
 		RtPfFilterPlayers(*pWorld, LocalID, m_RtPfAStar.Run.RtPlayerPrediction);
+		if(m_RtPfAStar.Run.Raceline)
+			PfPrepareRacelineWorld(*pWorld, LocalID);
 		m_RtPfAStar.PendingBaseWorld = std::move(pWorld);
 		m_RtPfModelInputs = m_RtPfAStar.Run.RtPlayerPrediction ?
 					    RtPfCaptureExternalInputs(*pGame, *Client(), LocalID, Tick, Tick + 1) :
@@ -934,7 +940,8 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 	RtPfCommitSearchOutput();
 
 	// Fire is an edge counter, not a held bit. Resetting it to zero can fire.
-	if(const auto *pPrevious = reinterpret_cast<const CNetObj_PlayerInput *>(Client()->GetInput(Tick - 1, g_Config.m_ClDummy)))
+	const auto *pPrevious = reinterpret_cast<const CNetObj_PlayerInput *>(Client()->GetInput(Tick - 1, g_Config.m_ClDummy));
+	if(pPrevious)
 	{
 		pInput->m_Fire = (pPrevious->m_Fire + (pPrevious->m_Fire & 1)) & 0x3f;
 		pInput->m_NextWeapon = pPrevious->m_NextWeapon;
@@ -986,7 +993,16 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 			InputIdx = m_RtPfPlayIdx;
 		}
 	}
-	if(InputIdx >= 0 && !RtPfSameInputCounters(*pInput, m_RtPfInputs[InputIdx]))
+	CNetObj_PlayerInput Expected = *pInput;
+	if(InputIdx >= 0 && m_RtPfAStar.Run.UseWeapons)
+	{
+		const auto &Planned = m_RtPfInputs[InputIdx];
+		if(Planned.m_WantedWeapon == WEAPON_GRENADE + 1 || Planned.m_WantedWeapon == WEAPON_SHOTGUN + 1 || Planned.m_WantedWeapon == WEAPON_GUN + 1)
+			Expected.m_WantedWeapon = Planned.m_WantedWeapon;
+		if(Planned.m_Fire & 1)
+			Expected.m_Fire = pPrevious ? (pPrevious->m_Fire & 0x3f) | 1 : (Expected.m_Fire + 1) & 0x3f;
+	}
+	if(InputIdx >= 0 && !RtPfSameInputCounters(Expected, m_RtPfInputs[InputIdx]))
 	{
 		InputIdx = -1;
 		m_RtPfReady = false;
@@ -1534,31 +1550,25 @@ void CBotNet::RenderRtPathfinderPath()
 	if(!pGame)
 		return;
 
+	m_aPfWantBranches[1].store(g_Config.m_KxRtPfShowBranches != 0, std::memory_order_relaxed);
 	// snapshot the plan (the worker mutates it concurrently)
 	std::vector<vec2> vPath;
 	std::vector<RtPfHookSeg> vSegs;
-	std::vector<vec2> vPreview;
+	bool ShowingPreview = false;
 	int playIdx = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		vPath = m_RtPfPath;
-		vSegs = m_RtPfHookSegs;
-		vPreview = m_RtPfPreviewPath;
+		if(g_Config.m_KxRtPfShowPath)
+		{
+			ShowingPreview = m_RtPfPath.size() < 2 && m_RtPfPreviewPath.size() >= 2;
+			vPath = ShowingPreview ? m_RtPfPreviewPath : m_RtPfPath;
+		}
+		if(g_Config.m_KxRtPfShowHooks)
+			vSegs = m_RtPfHookSegs;
 		playIdx = m_RtPfPlayIdx;
 	}
-	if(playIdx < 0)
+	if(playIdx < 0 || ShowingPreview)
 		playIdx = 0;
-
-	// No verified plan yet (the search is still running): draw the worker's
-	// live preview — the same "best open node" path the Pathfinder tab shows
-	// while its search runs — so progress is visible instead of an empty map.
-	bool ShowingPreview = false;
-	if(vPath.size() < 2 && vPreview.size() >= 2)
-	{
-		vPath = std::move(vPreview);
-		playIdx = 0;
-		ShowingPreview = true;
-	}
 
 	Graphics()->MapScreenToInterface(pGame->m_Camera.m_Center.x, pGame->m_Camera.m_Center.y, pGame->m_Camera.m_Zoom);
 	Graphics()->TextureClear();
@@ -1636,6 +1646,9 @@ void CBotNet::RenderRtPathfinderPath()
 		}
 		Graphics()->LinesEnd();
 	}
+
+	if(!m_RtPfRebuildPending.load() && !m_RtPfFreshRootRequested.load())
+		RenderPfSearchPreview(PfGetSearchPreview(true), g_Config.m_KxRtPfShowBranches, g_Config.m_KxRtPfShowPath, ConfigAlpha, playIdx);
 
 	// ── Show Hooks — future planned segs full alpha, reproduced segs half ──
 	if(g_Config.m_KxRtPfShowHooks)

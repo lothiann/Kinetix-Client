@@ -513,7 +513,7 @@ void CTas::OnRender()
 	mem_zero(&Cur, sizeof(Cur));
 	const auto &MainInput = pChar->GetLatestInput();
 	vec2 AimPoint(MainInput.m_TargetX, MainInput.m_TargetY);
-	if(!FakeAimOffset(&AimPoint) && m_PgActiveDummy == 0 && !m_Playing)
+	if(!FakeAimOffset(0, &AimPoint) && m_PgActiveDummy == 0 && !m_Playing)
 		AimPoint = pGame->m_Controls.m_aMousePos[0];
 	CNetObj_Character Prev;
 	BuildPlaygroundRenderState(pChar, pPrevCore, AimPoint, Prev, Cur);
@@ -3508,7 +3508,7 @@ void CTas::RenderSpawned()
 		}
 		const auto &Input = pDummy->GetLatestInput();
 		vec2 Aim(Input.m_TargetX, Input.m_TargetY);
-		if(D == m_PgActiveDummy && !m_Playing)
+		if(!FakeAimOffset(D, &Aim) && D == m_PgActiveDummy && !m_Playing)
 			Aim = pGame->m_Controls.m_aMousePos[0];
 		BuildPlaygroundRenderState(pDummy, pPrevCore, Aim, Draw.Prev, Draw.Cur);
 		Draw.Info = PgDummyTeeRenderInfo(D);
@@ -3547,7 +3547,8 @@ void CTas::RenderPlaygroundHookColl()
 	CCharacter *pChar = PlaygroundCharacter(m_PgActiveDummy);
 	if(!pChar || !m_Playground.Collision())
 		return;
-	const vec2 AimInput = GameClient()->m_Controls.m_aMousePos[g_Config.m_ClDummy];
+	vec2 AimInput = GameClient()->m_Controls.m_aMousePos[g_Config.m_ClDummy];
+	PlaybackCursorOffset(&AimInput);
 	if(length(AimInput) < 0.001f)
 		return;
 	const vec2 Aim = normalize(AimInput);
@@ -3678,15 +3679,8 @@ void CTas::SetPgActiveDummy(int D)
 		const CCharacter *pPrevious = PlaygroundCharacter(Previous);
 		if(pPrevious)
 		{
-			CControls &Controls = GameClient()->m_Controls;
-			CNetObj_PlayerInput Pending = Controls.m_aInputData[0];
-			Pending.m_TargetX = round_to_int(Controls.m_aMousePos[0].x);
-			Pending.m_TargetY = round_to_int(Controls.m_aMousePos[0].y);
-			Pending.m_Direction = Controls.m_aInputDirectionRight[0] - Controls.m_aInputDirectionLeft[0];
-			Pending.m_PlayerFlags = PLAYERFLAG_PLAYING;
+			CNetObj_PlayerInput Pending = PlaygroundKeyboardInput();
 			const CNetObj_PlayerInput &Prev = pPrevious->GetLatestInput();
-			Pending.m_Fire = (Pending.m_Fire & 1) ? (Prev.m_Fire | 1) : ((Prev.m_Fire + 1) & ~1);
-			Pending.m_Fire &= INPUT_STATE_MASK;
 			Pending.m_NextWeapon = (Prev.m_NextWeapon + Pending.m_NextWeapon - m_PgLastKeyboardInput.m_NextWeapon) & INPUT_STATE_MASK;
 			Pending.m_PrevWeapon = (Prev.m_PrevWeapon + Pending.m_PrevWeapon - m_PgLastKeyboardInput.m_PrevWeapon) & INPUT_STATE_MASK;
 			m_aPgPendingSwitchInput[Previous] = Pending;
@@ -3699,6 +3693,7 @@ void CTas::SetPgActiveDummy(int D)
 	if(m_Joined)
 		ResetPgSlotInput(D);
 	m_aPgPendingSwitchInputActive[D] = false;
+	m_PgFirePresses = 0;
 	m_PgActiveDummy = D;
 	m_PgLastKeyboardInput = GameClient()->m_Controls.m_aInputData[0];
 	// Do NOT touch cl_dummy: the real connection (and any external dummy) keeps
@@ -4845,6 +4840,7 @@ void CTas::StartRealPlay()
 	RefreshPreparationWarning();
 	m_RealPlaying = true;
 	m_RealIdx = 0;
+	std::fill(std::begin(m_aFakeAim), std::end(m_aFakeAim), SFakeAim{});
 	mem_zero(m_aRealDummyIdx, sizeof(m_aRealDummyIdx));
 	mem_zero(m_aRealDummyFire, sizeof(m_aRealDummyFire));
 	mem_zero(m_aRealDummyNextWeapon, sizeof(m_aRealDummyNextWeapon));
@@ -5039,10 +5035,8 @@ static void KxTasApplyStart(CCharacter &Tee, const STasStartLoadout &Start)
 
 void CTas::TogglePlay()
 {
-	// Inside the playground: play the take back in the sandbox (at the
-	// current TPS, works with Pause/Forward/Rewind) so the user can watch
-		// it. Outside: execute the take on the REAL player — see
-		// ApplyTasRealInput.
+	// Inside the playground: play at the configured TPS with pause and rewind.
+	// Outside: OnSnapInput delivers the take to the assigned real connections.
 	if(m_Joined)
 	{
 		if(m_Playing)
@@ -5085,6 +5079,8 @@ void CTas::TogglePlay()
 			}
 		}
 		m_Playing = true;
+		m_PgFirePresses = 0;
+		std::fill(std::begin(m_aFakeAim), std::end(m_aFakeAim), SFakeAim{});
 		m_Desynced = false;
 		// Restart from the state the recording started at, so the recorded
 		// inputs replay from exactly the state they were recorded in (the
@@ -5396,6 +5392,7 @@ void CTas::ToggleRecord()
 		m_aTakePgTuning[Zone] = m_aPgTuning[Zone];
 	m_Recording = true;
 	m_Playing = false;
+	m_PgFirePresses = 0;
 	m_Desynced = false;
 	std::vector<CTasTick>().swap(m_vRecord);
 	std::vector<CTasTick>().swap(m_vSaved);
@@ -5584,22 +5581,47 @@ bool CTas::FutureSavedSlotInput(int Idx, int Slot, CNetObj_PlayerInput *pOut) co
 			*pOut = Frame.m_Input;
 			return true;
 		}
-	return Slot == 1 && Tick.vDummyInputs.empty() && FutureSavedDummyInput(Idx, pOut);
+	// A default-initialized compatibility field on a solo frame is not a
+	// command for a connected dummy. Explicit frames can still be all zero.
+	return Slot == 1 && Tick.vDummyInputs.empty() && !mem_is_null(&Tick.DummyInput, sizeof(Tick.DummyInput)) &&
+		FutureSavedDummyInput(Idx, pOut);
+}
+
+void CTas::OnPlaygroundFire()
+{
+	if(!m_Joined || m_Playing || m_Paused || m_PgPaused || m_PgSpec ||
+		GameClient()->m_Chat.IsActive() || GameClient()->m_Menus.IsActive() || g_Config.m_ClClickGui)
+		return;
+	// The playground can tick much slower than the keyboard. Only actual
+	// presses count; a reset or rewind of the keyboard counter is not one.
+	m_PgFirePresses = std::min(m_PgFirePresses + 1, KxTasCounterMask / 2);
+	m_PgFireAim = GameClient()->m_Controls.m_aMousePos[0];
 }
 
 CNetObj_PlayerInput CTas::PlaygroundKeyboardInput()
 {
 	const auto &Controls = GameClient()->m_Controls;
 	CNetObj_PlayerInput Input = Controls.m_aInputData[0];
-	const vec2 Aim = Controls.m_aMousePos[0];
+	const bool Blocked = GameClient()->m_Chat.IsActive() || GameClient()->m_Menus.IsActive() || g_Config.m_ClClickGui;
+	const bool Pressed = m_PgFirePresses && !Blocked && !m_Paused && !m_PgPaused && !m_PgSpec;
+	const vec2 Aim = Pressed && g_Config.m_ClSubTickAiming ? m_PgFireAim : Controls.m_aMousePos[0];
 	Input.m_TargetX = round_to_int(Aim.x);
 	Input.m_TargetY = round_to_int(Aim.y);
 	Input.m_Direction = Controls.m_aInputDirectionRight[0] - Controls.m_aInputDirectionLeft[0];
 	Input.m_PlayerFlags = PLAYERFLAG_PLAYING;
-	if(GameClient()->m_Chat.IsActive() || GameClient()->m_Menus.IsActive() || g_Config.m_ClClickGui)
+	if(Blocked)
 	{
 		Input.m_Direction = Input.m_Jump = Input.m_Hook = Input.m_WantedWeapon = 0;
 		Input.m_Fire &= ~1;
+	}
+	if(const CCharacter *pTee = PlaygroundCharacter(m_PgActiveDummy))
+	{
+		// Build the counter once for Main, active dummies and Copy Moves.
+		// A complete tap ends on the same held bit but advances by two.
+		int Fire = pTee->GetLatestInput().m_Fire & KxTasCounterMask;
+		if(Pressed)
+			Fire = ((Fire + 1) | 1) + 2 * (m_PgFirePresses - 1);
+		Input.m_Fire = ((Input.m_Fire & 1) ? (Fire | 1) : ((Fire + 1) & ~1)) & KxTasCounterMask;
 	}
 	return Input;
 }
@@ -5608,18 +5630,6 @@ CNetObj_PlayerInput CTas::LiveInput()
 {
 	CNetObj_PlayerInput Input = PlaygroundKeyboardInput();
 	const bool ControlMain = m_PgActiveDummy == 0;
-	// Fire is a counter whose low bit is the physical "held" state and whose
-	// edges CountInput() turns into presses/releases. Derive it from the last
-	// consumed input plus the CURRENT held bit, moving forward by at most one
-	// edge per step:
-	//   held    -> next odd value  (a press if the last tick was released)
-	//   released-> next even value (a release if the last tick was held)
-	// The old absolute rebase (Cur - Last) could be odd, which flipped the
-	// held bit forever ("not holding = shooting") and made a tap between two
-	// paused steps fire on the next step.
-	const int LastFire = m_vPlaygroundInputs.empty() ? (Input.m_Fire & ~1) : m_vPlaygroundInputs.back().m_Fire;
-	const int FakeFire = ControlMain && (Input.m_Fire & 1) ? (LastFire | 1) : ((LastFire + 1) & ~1);
-	Input.m_Fire = FakeFire & INPUT_STATE_MASK;
 
 	// Weapon switch counters have no held state: replay the real edge deltas.
 	if(ControlMain)
@@ -5634,6 +5644,7 @@ CNetObj_PlayerInput CTas::LiveInput()
 	if(!ControlMain)
 	{
 		const auto &Previous = m_Playground.GetCharacterById(m_LocalId)->GetLatestInput();
+		Input.m_Fire = Previous.m_Fire;
 		Input.m_TargetX = Previous.m_TargetX;
 		Input.m_TargetY = Previous.m_TargetY;
 		Input.m_Direction = 0;
@@ -5644,11 +5655,10 @@ CNetObj_PlayerInput CTas::LiveInput()
 	return Input;
 }
 
-// Re-anchor the weapon counters after a rewind/join: the next LiveInput() must
-// start from the last consumed input, so undone switches never replay. Fire
-// needs no anchor — it is rebuilt from the physical held bit every step.
+// Don't replay pending presses or undone switches after a rewind/join.
 void CTas::RebaseCounters()
 {
+	m_PgFirePresses = 0;
 	const CNetObj_PlayerInput &Cur = GameClient()->m_Controls.m_aInputData[g_Config.m_ClDummy];
 	m_PgLastKeyboardInput = Cur;
 	m_LastLiveNextWeapon = Cur.m_NextWeapon;
@@ -5809,12 +5819,6 @@ static int KxTasRebaseCounter(int Live, int Previous, int Recorded)
 	return ((Live & KxTasCounterMask) + std::max(0, Edges)) & KxTasCounterMask;
 }
 
-bool CTas::ApplyTasRealInput(CNetObj_PlayerInput *pInput)
-{
-	// SnapInput is also the fallback for an active, unassigned dummy.
-	return m_RealPlaying && g_Config.m_ClDummy == 0 && ApplyTasRealDummyInput(0, pInput);
-}
-
 bool CTas::ApplyTasPreparationInput(int Conn, CNetObj_PlayerInput *pInput)
 {
 	if(!m_RealPreparing || !m_PrepDriving || Conn <= 0 || Conn >= MAX_DUMMIES || !pInput)
@@ -5874,14 +5878,12 @@ bool CTas::ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput)
 		return false;
 	// Auto Sync maps a real connection onto the recorded slot it replaced.
 	const int RecordedSlot = Conn > 0 ? m_aRealToRecordedSlot[Conn] : 0;
-	if(Conn > 0 && RecordedSlot <= 0)
+	if(Conn > 0 && (RecordedSlot <= 0 || RecordedSlot >= MAX_DUMMIES))
 		return false;
 	int &Idx = m_aRealDummyIdx[Conn];
 	if(Idx >= (int)m_vSaved.size())
 	{
-		// Main is the lifetime owner of the real replay. Without stopping
-		// here, its exhausted V3 input stream falls through to SnapInput,
-		// whose legacy Main path starts replaying the take from tick zero.
+		// Main is the lifetime owner of the real replay.
 		if(Conn == 0)
 		{
 			CancelPreparation();
@@ -5928,6 +5930,11 @@ bool CTas::ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput)
 		}
 	}
 	*pInput = Recorded;
+	// Compare counters in the recorded domain, before rebasing them onto
+	// this connection. Only the outgoing copy may receive a different aim.
+	if(g_Config.m_KxTasFakeAimSend)
+		ApplyFakeAim(Conn, RecordedSlot, Idx, Previous, *pInput);
+	m_aFakeAim[RecordedSlot].m_Sent = vec2(pInput->m_TargetX, pInput->m_TargetY);
 	Fire = KxTasRebaseCounter(Fire, Previous.m_Fire, Recorded.m_Fire);
 	Next = KxTasRebaseCounter(Next, Previous.m_NextWeapon, Recorded.m_NextWeapon);
 	Prev = KxTasRebaseCounter(Prev, Previous.m_PrevWeapon, Recorded.m_PrevWeapon);
@@ -5940,104 +5947,168 @@ bool CTas::ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput)
 	return true;
 }
 
-// TAS Fake Aim: rendered aim for the current playback position. Never
-// touches the physics input — this only masks what is drawn. The anchor
-// events for Robot/Smooth are the hook presses and shots of the recorded
-// stream (fire counter parity flip / hook rising edge).
+// A press and release can share one frame, including across 62 -> 0.
+// A release by itself must not replace the last shot's aim.
 static bool TasTickEvent(const CNetObj_PlayerInput &Cur, const CNetObj_PlayerInput &Prev)
 {
-	return (Cur.m_Fire & 1) != (Prev.m_Fire & 1) || (Cur.m_Hook != 0 && Prev.m_Hook == 0);
+	return CountInput(Prev.m_Fire, Cur.m_Fire).m_Presses > 0 || (Cur.m_Hook && !Prev.m_Hook);
 }
 
-bool CTas::FakeAimOffset(vec2 *pOffset)
+static vec2 TasAim(const CNetObj_PlayerInput &Input)
 {
-	if(!FakeAimEnabled() || m_vSaved.empty() || !pOffset)
-		return false;
-	int Idx = -1;
-	if(m_Playing)
-		Idx = m_PlayIdx;
-	else if(m_RealPlaying)
-		Idx = std::max(0, m_aRealDummyIdx[0] - 1);
-	if(Idx < 0)
-		return false;
-	const int Last = (int)m_vSaved.size() - 1;
-	if(Idx > Last)
-		Idx = Last;
+	return Input.m_TargetX || Input.m_TargetY ? vec2(Input.m_TargetX, Input.m_TargetY) : vec2(0, -1);
+}
 
-	const vec2 Recorded((float)m_vSaved[Idx].Input.m_TargetX, (float)m_vSaved[Idx].Input.m_TargetY);
-	int speed = g_Config.m_KxFakeAimSpeed;
-	if(speed < 1)
-		speed = 1;
-	if(speed > 100)
-		speed = 100;
-	constexpr float AIM_DIST = 200.0f;
+static vec2 TasMixAim(vec2 From, vec2 To, float Alpha)
+{
+	if(Alpha <= 0.0f || From == To)
+		return From;
+	const float Start = angle(From);
+	const float Delta = angle(To) - Start;
+	const float Arc = atan2f(sinf(Delta), cosf(Delta));
+	return direction(Start + Arc * Alpha) * mix(length(From), length(To), Alpha);
+}
 
-	vec2 Offset = Recorded;
-	if(FakeAimMode() == 1 || FakeAimMode() == 3)
+vec2 CTas::FakeAimAt(int Slot, int Idx, const CNetObj_PlayerInput &Recorded, float Fraction)
+{
+	const int Mode = g_Config.m_KxTasFakeAimMode;
+	const int Speed = std::clamp(g_Config.m_KxTasFakeAimSpeed, 1, 100);
+	vec2 Offset = TasAim(Recorded);
+	CNetObj_PlayerInput Sample;
+	if(Mode == FAKE_AIM_SMOOTH || Mode == FAKE_AIM_ROBOT || Mode == FAKE_AIM_LAG)
 	{
-		// Smooth / Robot: anchor points are the recorded hook/shot aims.
-		int Anchor = 0;
-		for(int i = 1; i <= Idx; ++i)
-			if(TasTickEvent(m_vSaved[i].Input, m_vSaved[i - 1].Input))
-				Anchor = i;
-		const vec2 P0((float)m_vSaved[Anchor].Input.m_TargetX, (float)m_vSaved[Anchor].Input.m_TargetY);
-		if(FakeAimMode() == 3)
+		// Cache the action interval, not the current angle: rendering may run
+		// many times per tick, and a rewind can revisit it in either direction.
+		SFakeAim &Span = m_aFakeAim[Slot];
+		if(Idx < Span.m_Anchor || Idx >= Span.m_Next)
 		{
-			// Robot: hold the last anchor until the next one.
-			Offset = P0;
-		}
-		else
-		{
-			// Smooth: glide from the last anchor to the next one by ANGLE
-			// (uniform rotation along the shortest arc), still arriving
-			// exactly on the hook/shot tick and its anchor coordinates.
-			int Next = -1;
-			for(int i = Idx + 1; i <= Last; ++i)
-				if(TasTickEvent(m_vSaved[i].Input, m_vSaved[i - 1].Input))
+			CNetObj_PlayerInput At = Recorded;
+			Span.m_Anchor = Idx;
+			while(FutureSavedSlotInput(Span.m_Anchor - 1, Slot, &Sample) && !TasTickEvent(At, Sample))
+			{
+				At = Sample;
+				--Span.m_Anchor;
+			}
+			Span.m_From = Span.m_To = TasAim(At);
+			At = Recorded;
+			Span.m_Next = Idx + 1;
+			while(FutureSavedSlotInput(Span.m_Next, Slot, &Sample))
+			{
+				if(TasTickEvent(Sample, At))
 				{
-					Next = i;
+					Span.m_To = TasAim(Sample);
 					break;
 				}
-			if(Next < 0)
-				Offset = P0;
-			else
-			{
-				const vec2 P1((float)m_vSaved[Next].Input.m_TargetX, (float)m_vSaved[Next].Input.m_TargetY);
-				const float Alpha = (Next > Anchor) ? (float)(Idx - Anchor) / (float)(Next - Anchor) : 1.0f;
-				// Polar glide: rotate the direction along the shortest arc and
-				// scale the length — the crosshair sweeps uniformly around the
-				// tee and both anchors still land exactly on their coordinates.
-				const float A0 = atan2f(P0.y, P0.x);
-				const float A1 = atan2f(P1.y, P1.x);
-				const float Delta = atan2f(sinf(A1 - A0), cosf(A1 - A0));
-				const float Len = mix(length(P0), length(P1), Alpha);
-				Offset = vec2(cosf(A0 + Delta * Alpha), sinf(A0 + Delta * Alpha)) * Len;
+				At = Sample;
+				++Span.m_Next;
 			}
 		}
+		Offset = Span.m_From;
+		if(Mode == FAKE_AIM_SMOOTH)
+		{
+			const float Alpha = (Idx - Span.m_Anchor + Fraction) / (Span.m_Next - Span.m_Anchor);
+			Offset = TasMixAim(Span.m_From, Span.m_To, Alpha);
+		}
+		else if(Mode == FAKE_AIM_LAG && FutureSavedSlotInput(std::max(Span.m_Anchor, Idx / Speed * Speed), Slot, &Sample))
+			Offset = TasAim(Sample);
 	}
-	else if(FakeAimMode() == 2)
+	else if(Mode == FAKE_AIM_RANDOM || Mode == FAKE_AIM_CHAOS)
 	{
-		// Random: new direction every speed recorded ticks.
-		float Angle = sinf((float)(Idx / speed) * 12.9898f) * 43758.5473f;
-		Angle -= floorf(Angle);
-		Angle *= 2.0f * pi;
-		Offset = vec2(cosf(Angle), sinf(Angle)) * AIM_DIST;
+		// Re-evaluating a frame for the wire, another render or a rewind must
+		// not consume a global random sequence or change another tee's aim.
+		const float Seed = (float)(Idx / Speed) * 12.9898f + (float)Slot * 78.233f;
+		const auto Random = [](float Value) {
+			const float Noise = sinf(Value) * 43758.5473f;
+			return Noise - floorf(Noise);
+		};
+		const vec2 Dir = direction(2.0f * pi * Random(Seed));
+		if(Mode == FAKE_AIM_RANDOM)
+			Offset = Dir * 200.0f;
+		else
+			Offset += Dir * (g_Config.m_KxTasFakeAimJitter * Random(Seed + 1.0f));
 	}
-	else if(FakeAimMode() == 4)
-	{
-		// Spin: constant rotation, same rate as the original Fake Aim.
-		const float Angle = (float)Idx * (speed / 100.0f) * 0.5f;
-		Offset = vec2(cosf(Angle), sinf(Angle)) * AIM_DIST;
-	}
-	else if(FakeAimMode() == 5)
-	{
-		// Lag: hold the recorded aim, refresh it every speed ticks.
-		const int Lag = (Idx / speed) * speed;
-		Offset = vec2((float)m_vSaved[Lag].Input.m_TargetX, (float)m_vSaved[Lag].Input.m_TargetY);
-	}
-	// Mode 0 (Real): keep the recorded aim as-is.
+	else if(Mode == FAKE_AIM_SPIN)
+		Offset = direction((Idx + Fraction) * (Speed / 100.0f) * 0.5f) * 200.0f;
+	else if(Fraction > 0.0f && FutureSavedSlotInput(Idx + 1, Slot, &Sample))
+		Offset = TasMixAim(Offset, TasAim(Sample), Fraction);
 
-	*pOffset = Offset;
+	if(length(Offset) < 0.5f)
+		Offset = TasAim(Recorded);
+	if(g_Config.m_KxTasFakeAimDistCenter > 0)
+		Offset = normalize(Offset) * (float)g_Config.m_KxTasFakeAimDistCenter;
+	return Offset;
+}
+
+void CTas::ApplyFakeAim(int Conn, int Slot, int Idx, const CNetObj_PlayerInput &Previous, CNetObj_PlayerInput &Input)
+{
+	// Held fire can shoot again on reload or thaw. Flying hooks can use the
+	// current target again when passing through a hook teleporter.
+	if((Input.m_Fire & 1) || TasTickEvent(Input, Previous) || (Input.m_PlayerFlags & PLAYERFLAG_SPEC_CAM) ||
+		(g_Config.m_KxTasFakeAimMode == FAKE_AIM_REAL && !g_Config.m_KxTasFakeAimDistCenter))
+		return;
+	CGameClient *pGame = GameClient();
+	const int Id = pGame->m_aLocalIds[Conn];
+	if(!in_range(Id, MAX_CLIENTS - 1) || pGame->m_aClients[Id].m_Paused || pGame->m_aClients[Id].m_Spec ||
+		(Conn == g_Config.m_ClDummy && pGame->m_Snap.m_SpecInfo.m_Active))
+		return;
+	if(Input.m_Hook)
+	{
+		const CCharacter *pTee = pGame->m_PredictedWorld.GetCharacterById(Id);
+		if(!Idx || !pTee || pTee->Core()->m_HookState != HOOK_GRABBED)
+			return;
+	}
+	const vec2 Aim = FakeAimAt(Slot, Idx, Input, 0.0f);
+	if(std::abs(Aim.x) >= (float)INT_MAX || std::abs(Aim.y) >= (float)INT_MAX)
+		return;
+	Input.m_TargetX = round_to_int(Aim.x);
+	Input.m_TargetY = round_to_int(Aim.y);
+	if(!Input.m_TargetX && !Input.m_TargetY)
+		Input.m_TargetY = -1;
+}
+
+bool CTas::FakeAimOffset(int Conn, vec2 *pOffset)
+{
+	// The tee's weapon and eyes have their own display settings. Neither the
+	// HUD cursor nor Show Server-Side Aim should change the outgoing input.
+	EAimSource Source = EAimSource::RECORDED;
+	if(g_Config.m_KxTasFakeAimShowForMe)
+		Source = m_RealPlaying && g_Config.m_KxTasFakeAimShowServerSide ? EAimSource::SENT : EAimSource::FAKE;
+	return PlaybackAimOffset(Conn, Source, pOffset);
+}
+
+bool CTas::PlaybackCursorOffset(vec2 *pOffset)
+{
+	if(g_Config.m_KxTasSilent || GameClient()->m_Snap.m_SpecInfo.m_Active)
+		return false;
+	const int Conn = m_Playing ? m_PgActiveDummy : g_Config.m_ClDummy;
+	const EAimSource Source = g_Config.m_KxTasSilentAimChannel == 1 ? EAimSource::FAKE : EAimSource::RECORDED;
+	return PlaybackAimOffset(Conn, Source, pOffset);
+}
+
+bool CTas::PlaybackAimOffset(int Conn, EAimSource Source, vec2 *pOffset)
+{
+	if(!pOffset || (!m_Playing && !m_RealPlaying) || !in_range(Conn, MAX_DUMMIES - 1))
+		return false;
+	const int Slot = m_RealPlaying && Conn ? m_aRealToRecordedSlot[Conn] : Conn;
+	if(Conn && !in_range(Slot, 1, MAX_DUMMIES - 1))
+		return false;
+	// Both playback cursors point at the NEXT input, even when paused.
+	const int Idx = (m_Playing ? m_PlayIdx : m_aRealDummyIdx[Conn]) - 1;
+	CNetObj_PlayerInput Recorded;
+	if(!FutureSavedSlotInput(Idx, Slot, &Recorded))
+		return false;
+
+	if(Source == EAimSource::RECORDED)
+		*pOffset = TasAim(Recorded);
+	else if(Source == EAimSource::SENT)
+		*pOffset = m_aFakeAim[Slot].m_Sent;
+	else
+	{
+		float Fraction = 0.0f;
+		if(g_Config.m_KxTasFakeAimPredict && Idx + 1 < (int)m_vSaved.size() && (!m_Playing || !m_Paused))
+			Fraction = m_Playing ? RenderIntraAlpha() : std::clamp(Client()->PredIntraGameTick(Conn), 0.0f, 1.0f);
+		*pOffset = FakeAimAt(Slot, Idx, Recorded, Fraction);
+	}
 	return true;
 }
 
@@ -6782,9 +6853,6 @@ CNetObj_PlayerInput CTas::StepWorld(const CNetObj_PlayerInput &Input, const CTas
 		if(const CCharacter *pActive = PlaygroundCharacter(m_PgActiveDummy))
 		{
 			ActivePrev = pActive->GetLatestInput();
-			ActiveEff.m_Fire = (ActiveEff.m_Fire & 1) ? (ActivePrev.m_Fire | 1) :
-				((ActivePrev.m_Fire + 1) & ~1);
-			ActiveEff.m_Fire &= INPUT_STATE_MASK;
 			ActiveEff.m_NextWeapon = (ActivePrev.m_NextWeapon + ActiveEff.m_NextWeapon - m_PgLastKeyboardInput.m_NextWeapon) & INPUT_STATE_MASK;
 			ActiveEff.m_PrevWeapon = (ActivePrev.m_PrevWeapon + ActiveEff.m_PrevWeapon - m_PgLastKeyboardInput.m_PrevWeapon) & INPUT_STATE_MASK;
 		}
@@ -6813,7 +6881,7 @@ CNetObj_PlayerInput CTas::StepWorld(const CNetObj_PlayerInput &Input, const CTas
 		}
 		if(pPlayback)
 		{
-			if(pPlayback->vDummyInputs.empty() && D == 1)
+			if(pPlayback->vDummyInputs.empty() && D == 1 && !mem_is_null(&pPlayback->DummyInput, sizeof(pPlayback->DummyInput)))
 				DummyInput = pPlayback->DummyInput;
 			for(const STasDummyFrame &Frame : pPlayback->vDummyInputs)
 				if(Frame.m_Slot == D)
@@ -6821,11 +6889,7 @@ CNetObj_PlayerInput CTas::StepWorld(const CNetObj_PlayerInput &Input, const CTas
 		}
 		else if(D == m_PgActiveDummy && !m_PgPaused && !m_PgSpec)
 		{
-			DummyInput = PlaygroundKeyboardInput();
-			DummyInput.m_Fire = (DummyInput.m_Fire & 1) ? (Prev.m_Fire | 1) : ((Prev.m_Fire + 1) & ~1);
-			DummyInput.m_Fire &= INPUT_STATE_MASK;
-			DummyInput.m_NextWeapon = (Prev.m_NextWeapon + DummyInput.m_NextWeapon - m_PgLastKeyboardInput.m_NextWeapon) & INPUT_STATE_MASK;
-			DummyInput.m_PrevWeapon = (Prev.m_PrevWeapon + DummyInput.m_PrevWeapon - m_PgLastKeyboardInput.m_PrevWeapon) & INPUT_STATE_MASK;
+			DummyInput = ActiveEff;
 		}
 		else if(D != m_PgActiveDummy && PgDummyFunctions())
 		{
@@ -6842,6 +6906,7 @@ CNetObj_PlayerInput CTas::StepWorld(const CNetObj_PlayerInput &Input, const CTas
 		pDummy->OnDirectInput(&DummyInput);
 	}
 	m_aPgDummyInputs[0] = Effective;
+	m_PgFirePresses = 0;
 	m_PgLastKeyboardInput = GameClient()->m_Controls.m_aInputData[0];
 	m_PlaygroundTick++;
 	m_Playground.m_GameTick = m_PlaygroundTick;

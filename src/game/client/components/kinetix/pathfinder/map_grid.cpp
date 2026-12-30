@@ -29,7 +29,8 @@ void CBotNet::LoadMapGrid()
 
 	int Width = pGameLayer->m_Width;
 	int Height = pGameLayer->m_Height;
-	if(Width <= 0 || Height <= 0 || Width > PF_MAX_MAP_SIZE || Height > PF_MAX_MAP_SIZE)
+	// Keep the existing allocation budget without rejecting long, narrow maps.
+	if(Width <= 0 || Height <= 0 || Width > PF_MAX_MAP_SIZE * PF_MAX_MAP_SIZE / Height)
 		return;
 
 	IMap *pMap = pGame->Map();

@@ -40,8 +40,6 @@ void CBotNet::PfClearSearchState()
 	std::unordered_map<uint64_t, PfHookCell>().swap(m_PfSearch.m_HookCells);
 	std::vector<uint64_t>().swap(m_PfSearch.m_HookCellOrder);
 	m_PfSearch.m_HookCellOrderHead = 0;
-	m_PfVBranchCache.clear();
-	m_PfVBranchBuilt = 0;
 	m_PfARefined = false;
 	m_PfARefinedInputs.clear();
 	m_PfARefinedPath.clear();
@@ -220,7 +218,9 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 		return false;
 	}
 	m_PfLocalID = ClientId;
-	if(!vParticipants.empty())
+	if(!m_PfUseExactGoal && vParticipants.empty() && g_Config.m_KxPfType == 0 && g_Config.m_KxPfAlgorithm == 0)
+		PfPrepareRacelineWorld(*m_PfBaseWorld, ClientId);
+	else if(!vParticipants.empty())
 	{
 		CGameWorld &World = *m_PfBaseWorld;
 		World.m_LocalClientId = ClientId;
@@ -238,6 +238,21 @@ bool CBotNet::PfResetRunForDummy(vec2 Start, int ClientId)
 	PfThreadStart(std::move(vParticipants));
 	m_PfAStarted = true;
 	return true;
+}
+
+void CBotNet::PfPrepareRacelineWorld(CGameWorld &World, int LocalID)
+{
+	World.m_LocalClientId = LocalID;
+	World.m_WorldConfig.m_PredictFreeze = 1;
+	World.m_WorldConfig.m_PredictWeapons = true;
+	World.m_WorldConfig.m_PredictTeleports = true;
+	World.m_WorldConfig.m_PredictTiles = true;
+	World.m_WorldConfig.m_PredictDDRace = true;
+	// The snapshot only contains pickups in view. Even movement-only paths
+	// must simulate incidental pickups; the toggle controls planning and fire.
+	while(CEntity *pPickup = World.FindFirst(CGameWorld::ENTTYPE_PICKUP))
+		delete pPickup;
+	CTas::AddMapPickups(World);
 }
 
 // kx_pf_paste: copy the found path into the TAS Playground as the current run.
@@ -470,10 +485,50 @@ static double PfNowSec()
 	return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+bool CBotNet::SPfSearchPreview::TakeTip(vec2 Tip)
+{
+	if(m_Tips == MAX_BRANCHES)
+		return false;
+	// Several input/weapon states can produce the same visible line.
+	for(int i = 0; i < m_Tips; ++i)
+		if(distance(m_aTips[i], Tip) < 4.f)
+			return false;
+	m_aTips[m_Tips++] = Tip;
+	return true;
+}
+
+void CBotNet::SPfSearchPreview::AddSegment(vec2 From, vec2 To)
+{
+	// Don't join a portal entrance to its exit across the map.
+	if(From != To && distance(From, To) < 256.f)
+		m_vBranches.emplace_back(From, To);
+}
+
+void CBotNet::PfPublishSearchPreview(bool RealTime, uint64_t RunId, SPfSearchPreview &&Preview)
+{
+	const int Index = RealTime ? 1 : 0;
+	Preview.m_Time = PfNowSec();
+	auto pFrame = std::make_shared<const SPfSearchPreview>(std::move(Preview));
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	const auto &Stats = m_aPfInfoStats[Index];
+	if(!Stats.Running || !RunId || Stats.RunId != RunId)
+		return;
+	auto &Frames = m_aPfPreviewFrames[Index];
+	std::move_backward(Frames.begin(), Frames.end() - 1, Frames.end());
+	Frames.front() = std::move(pFrame);
+}
+
+CBotNet::TPfPreviewFrames CBotNet::PfGetSearchPreview(bool RealTime)
+{
+	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
+	return m_aPfPreviewFrames[RealTime ? 1 : 0];
+}
+
 uint64_t CBotNet::PfInfoBegin(bool RealTime)
 {
 	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
 	const int Index = RealTime ? 1 : 0;
+	m_aPfPreviewFrames[Index] = {};
 	SPfUiStats &Stats = m_aPfInfoStats[Index];
 	Stats = {};
 	if(++m_PfInfoRunSerial == 0)
@@ -488,6 +543,7 @@ void CBotNet::PfInfoClear(bool RealTime)
 {
 	std::lock_guard<std::mutex> Lock(m_PfInfoMutex);
 	const int Index = RealTime ? 1 : 0;
+	m_aPfPreviewFrames[Index] = {};
 	m_aPfInfoStats[Index] = {};
 	m_aPfInfoStartedAt[Index] = 0.0;
 }
@@ -521,6 +577,7 @@ void CBotNet::PfInfoFinish(bool RealTime, uint64_t RunId, uint64_t RetainedBytes
 	SPfUiStats &Stats = m_aPfInfoStats[Index];
 	if(RunId == 0 || Stats.RunId != RunId)
 		return;
+	m_aPfPreviewFrames[Index] = {};
 	if(Stats.Running)
 		Stats.GenerationTime = std::max(0.0, PfNowSec() - m_aPfInfoStartedAt[Index]);
 	Stats.Running = false;
@@ -584,7 +641,7 @@ uint64_t CBotNet::PfInfoRetainedBytes(bool RealTime)
 		Bytes += PfInfoBufferBytes(m_PfFullInputs) + PfInfoBufferBytes(m_PfVPath) + PfInfoBufferBytes(m_PfVHookSegs) +
 			 PfInfoBufferBytes(m_PfARefinedInputs) + PfInfoBufferBytes(m_PfARefinedPath) + PfInfoBufferBytes(m_PfARefinedSegs) +
 			 PfInfoBufferBytes(m_PfVPathRender) + PfInfoBufferBytes(m_PfVHookSegsRender) +
-			 PfInfoBufferBytes(m_PfVBranchSegsRender) + PfInfoBufferBytes(m_PfVBranchCache) +
+			 PfInfoBufferBytes(m_PfVBranchSegsRender) +
 			 PfInfoBufferBytes(m_PfFinishTiles) + PfInfoBufferBytes(m_PfForbiddenTiles) + PfInfoBufferBytes(m_PfCustomFinishTiles);
 		Bytes += (m_PfFlowField ? Cells * sizeof(float) : 0) + (m_pForbiddenGrid ? Cells : 0) + (m_pCustomFinishGrid ? Cells : 0);
 		if(m_pPfRaceTracks)
@@ -1282,8 +1339,69 @@ void CBotNet::RenderPfTileEditor()
 // PATH RENDERING
 // =========================================================
 
+void CBotNet::RenderPfSearchPreview(const TPfPreviewFrames &Frames, bool ShowBranches, bool ShowAttempt, float Alpha, int Played)
+{
+	if(!Frames.front() || Alpha <= 0.f)
+		return;
+	const auto &vAttempt = Frames.front()->m_vAttempt;
+	if(!ShowBranches && (!ShowAttempt || vAttempt.empty()))
+		return;
+	CScreenRect View = Graphics()->GetScreen();
+	View.Expand(6.f);
+	const auto Visible = [&](vec2 A, vec2 B) {
+		return std::max(A.x, B.x) >= View.m_TopLeft.x && std::min(A.x, B.x) <= View.m_BottomRight.x &&
+		       std::max(A.y, B.y) >= View.m_TopLeft.y && std::min(A.y, B.y) <= View.m_BottomRight.y;
+	};
+	if(ShowBranches)
+	{
+		const double Now = PfNowSec();
+		const double Lifetime = Frames.size() * SPfSearchPreview::INTERVAL_MS / 1000.0;
+		for(const auto &pFrame : Frames)
+		{
+			if(!pFrame || Now - pFrame->m_Time >= Lifetime)
+				break;
+			if(pFrame->m_vBranches.empty())
+				continue;
+			const float Fade = 1.f - float((Now - pFrame->m_Time) / Lifetime);
+			IGraphics::CLineItemBatch Batch;
+			Graphics()->LinesBatchBegin(&Batch);
+			Graphics()->SetColor(0.38f, 0.84f, 1.f, Alpha * 0.38f * Fade * Fade);
+			for(const auto &[A, B] : pFrame->m_vBranches)
+			{
+				if(!Visible(A, B))
+					continue;
+				const IGraphics::CLineItem Line(A, B);
+				Graphics()->LinesBatchDraw(&Batch, &Line, 1);
+			}
+			Graphics()->LinesBatchEnd(&Batch);
+		}
+	}
+	if(!ShowAttempt || size_t(Played) + 1 >= vAttempt.size())
+		return;
+	// Draw below the verified path. Highlight the moving end even where both
+	// lines coincide, without confusing this candidate with the playable route.
+	Graphics()->QuadsBegin();
+	Graphics()->SetColor(1.f, 0.65f, 0.17f, Alpha * 0.78f);
+	for(size_t i = size_t(Played) + 1; i < vAttempt.size(); ++i)
+	{
+		const vec2 A = vAttempt[i - 1], B = vAttempt[i];
+		if(A == B || !Visible(A, B) || distance(A, B) >= 256.f)
+			continue;
+		const vec2 Dir = normalize(B - A);
+		const vec2 Perp(Dir.y, -Dir.x);
+		const IGraphics::CFreeformItem Quad(A - Perp, A + Perp, B - Perp, B + Perp);
+		Graphics()->QuadsDrawFreeform(&Quad, 1);
+	}
+	IGraphics::CQuadItem Tip(vAttempt.back(), vec2(9.f, 9.f));
+	Graphics()->QuadsDraw(&Tip, 1);
+	Graphics()->QuadsEnd();
+}
+
 void CBotNet::RenderPathfinderPath()
 {
+	const bool Searching = m_PfState == PF_STATE_RUNNING && !m_PfUseExactGoal;
+	m_aPfWantBranches[0].store(Searching && g_Config.m_KxPfShowBranches, std::memory_order_relaxed);
+	const auto Frames = Searching ? PfGetSearchPreview(false) : TPfPreviewFrames{};
 	std::shared_ptr<const std::vector<SPfRaceTrack>> pTracks;
 	{
 		std::unique_lock<std::mutex> lock(m_PfDataMutex, std::try_to_lock);
@@ -1408,75 +1526,7 @@ void CBotNet::RenderPathfinderPath()
 		Graphics()->LinesEnd();
 	}
 
-	// Other branches (semi-transparent). Nodes are immutable after push, so
-	// the branch segments are cached incrementally: only nodes appended since
-	// the last frame are processed under the data mutex; rendering reads the
-	// renderer-owned cache without locking (was a full O(N) rebuild per frame).
-	if(g_Config.m_KxPfShowBranches)
-	{
-		float HalfWidth = 0.5f + (float)(LineSize - 1) * 0.25f;
-		{
-			std::unique_lock<std::mutex> lock(m_PfDataMutex, std::try_to_lock);
-			if(lock.owns_lock())
-			{
-				const int Total = PfNodeTotal();
-				if(m_PfVBranchBuilt <= Total)
-				{
-					for(int i = m_PfVBranchBuilt; i < Total; i++)
-					{
-						const AStarNode node = PfNodeGet(i);
-						if(node.ParentIdx < 0)
-							continue;
-						const AStarNode parent = PfNodeGet(node.ParentIdx);
-						if(node.PrimIdx == 0)
-						{
-							for(size_t k = 1; k < node.Traj.size(); k++)
-								m_PfVBranchCache.emplace_back(node.Traj[k - 1], node.Traj[k]);
-						}
-						else
-							m_PfVBranchCache.emplace_back(parent.Core.Pos, node.Core.Pos);
-					}
-					m_PfVBranchBuilt = Total;
-				}
-			}
-		}
-		const std::vector<std::pair<vec2, vec2>> &vBranchSegs = m_PfVBranchCache;
-		if(!vBranchSegs.empty())
-		{
-			if(LineSize > 0)
-			{
-				std::vector<IGraphics::CFreeformItem> vQuads;
-				for(const auto &seg : vBranchSegs)
-				{
-					vec2 Dir = normalize(seg.second - seg.first);
-					vec2 Perp = vec2(Dir.y, -Dir.x) * HalfWidth;
-					vQuads.emplace_back(
-						seg.first.x - Perp.x, seg.first.y - Perp.y,
-						seg.first.x + Perp.x, seg.first.y + Perp.y,
-						seg.second.x - Perp.x, seg.second.y - Perp.y,
-						seg.second.x + Perp.x, seg.second.y + Perp.y);
-				}
-				Graphics()->QuadsBegin();
-				for(size_t i = 0; i < vQuads.size(); i++)
-				{
-					Graphics()->SetColor(BaseColor.r, BaseColor.g, BaseColor.b, ConfigAlpha * 0.2f);
-					Graphics()->QuadsDrawFreeform(&vQuads[i], 1);
-				}
-				Graphics()->QuadsEnd();
-			}
-			else
-			{
-				Graphics()->LinesBegin();
-				Graphics()->SetColor(BaseColor.r, BaseColor.g, BaseColor.b, ConfigAlpha * 0.2f);
-				for(const auto &seg : vBranchSegs)
-				{
-					IGraphics::CLineItem Line(seg.first, seg.second);
-					Graphics()->LinesDraw(&Line, 1);
-				}
-				Graphics()->LinesEnd();
-			}
-		}
-	}
+	RenderPfSearchPreview(Frames, g_Config.m_KxPfShowBranches, !tasHasRun && g_Config.m_KxPfShowPath, ConfigAlpha);
 
 	// All tracks belong to one immutable replay, including their initial hook state.
 	const float HalfWidth = 0.5f + (float)(LineSize - 1) * 0.25f;
@@ -1581,8 +1631,9 @@ void CBotNet::RenderPathfinderPath()
 
 	if(m_PfState == PF_STATE_RUNNING && Positions >= 2)
 	{
-		vec2 tip = Position(0, Positions - 1);
-		vec2 Dir = tip - Position(0, Positions - 2);
+		const auto *pAttempt = Frames.front() && Frames.front()->m_vAttempt.size() >= 2 ? &Frames.front()->m_vAttempt : nullptr;
+		vec2 tip = pAttempt ? pAttempt->back() : Position(0, Positions - 1);
+		vec2 Dir = tip - (pAttempt ? (*pAttempt)[pAttempt->size() - 2] : Position(0, Positions - 2));
 		float Len = length(Dir);
 		if(Len > 0.001f)
 		{
@@ -1659,6 +1710,13 @@ bool CBotNet::PfSpectateUpdateCamera(vec2 &outCamPos)
 
 	vec2 tip;
 	bool hasTip = false;
+	const auto Frames = PfGetSearchPreview(false);
+	if(Frames.front() && !Frames.front()->m_vAttempt.empty())
+	{
+		tip = Frames.front()->m_vAttempt.back();
+		hasTip = true;
+	}
+	else
 	{
 		std::unique_lock<std::mutex> lock(m_PfDataMutex, std::try_to_lock);
 		if(lock.owns_lock() && m_PfVPath.size() >= 2)

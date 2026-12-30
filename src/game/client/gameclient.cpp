@@ -826,6 +826,9 @@ bool CGameClient::DummyHammerCanHit(int DummyD, int ActiveD, vec2 *pAim)
 
 bool CGameClient::RequiresExactInputTicks() const
 {
+        // A TAS take consumes one frame per send, including aim-only frames.
+        if(m_Tas.IsRealPlaying())
+                return true;
         if(m_BotNet.m_RtPfState == 1 && m_BotNet.m_RtPfLocalID == m_Snap.m_LocalClientId &&
                 !m_Snap.m_SpecInfo.m_Active && !m_Tas.IsJoined() && !m_Tas.IsRealPlaying())
                 return true;
@@ -863,37 +866,19 @@ int CGameClient::OnSnapInput(int *pData, int Conn, bool Force)
                 return sizeof(Neutral);
         }
 
-        if(Conn == g_Config.m_ClDummy)
-        {
-                // The active real dummy follows its own recorded stream.
-                if(m_Tas.ApplyTasRealDummyInput(Conn, &m_aDummyInput[Conn]))
-                {
-                        mem_copy(pData, &m_aDummyInput[Conn], sizeof(m_aDummyInput[Conn]));
-                        // TAS skips CControls::SnapInput here; keep the HUD-facing
-                        // input (Player Actions) in sync with the replayed input.
-                        // TODO: when kinetix/ is reworked, replace these ad-hoc mirrors
-                        // with a proper input manager: one authoritative stream feeding
-                        // Fake Aim, Player Actions HUD, TAS/dummies and bots.
-                        m_Controls.m_aInputData[Conn] = m_aDummyInput[Conn];
-                        return sizeof(m_aDummyInput[Conn]);
-                }
-                return m_Controls.SnapInput(pData);
-        }
-
-        if(Conn < 0 || Conn >= MAX_DUMMIES)
-                return 0;
-        if(m_aLocalIds[Conn] < 0)
+        if(Conn < 0 || Conn >= MAX_DUMMIES || (Conn != g_Config.m_ClDummy && m_aLocalIds[Conn] < 0))
                 return 0;
 
-        // TAS real replay drives each recorded stream into its real connection.
-        // It runs on the packed input (not m_aInputData) so dummy features see the
-        // normal pipeline for the rest of the tick, but the server gets the take.
+        // Consume each TAS stream exactly once, regardless of which tee owns the
+        // keyboard. Mirror the final packet for Player Actions and prediction.
         if(m_Tas.ApplyTasRealDummyInput(Conn, &m_aDummyInput[Conn]))
         {
                 mem_copy(pData, &m_aDummyInput[Conn], sizeof(m_aDummyInput[Conn]));
                 m_Controls.m_aInputData[Conn] = m_aDummyInput[Conn];
                 return sizeof(m_aDummyInput[Conn]);
         }
+        if(Conn == g_Config.m_ClDummy)
+                return m_Controls.SnapInput(pData);
 
         if(m_BotNet.ApplyHelpersInput(Conn, &m_aDummyInput[Conn]))
         {

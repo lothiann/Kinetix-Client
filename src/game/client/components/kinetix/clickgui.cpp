@@ -2411,14 +2411,37 @@ static SRow g_SettingsRows[] = {
 };
 
 // ---------- Pathfinder panel (7) ----------
+static SRow PfLiveBranchesRow(int *pConfig)
+{
+	SRow Row = BoundRow(ERowType::Toggle, "Live Branches", pConfig);
+	Row.pToolTip = "Show active search branches in blue. Older branches fade out. The orange line shows the current improvement attempt.";
+	return Row;
+}
+
 // "Visuals" visual expandable.
 static SRow g_VisualsChildren[] = {
         {ERowType::Toggle, "Show field", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Toggle, "Show hooks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Show branches", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        PfLiveBranchesRow(&g_Config.m_KxPfShowBranches),
         {ERowType::Toggle, "Show speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 static const char *const g_PfTypeOpts[] = {"Gores", "DDrace (Experimental)"};
+static SRow PfAlgorithmRow(int *pConfig)
+{
+	static const char *const s_apAlgorithms[] = {"Raceline v1", "Blitz v1"};
+	SRow Row = BoundRow(ERowType::Dropdown, "Algorithm", pConfig);
+	Row.pOptions = s_apAlgorithms;
+	Row.optionCount = std::size(s_apAlgorithms);
+	Row.pToolTip = "Raceline uses Retake from the first tick at every effort. Blitz prioritizes fast path generation.";
+	return Row;
+}
+
+static SRow PfWeaponsRow(int *pConfig)
+{
+	SRow Row = BoundRow(ERowType::Toggle, "Use weapons", pConfig);
+	Row.pToolTip = "Allow Raceline to detour for weapon pickups and fire to gain speed.";
+	return Row;
+}
 static const char *const g_PfEffortOpts[] = {"Very Low", "Low", "Medium", "High", "Ultra", "Max"};
 static SRow g_PfFreedomPathChildren[] = {
         {ERowType::Slider, "Ratio", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "x", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -2445,13 +2468,14 @@ struct SPfInfoGraphs
         SRow aTime[3] = {};
         SRow aNodes[2] = {};
         SRow aMemory[2] = {};
-        char aProgressLabel[16] = "Progress";
+        char aProgressLabel[64] = "Progress";
         char aEta[64] = {};
         char aCompressions[64] = {};
         uint64_t RunId = 0;
         int64_t LastSample = 0;
         bool Running = false;
         bool Finished = false;
+        bool ShowShots = false;
 
         SPfInfoGraphs()
         {
@@ -2462,10 +2486,10 @@ struct SPfInfoGraphs
                         Row.pGraph = &aSeries[Graph];
                         aSeries[Graph].Decimals = Decimals;
                 };
-                Init(aProgress[0], PERCENT, "%", "Estimated progress toward the goal.", 1);
+                Init(aProgress[0], PERCENT, "%", "Distance to the goal. At 100% a route exists; improvements continue while Stop is visible.", 1);
                 Init(aProgress[1], TILES, "Tiles", "Covered and estimated total tile distance to the goal.");
                 Init(aTime[0], TIME, "Time", "Duration of the planned inputs, including the approach to Start.", 2);
-                Init(aTime[1], RACE_TIME, "RTime", "Race time since the last Start contact.", 2);
+                Init(aTime[1], RACE_TIME, "RTime", "Best verified Start-to-Finish time. Refinement can change the whole route while running; Stop keeps the current best.", 2);
                 Init(aTime[2], GENERATION_TIME, "GTime", "Time spent generating the route.", 1);
                 Init(aNodes[0], NODES, "Nodes", "Number of search nodes.");
                 Init(aNodes[1], EXPANSIONS, "Expansions", "Number of expanded search nodes.");
@@ -2503,6 +2527,7 @@ static int *PfPerformanceSliderCvar(const SRow *pRow)
         return nullptr;
 }
 static SRow g_PfSettingsChildren[] = {
+        PfWeaponsRow(&g_Config.m_KxPfUseWeapons),
         {ERowType::Custom, "Performance / Threads", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_PfPerformanceChildren, (int)(sizeof(g_PfPerformanceChildren) / sizeof(g_PfPerformanceChildren[0]))},
 };
@@ -2660,14 +2685,16 @@ enum
 {
         PF_ROW_MAIN_SETTINGS,
         PF_ROW_TYPE,
+        PF_ROW_ALGORITHM,
         PF_ROW_EFFORT,
         PF_ROW_DUMMIES,
 };
 static SRow g_PathfinderRows[] = {
         // ---- Main Settings ----
-        KX_CONTAINER_ROW("Main Settings", 3, "Search core settings."),
+        KX_CONTAINER_ROW("Main Settings", 4, "Search core settings."),
         {ERowType::Dropdown, "Type", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfTypeOpts, 2, 0, nullptr, 0,
                 "Choose Gores for a single player or DDrace for a team."},
+        PfAlgorithmRow(&g_Config.m_KxPfAlgorithm),
         {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 0, nullptr, 0,
                 "Search effort (Very Low … Max). Higher values give the search more work to improve its first complete route."},
         {ERowType::Slider, "Dummies", nullptr, false, false, true, 2.0f, 6.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -3113,12 +3140,54 @@ static char g_aMapExploitSrc[1024] = {};
         static const char *const g_TasModeOpts[] = {"Play", "Record"};
         // v6.18: TAS file format. KRX = OpenClient replay JSON (main + dummy).
         static const char *const g_TasFormatOpts[] = {"Kinetix", "KRX"};
-        // TAS Fake Aim: rendered-aim modes for playback (visible in Play mode).
-        static const char *const g_TasFakeAimModeOpts[] = {"Real", "Smooth", "Random", "Robot", "Spin", "Lag"};
-        static SRow g_TasFakeAimChildren[] = {
-                {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_TasFakeAimModeOpts, 6, 0, nullptr, 0,
-                        "Rendered-aim mode used during TAS playback."},
-        };
+// TAS Fake Aim: reuse the Functions controls, not their mutable state or cvars.
+static const char *const g_TasFakeAimModeOpts[] = {"Real", "Smooth", "Random", "Robot", "Spin", "Lag", "Chaos"};
+static_assert(std::size(g_TasFakeAimModeOpts) == CTas::FAKE_AIM_CHAOS + 1);
+
+static SRow TasAimControl(SRow Row, int *pConfig, const char *pToolTip)
+{
+	Row.m_pConfig = pConfig;
+	Row.pToolTip = pToolTip;
+	return Row;
+}
+
+static SRow g_TasFakeAimChildren[] = {
+	[] {
+		SRow Row = BoundRow(ERowType::Dropdown, "Mode", &g_Config.m_KxTasFakeAimMode);
+		Row.pOptions = g_TasFakeAimModeOpts;
+		Row.optionCount = std::size(g_TasFakeAimModeOpts);
+		Row.pToolTip = "Real follows the recording. Smooth rotates between shots and hooks; Robot holds the last one.";
+		return Row;
+	}(),
+	TasAimControl(g_FakeAimChildren[1], &g_Config.m_KxTasFakeAimSpeed, "Spin speed, or playback ticks between updates for Random, Lag and Chaos."),
+	TasAimControl(g_FakeAimChildren[2], &g_Config.m_KxTasFakeAimJitter, "Maximum random offset from the recorded aim in Chaos mode."),
+	TasAimControl(g_FakeAimChildren[3], &g_Config.m_KxTasFakeAimDistCenter, "Distance from the tee in world units. Zero keeps the original distance."),
+	TasAimControl(g_FakeAimChildren[4], &g_Config.m_KxTasFakeAimShowForMe, "Show the effect locally. When off, show the recorded aim."),
+	TasAimControl(g_FakeAimChildren[5], &g_Config.m_KxTasFakeAimShowServerSide, "During real playback, show the exact outgoing aim, including shots and hook launches."),
+	TasAimControl(g_FakeAimChildren[6], &g_Config.m_KxTasFakeAimPredict, "Interpolate Real, Smooth and Spin between ticks for local display only."),
+	TasAimControl({ERowType::Toggle, "Send to Server"}, &g_Config.m_KxTasFakeAimSend,
+		"Send the effect during real playback. Shots and hook launches keep their recorded aim. Never affects playground physics."),
+	TasAimControl({ERowType::Toggle, "Silent"}, &g_Config.m_KxTasSilent,
+		"Keep the cursor under mouse control. This does not change what is sent to the server."),
+	[] {
+		static const char *const s_apChannels[] = {"Real Aim", "Fake Aim"};
+		SRow Row = BoundRow(ERowType::Dropdown, "Aim Channel", &g_Config.m_KxTasSilentAimChannel);
+		Row.pOptions = s_apChannels;
+		Row.optionCount = std::size(s_apChannels);
+		Row.pToolTip = "Follow the recorded TAS cursor or the Fake Aim pattern during playback.";
+		return Row;
+	}(),
+};
+
+static SRow TasFakeAimRow()
+{
+	SRow Row = BoundRow(ERowType::Expandable, "Fake Aim", nullptr);
+	Row.pChildren = g_TasFakeAimChildren;
+	Row.childCount = std::size(g_TasFakeAimChildren);
+	Row.pToolTip = "Apply an aim pattern to Main and recorded dummies during playback.";
+	return Row;
+}
+
         // Auto Rewind/Forward: per-tile auto actions, Record mode only. The
         // Tile dropdown selects the tile being edited; Mode and the tick
         // slider are per tile (0 ticks = disabled).
@@ -3386,8 +3455,7 @@ static SRow g_TasRows[] = {
                 g_TasRewindChildren, (int)(sizeof(g_TasRewindChildren) / sizeof(g_TasRewindChildren[0]))},
         // ---- Play ----
         KX_CONTAINER_ROW("Play", 3, "Playback-only settings."),
-        {ERowType::Expandable, "Fake Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_TasFakeAimChildren, 1,
-                "Spoof the rendered aim during playback."},
+        TasFakeAimRow(),
         {ERowType::Toggle, "Auto Sync Dummies", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Before real-world playback, connect the real dummy connections used by the take."},
         {ERowType::Toggle, "Auto Pathfind Dummies", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
@@ -3426,7 +3494,7 @@ static SRow g_RtVisualsChildren[] = {
         {ERowType::Toggle, "Show Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Toggle, "Show Speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Toggle, "Show Hooks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Show Branches", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        PfLiveBranchesRow(&g_Config.m_KxRtPfShowBranches),
 };
 // v1.56.281: "Reconstruct" expandable — the header checkbox is the master
 // toggle (kx_rt_pf_reconstruct); the trigger slider lives inside it.
@@ -3454,13 +3522,15 @@ static SRow g_RtActionChildren[] = {
         {ERowType::Button, "Stop", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 static SRow g_RtSettingsChildren[] = {
+        PfWeaponsRow(&g_Config.m_KxRtPfUseWeapons),
         {ERowType::Toggle, "Simulate Players", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Simulate nearby players instead of the local tee alone."},
         {ERowType::Custom, "Performance / Threads", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_RtPerformanceChildren, (int)(sizeof(g_RtPerformanceChildren) / sizeof(g_RtPerformanceChildren[0]))},
 };
 static SRow g_RtPathfinderRows[] = {
-        KX_CONTAINER_ROW("Main Settings", 4, "Search core settings."),
+        KX_CONTAINER_ROW("Main Settings", 5, "Search core settings."),
+        PfAlgorithmRow(&g_Config.m_KxRtPfAlgorithm),
         {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 1, nullptr, 0},
         {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtModeOpts, 4, 0, nullptr, 0,
                 "What the planner drives toward: finish, aim, free camera or target client."},
@@ -4188,7 +4258,9 @@ static bool PfInfoRowVisible(const SRow &Row, const SPfInfoGraphs &Info)
 {
         if((Row.type == ERowType::Container && str_comp(Row.pName, "Info") == 0) || Row.pChildren == Info.aTime)
                 return Info.Running || Info.Finished;
-        if(Row.pName == Info.aProgressLabel || Row.pName == Info.aEta || Row.pName == Info.aCompressions ||
+        if(Row.pName == Info.aEta)
+                return Info.Running || (Info.Finished && Info.ShowShots);
+        if(Row.pName == Info.aProgressLabel || Row.pName == Info.aCompressions ||
                 Row.pChildren == Info.aProgress || Row.pChildren == Info.aNodes || Row.pChildren == Info.aMemory)
                 return Info.Running;
         return true;
@@ -4200,6 +4272,12 @@ static void SyncPfMainSettings()
         const int LastRow = g_Config.m_KxPfType == 1 ? PF_ROW_DUMMIES : PF_ROW_EFFORT;
         g_PathfinderRows[PF_ROW_MAIN_SETTINGS].ContainerRows = LastRow - PF_ROW_MAIN_SETTINGS;
         g_PathfinderRows[PF_ROW_TYPE].valueIdx = g_Config.m_KxPfType;
+        g_PathfinderRows[PF_ROW_ALGORITHM].valueIdx = g_Config.m_KxPfAlgorithm;
+        g_RtPathfinderRows[1].valueIdx = g_Config.m_KxRtPfAlgorithm;
+        g_PfSettingsChildren[0].on = g_Config.m_KxPfUseWeapons != 0;
+        g_RtSettingsChildren[0].on = g_Config.m_KxRtPfUseWeapons != 0;
+        g_VisualsChildren[2].on = g_Config.m_KxPfShowBranches != 0;
+        g_RtVisualsChildren[5].on = g_Config.m_KxRtPfShowBranches != 0;
         g_PathfinderRows[PF_ROW_DUMMIES].value = (float)g_Config.m_KxPfDummies;
 }
 
@@ -4207,6 +4285,8 @@ static bool PfRowVisible(const SRow *pRows, int rowCount, int idx)
 {
         if(idx < 0 || idx >= rowCount)
                 return false;
+        if(idx == PF_ROW_ALGORITHM)
+                return g_Config.m_KxPfType == 0;
         if(idx == PF_ROW_DUMMIES)
                 return g_Config.m_KxPfType == 1;
         return PfInfoRowVisible(pRows[idx], g_PfInfoGraphs);
@@ -4277,8 +4357,7 @@ static bool CodeExecRowVisible(const SRow *pRows, int rowCount, int idx)
         return true;
 }
 
-// TAS panel: the "Fake Aim" expandable is a Play-mode tool — hidden while
-// Mode = Record (its children are skipped together with the row).
+// Hide playback-only controls and their children while recording.
 static bool TasRowVisible(const SRow *pRows, int rowCount, int idx)
 {
         if(idx < 0 || idx >= rowCount)
@@ -4353,6 +4432,8 @@ static bool TasVisualsChildVisible(const SRow *pChildren, int childCount, int id
         if(idx < 0 || idx >= childCount)
                 return false;
         const SRow &row = pChildren[idx];
+        if(row.m_pConfig == &g_Config.m_KxPfShowBranches)
+                return g_Config.m_KxPfType == 0;
         if(str_comp(row.pName, "Trajectory") == 0)
         {
                 int Mode = 0;
@@ -4813,8 +4894,7 @@ static void ExecUnloadScript()
         ExecResetScriptState();
 }
 
-// Fake Aim: Speed hidden for Robot (1) and Real (5); Jitter only for Chaos (4).
-// v1.56.247: added Chaos/Real modes, Jitter + Distance from center sliders.
+// Functions and TAS use different persisted mode IDs.
 static bool FakeAimChildVisible(const SRow *pChildren, int childCount, int idx)
 {
         if(idx < 0 || idx >= childCount)
@@ -4829,10 +4909,14 @@ static bool FakeAimChildVisible(const SRow *pChildren, int childCount, int idx)
                         break;
                 }
         }
+        const bool Tas = pChildren == g_TasFakeAimChildren;
+        if(Tas && row.m_pConfig == &g_Config.m_KxTasSilentAimChannel)
+                return !g_Config.m_KxTasSilent;
         if(str_comp(row.pName, "Speed") == 0)
-                return modeIdx != 1 && modeIdx != 5;
+                return Tas ? modeIdx != CTas::FAKE_AIM_REAL && modeIdx != CTas::FAKE_AIM_SMOOTH && modeIdx != CTas::FAKE_AIM_ROBOT :
+                             modeIdx != 1 && modeIdx != 5;
         if(str_comp(row.pName, "Jitter") == 0)
-                return modeIdx == 4;
+                return modeIdx == (Tas ? CTas::FAKE_AIM_CHAOS : 4);
         // v1.56.262: Show Server-Side Aim — visible only when Show for me is on.
         if(str_comp(row.pName, "Show Server-Side Aim") == 0)
         {
@@ -5505,7 +5589,9 @@ static bool VisualRainbowChildVisible(const SRow *pChildren, int childCount, int
                 return false;
         const SRow &ch = pChildren[idx];
         if(pChildren == g_PfSettingsChildren)
-                return true;
+                return ch.m_pConfig != &g_Config.m_KxPfUseWeapons || (g_Config.m_KxPfType == 0 && g_Config.m_KxPfAlgorithm == 0);
+        if(pChildren == g_RtSettingsChildren)
+                return ch.m_pConfig != &g_Config.m_KxRtPfUseWeapons || g_Config.m_KxRtPfAlgorithm == 0;
         bool HasSprite = false, HasRainbowMain = false;
         for(int i = 0; i < childCount; ++i)
         {
@@ -5875,9 +5961,8 @@ static constexpr float OFFSCREEN_MARGIN = 100.0f;
 // collapses (they are pure containers, not on/off switches).
 static bool IsVisualExpandableName(const char *pName, const SPanel *pPanel = nullptr)
 {
-        // v6.18: only the TAS copy is a pure container; Dummy Manager keeps its
-        // historical toggle checkbox on the same row name.
-        if(str_comp(pName, "Dummies") == 0)
+        // Only the TAS copies are pure containers. Other panels keep their toggles.
+        if(str_comp(pName, "Dummies") == 0 || str_comp(pName, "Fake Aim") == 0)
                 return pPanel && str_comp(pPanel->pTitle, "TAS") == 0;
         return str_comp(pName, "Visuals") == 0 ||
                 str_comp(pName, "Optimizations") == 0 ||
@@ -7530,13 +7615,33 @@ static void KxUpdatePfInfoGraphs(SPfInfoGraphs &Info, const CBotNet::SPfUiStats 
         }
         Info.Running = Stats.Running;
         Info.Finished = Stats.Finished;
+        Info.ShowShots = Stats.ReachedFinish && Stats.VerifiedShots >= 0;
         const bool ShowRace = (Stats.Running ? Stats.Started : Stats.ReachedFinish) && Stats.RaceTime >= 0.0;
         Info.aTime[1].pGraph = ShowRace ? &Info.aSeries[SPfInfoGraphs::RACE_TIME] : nullptr;
         Info.aTime[1].visible = ShowRace;
         if(!Info.Running && !Info.Finished)
                 return;
 
-        if(Stats.Eta > 0.0)
+        using Phase = CBotNet::SPfUiStats::ERacelinePhase;
+        const char *pPhase = "Progress";
+        switch(Stats.RacelinePhase)
+        {
+        case Phase::NONE: break;
+        case Phase::SHOTGUN: pPhase = "Retake: shotgun"; break;
+        case Phase::GRENADE: pPhase = "Retake: grenade"; break;
+        case Phase::RETAKE: pPhase = "Retake"; break;
+        case Phase::RETAKE_GRENADE: pPhase = "Retake + grenade"; break;
+        }
+        if(Stats.Running && Stats.ReachedFinish && Stats.RacelinePhase != Phase::NONE)
+                pPhase = "Improving full route";
+        if(Stats.RetakePass > 0)
+                str_format(Info.aProgressLabel, sizeof(Info.aProgressLabel), "%s #%d", pPhase, Stats.RetakePass);
+        else
+                str_copy(Info.aProgressLabel, pPhase, sizeof(Info.aProgressLabel));
+
+        if(Info.ShowShots)
+                str_format(Info.aEta, sizeof(Info.aEta), "Best route: %d shots", Stats.VerifiedShots);
+        else if(Stats.Eta > 0.0)
                 str_format(Info.aEta, sizeof(Info.aEta), "ETA: ~%.1fs", Stats.Eta);
         else
                 str_copy(Info.aEta, "ETA: --", sizeof(Info.aEta));
@@ -7601,7 +7706,7 @@ void CClickGui::UpdatePathfinderLabels()
         auto UpdateContainer = [](SRow *pRows, int Count, const SPfInfoGraphs &Info) {
                 for(int i = 0; i < Count; ++i)
                         if(pRows[i].type == ERowType::Container && str_comp(pRows[i].pName, "Info") == 0)
-                                pRows[i].ContainerRows = Info.Running ? 7 : 3;
+                                pRows[i].ContainerRows = Info.Running ? 7 : (Info.ShowShots ? 4 : 3);
         };
         UpdateContainer(g_PathfinderRows, (int)(sizeof(g_PathfinderRows) / sizeof(g_PathfinderRows[0])), g_PfInfoGraphs);
         UpdateContainer(g_RtPathfinderRows, (int)(sizeof(g_RtPathfinderRows) / sizeof(g_RtPathfinderRows[0])), g_RtPfInfoGraphs);
@@ -8141,14 +8246,6 @@ void CClickGui::UpdateTasRows()
 					}
 				}
 			}
-			else if(str_comp(Row.pName, "Fake Aim") == 0)
-			{
-				Row.on = Tas.FakeAimEnabled();
-				if(Row.pChildren)
-					for(int c = 0; c < Row.childCount; ++c)
-						if(str_comp(Row.pChildren[c].pName, "Mode") == 0)
-							Row.pChildren[c].valueIdx = Tas.FakeAimMode();
-			}
 			else if(str_comp(Row.pName, "Visuals") == 0)
 			{
 				if(Row.pChildren)
@@ -8199,14 +8296,6 @@ void CClickGui::UpdateTasRows()
 				Row.on = g_Config.m_KxTasAutoSyncDummies != 0;
 			else if(str_comp(Row.pName, "Auto Pathfind Dummies") == 0)
 				Row.on = g_Config.m_KxTasAutoPathfindDummies != 0;
-			else if(str_comp(Row.pName, "Fake Aim") == 0)
-			{
-				Tas.SetFakeAimEnabled(Row.on);
-				if(Row.pChildren)
-					for(int c = 0; c < Row.childCount; ++c)
-						if(str_comp(Row.pChildren[c].pName, "Mode") == 0)
-							Tas.SetFakeAimMode(Row.pChildren[c].valueIdx);
-			}
 			else if(str_comp(Row.pName, "Auto Rewind/Forward") == 0)
 			{
 				Tas.SetAutoRfEnabled(Row.on);
@@ -8823,6 +8912,8 @@ void CClickGui::UpdateFunRows()
 	for(SRow &Row : g_FunctionsRows)
 		if(Row.m_pConfig)
 			Sync(Sync, Row);
+	for(SRow &Row : g_TasFakeAimChildren)
+		Sync(Sync, Row);
 	// The layout signature includes the indices of visible children, even when
 	// switching between palettes with the same number of rows.
 	for(SRow &Row : g_VisualsRows)
@@ -9747,7 +9838,6 @@ void CClickGui::OnRender()
                                                 else if(str_comp(Child.pName, "Show Path") == 0) Child.on = g_Config.m_KxRtPfShowPath != 0;
                                                 else if(str_comp(Child.pName, "Show Speed") == 0) Child.on = g_Config.m_KxRtPfShowSpeed != 0;
                                                 else if(str_comp(Child.pName, "Show Hooks") == 0) Child.on = g_Config.m_KxRtPfShowHooks != 0;
-                                                else if(str_comp(Child.pName, "Show Branches") == 0) Child.on = g_Config.m_KxRtPfShowBranches != 0;
                                         }
                                 }
                                 // Settings → IRC/Spoofer top-level expandables are master toggles.
@@ -9766,7 +9856,7 @@ void CClickGui::OnRender()
                                 // Sync children of expandable rows
                                 // v6.17: a row with childCount but no backing array used to
                                 // null-deref here — clamp the loop to rows that have children.
-                                const int SyncChildCount = row.pChildren ? row.childCount : 0;
+                                const int SyncChildCount = row.pChildren && row.pChildren != g_TasFakeAimChildren ? row.childCount : 0;
                                 for(int c = 0; c < SyncChildCount; ++c)
                                 {
                                         SRow &child = row.pChildren[c];
@@ -10268,8 +10358,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 child.on = g_Config.m_KxPfShowField != 0;
                                         else if(str_comp(child.pName, "Show hooks") == 0)
                                                 child.on = g_Config.m_KxPfShowHooks != 0;
-                                        else if(str_comp(child.pName, "Show branches") == 0)
-                                                child.on = g_Config.m_KxPfShowBranches != 0;
                                         else if(str_comp(child.pName, "Show speed") == 0)
                                                 child.on = g_Config.m_KxPfShowSpeed != 0;
                                         // v1.56.280: Real-Time Pathfinder Visuals children
@@ -15337,8 +15425,6 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                 g_Config.m_KxPfShowField = pTarget->on ? 1 : 0;
         else if(str_comp(pTarget->pName, "Show hooks") == 0)
                 g_Config.m_KxPfShowHooks = pTarget->on ? 1 : 0;
-        else if(str_comp(pTarget->pName, "Show branches") == 0)
-                g_Config.m_KxPfShowBranches = pTarget->on ? 1 : 0;
         else if(str_comp(pTarget->pName, "Show speed") == 0)
                 g_Config.m_KxPfShowSpeed = pTarget->on ? 1 : 0;
         // Pathfinder top-level
@@ -15365,8 +15451,6 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
                         g_Config.m_KxRtPfShowHooks = pTarget->on ? 1 : 0;
                 else if(str_comp(pTarget->pName, "Show Field") == 0)
                         g_Config.m_KxRtPfShowField = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Show Branches") == 0)
-                        g_Config.m_KxRtPfShowBranches = pTarget->on ? 1 : 0;
         }
         else if(str_comp(row.pName, "Settings") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
         {
@@ -17723,7 +17807,7 @@ void CClickGui::ApplyInputCommit(void *pRowVoid)
 		*pRow->m_pConfig = std::clamp(str_toint(pRow->m_aInputBuf), (int)pRow->min, (int)pRow->max);
 		return;
 	}
-        if(pRow == &g_RtPathfinderRows[1])
+        if(pRow == &g_RtPathfinderRows[5])
         {
                 g_Config.m_KxRtPfTargetId = str_toint(pRow->m_aInputBuf);
                 return;

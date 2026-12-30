@@ -555,8 +555,36 @@ public:
                 KxPfGMap m_GreedyG;
         };
         PfAStarSearchState m_PfSearch;
+        // Display only: no inputs, simulation worlds or pointers into a worker's frontier.
+        struct SPfSearchPreview
+        {
+                static constexpr int INTERVAL_MS = 20;
+                static constexpr int MAX_BRANCHES = 24;
+                static constexpr int TAIL_TICKS = 24;
+                double m_Time = 0.0;
+                std::vector<vec2> m_vAttempt;
+                std::vector<std::pair<vec2, vec2>> m_vBranches;
+                std::array<vec2, MAX_BRANCHES> m_aTips;
+                int m_Tips = 0;
+
+                bool TakeTip(vec2 Tip);
+                void AddSegment(vec2 From, vec2 To);
+        };
+        using TPfPreviewFrames = std::array<std::shared_ptr<const SPfSearchPreview>, 5>;
+        std::atomic<bool> m_aPfWantBranches[2]{};
+        void PfPublishSearchPreview(bool RealTime, uint64_t RunId, SPfSearchPreview &&Preview);
+        TPfPreviewFrames PfGetSearchPreview(bool RealTime);
+        void RenderPfSearchPreview(const TPfPreviewFrames &Frames, bool ShowBranches, bool ShowAttempt, float Alpha, int Played = 0);
         struct SPfUiStats
         {
+                enum class ERacelinePhase
+                {
+                        NONE,
+                        SHOTGUN,
+                        GRENADE,
+                        RETAKE,
+                        RETAKE_GRENADE,
+                };
                 bool Running = false;
                 bool Finished = false;
                 bool Started = false;
@@ -574,6 +602,9 @@ public:
                 uint64_t RawMemoryBytes = 0;
                 uint64_t Compressions = 0;
                 uint64_t RunId = 0;
+                ERacelinePhase RacelinePhase = ERacelinePhase::NONE;
+                int RetakePass = 0;
+                int VerifiedShots = -1;
         };
         struct SRtPfExternalInput;
         struct SPfParticipant
@@ -607,6 +638,9 @@ public:
                 vec2 ExactGoalPos = vec2(0.0f, 0.0f);
                 int GoalIdx = -1;
                 int Algorithm = 0;
+                // Independent of the legacy search used by TAS exact goals.
+                bool Raceline = false;
+                bool UseWeapons = false;
                 int Effort = 0;
                 int BeamWidth = 0;
                 int Weight = 100;
@@ -722,11 +756,6 @@ public:
         std::vector<vec2> m_PfVPathRender;
         std::vector<PfHookSeg> m_PfVHookSegsRender;
         std::vector<std::pair<vec2, vec2>> m_PfVBranchSegsRender;
-        // v6.15: incremental branch-segment cache (nodes are immutable, so
-        // segments for [0, m_PfVBranchBuilt) never change — only new nodes are
-        // appended per frame under the data mutex; render reads without locks).
-        std::vector<std::pair<vec2, vec2>> m_PfVBranchCache;
-        int m_PfVBranchBuilt = 0;
 
 	int m_PfEditorMode = 0;
 	bool m_PfEditFireHeld = false;
@@ -1054,6 +1083,8 @@ public:
         bool PfSearchCancelled(const PfAStarRunContext &Context) const;
         bool PfRunSearch(PfAStarRunContext &Context, PfChunkResult &Refined);
         bool PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Result);
+        static bool PfRunRacelineSearch(PfAStarRunContext &Context, PfChunkResult &Result);
+        static void PfPrepareRacelineWorld(CGameWorld &World, int LocalID);
         bool PfRunDDraceSearch(PfAStarRunContext &Context, PfChunkResult &Result, std::vector<SPfRaceTrack> &vTracks);
         void PfBuildNodePath(PfAStarSearchState &Search, int GoalIdx, std::vector<vec2> &vPath, std::vector<PfHookSeg> &vHookSegs);
         void PfBuildNodeInputs(PfAStarSearchState &Search, int GoalIdx, std::vector<CNetObj_PlayerInput> &vInputs);
@@ -1183,6 +1214,7 @@ public:
 
 private:
         std::mutex m_PfInfoMutex;
+        std::array<TPfPreviewFrames, 2> m_aPfPreviewFrames{};
         std::array<SPfUiStats, 2> m_aPfInfoStats{};
         std::array<double, 2> m_aPfInfoStartedAt{};
         uint64_t m_PfInfoRunSerial = 0;

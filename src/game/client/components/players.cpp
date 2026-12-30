@@ -104,14 +104,13 @@ float CPlayers::GetPlayerTargetAngle(
         int ClientId,
         float Intra)
 {
-        // Real TAS playback bypasses CControls::SnapInput and feeds each
-        // connection directly. Render Main's fake aim from its playback
-        // stream even when another dummy is currently controlled.
-        if(ClientId >= 0 && ClientId == GameClient()->m_aLocalIds[0] &&
-                GameClient()->m_Tas.IsRealPlaying() && GameClient()->m_Tas.FakeAimActive())
+        // TAS owns all assigned local streams, independent of cl_predict_dummy
+        // and of which connection is currently controlled.
+        if(m_DummyRenderLookupReady && ClientId >= 0 && ClientId < MAX_CLIENTS &&
+                m_aConnectedLocalClient[ClientId] && GameClient()->m_Tas.IsRealPlaying())
         {
                 vec2 TasAim;
-                if(GameClient()->m_Tas.FakeAimOffset(&TasAim) && TasAim != vec2(0.0f, 0.0f))
+                if(GameClient()->m_Tas.FakeAimOffset(m_aLocalDummySlotByClientId[ClientId], &TasAim))
                         return angle(TasAim);
         }
         const int MatchingDummy = m_DummyRenderLookupReady && m_PredictDummyForRender &&
@@ -150,9 +149,8 @@ float CPlayers::GetPlayerTargetAngle(
                         GameClient()->m_BotNet.m_RtPfState == 1 && g_Config.m_KxRtPfFakeAim &&
                         !GameClient()->m_Tas.IsRealPlaying() &&
                         GameClient()->m_Controls.m_RtPfFakeAimRenderActive;
-                if(RtFakeAim || (GameClient()->m_Controls.m_FakeAimRenderActive &&
-                           ((g_Config.m_KxFakeAimShowForMe && g_Config.m_KxFakeAim) ||
-                             GameClient()->m_Tas.FakeAimActive())))
+                if(RtFakeAim || (GameClient()->m_Controls.m_FakeAimRenderActive && !GameClient()->m_Tas.IsRealPlaying() &&
+                           g_Config.m_KxFakeAimShowForMe && g_Config.m_KxFakeAim))
                 {
                         vec2 Direction = normalize(RtFakeAim ? GameClient()->m_Controls.m_RtPfFakeAimRenderOffset :
                                                               GameClient()->m_Controls.m_FakeAimRenderOffset);

@@ -1012,14 +1012,22 @@ All Kinetix settings are `kx_*` cvars, plus the overlay toggle `cl_clickgui`. Th
 | `kx_tas_auto_rf_f_ticks` | TAS Auto RF Freeze: action ticks (0=off) |
 | `kx_tas_auto_rf_t_mode` | TAS Auto RF Teleport: 0=Rewind 1=Forward |
 | `kx_tas_auto_rf_t_ticks` | TAS Auto RF Teleport: action ticks (0=off) |
-| `kx_tas_fake_aim` | TAS Fake Aim: mask the rendered aim of the replaying tee |
-| `kx_tas_fake_aim_mode` | TAS Fake Aim mode: 0=Real 1=Smooth 2=Random 3=Robot 4=Spin 5=Lag |
+| `kx_tas_fake_aim_dist_center` | Fake Aim distance from the tee (0 = original distance) |
+| `kx_tas_fake_aim_jitter` | Maximum Chaos offset in world units |
+| `kx_tas_fake_aim_mode` | TAS Fake Aim mode: 0=Real 1=Smooth 2=Random 3=Robot 4=Spin 5=Lag 6=Chaos |
+| `kx_tas_fake_aim_predict` | Interpolate the local pattern between playback ticks |
+| `kx_tas_fake_aim_send` | Send Fake Aim during real playback, preserving recorded shots and hook launches |
+| `kx_tas_fake_aim_show_for_me` | Show the pattern on replaying tees instead of their recorded aim |
+| `kx_tas_fake_aim_show_server_side` | With Show for me, display the actual outgoing aim during real playback |
+| `kx_tas_fake_aim_speed` | Spin speed or ticks between Random, Lag and Chaos updates |
 | `kx_tas_pause` | TAS: pause state (0=running, 1=paused, toggles) |
 | `kx_tas_record` | TAS: record state (0=off, 1=recording, toggles) |
 | `kx_tas_show_hooks` | TAS Visuals: draw hook segments along the saved path |
 | `kx_tas_show_path` | TAS Visuals: draw the saved path polyline |
 | `kx_tas_show_speed` | TAS Visuals: show speed labels along the saved path |
 | `kx_tas_show_trajectory` | TAS Visuals: simulate and draw the upcoming trajectory of the replay |
+| `kx_tas_silent` | Leave the HUD cursor under mouse control during playback |
+| `kx_tas_silent_aim_channel` | Cursor when Silent is off: 0=Real Aim (recording), 1=Fake Aim (pattern) |
 | `kx_tb_grenade_auto_switch` | TriggerBot grenade: auto switch to this weapon when it has a target |
 | `kx_tb_grenade_clanmate` | TriggerBot grenade: clanmate filter 0=both 1=ignore 2=only |
 | `kx_tb_grenade_dummy` | TriggerBot grenade: dummy filter 0=both 1=ignore 2=only |
