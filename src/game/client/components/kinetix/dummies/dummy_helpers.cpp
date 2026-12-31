@@ -524,58 +524,58 @@ bool CBotNet::ProcessPathfinderGo(CGameClient *pGame, CNetObj_PlayerInput *pInpu
         if(!State.m_PathfinderGoActive)
                 return false;
 
-        vec2 MyPos((float)pGame->m_Snap.m_aCharacters[LocalID].m_Cur.m_X,
-                (float)pGame->m_Snap.m_aCharacters[LocalID].m_Cur.m_Y);
-
-        int botTX = (int)(MyPos.x / 32.0f);
-        int botTY = (int)(MyPos.y / 32.0f);
-        int targetTX = (int)(State.m_PathfinderGoPos.x / 32.0f);
-        int targetTY = (int)(State.m_PathfinderGoPos.y / 32.0f);
-
-        if(botTX == targetTX && botTY == targetTY)
-        {
-                State.m_PathfinderGoActive = false;
-                SetDirection(pGame, Dummy, false, false);
-                pInput->m_Jump = 0;
-                pGame->m_Controls.m_aInputData[Dummy] = *pInput;
-                dbg_msg("botnet", "Reached destination");
-                return true;
-        }
-
-        if(true) // v1.56.258: grid flow always used for PathfinderGo (KxAtkPathfinder removed)
-        {
-                // Shared 5s reload slot with Attack-BranchA (legacy behaviour).
+        // OnMapLoad invalidates the grid. A periodic reload would erase editor marks.
+        if(!m_MapGridLoaded)
                 MaybeReloadMapGrid(0);
 
-                if(m_MapGridLoaded)
-                {
-                        // Recompute the A* field only when target moved, no path yet, or
-                        // the bot ended up on an unreachable tile.
-                        bool needRecalc = (targetTX != State.m_LastTargetTX || targetTY != State.m_LastTargetTY) || !State.m_PathFound;
-                        if(State.m_PathFound && botTX >= 0 && botTY >= 0 && botTX < m_MapWidth && botTY < m_MapHeight)
-                        {
-                                if(m_pfDist[botTY * m_MapWidth + botTX] >= 1e17f)
-                                        needRecalc = true;
-                        }
+        // Floor keeps negative tile centers on their own side of zero. Reject
+        // extreme console arguments before narrowing the float to an int.
+        constexpr int Invalid = -202;
+        const auto Tile = [](float Pos, int Size) {
+                const float Coord = std::floor(Pos / 32.0f);
+                return Coord >= -201 && Coord <= Size + 200 ? (int)Coord : Invalid;
+        };
+        const auto &Cur = pGame->m_Snap.m_aCharacters[LocalID].m_Cur;
+        const int botTX = Tile(Cur.m_X, m_MapWidth), botTY = Tile(Cur.m_Y, m_MapHeight);
+        const int targetTX = Tile(State.m_PathfinderGoPos.x, m_MapWidth), targetTY = Tile(State.m_PathfinderGoPos.y, m_MapHeight);
 
-                        if(needRecalc && IsTileWalkable(targetTX, targetTY))
-                                ComputePathfinder(botTX, botTY, targetTX, targetTY, State);
-
-                        if(State.m_PathFound && (botTX != State.m_LastBotTX || botTY != State.m_LastBotTY))
-                        {
-                                ComputeFlowForTile(botTY, botTX, State);
-                                State.m_LastBotTX = botTX;
-                                State.m_LastBotTY = botTY;
-                        }
-
-                        bool left = false, right = false, jump = false;
-                        GetMovementFromFlow(State, left, right, jump);
-
-                        SetDirection(pGame, Dummy, left, right);
-                        pInput->m_Jump = jump ? 1 : 0;
-                        pInput->m_PlayerFlags |= 1;
-                }
+        bool left = false, right = false, jump = false;
+        if(!m_MapGridLoaded || botTX == Invalid || botTY == Invalid || targetTX == Invalid || targetTY == Invalid)
+        {
+                State.m_PathFound = false;
+                State.m_FlowDir = vec2(0, 0);
         }
+        else if(botTX == targetTX && botTY == targetTY)
+        {
+                State.m_PathfinderGoActive = false;
+                dbg_msg("botnet", "Reached destination");
+        }
+        else
+        {
+                const auto Inside = [this](int x, int y) {
+                        return x >= 0 && y >= 0 && x < m_MapWidth && y < m_MapHeight;
+                };
+                const bool moved = botTX != State.m_LastBotTX || botTY != State.m_LastBotTY;
+                const bool outside = !Inside(botTX, botTY) || !Inside(targetTX, targetTY);
+                bool needRecalc = targetTX != State.m_LastTargetTX || targetTY != State.m_LastTargetTY || !State.m_PathFound;
+                if(outside)
+                        needRecalc |= moved || !IsTileWalkable(targetTX, targetTY);
+                else
+                        needRecalc |= !Inside(State.m_LastBotTX, State.m_LastBotTY) || m_pfDist[botTY * m_MapWidth + botTX] >= 1e17f;
+
+                if(needRecalc)
+                        ComputePathfinder(botTX, botTY, targetTX, targetTY, State);
+                else if(moved)
+                {
+                        ComputeFlowForTile(botTY, botTX, State);
+                        State.m_LastBotTX = botTX;
+                        State.m_LastBotTY = botTY;
+                }
+                GetMovementFromFlow(State, left, right, jump);
+                pInput->m_PlayerFlags |= 1;
+        }
+        SetDirection(pGame, Dummy, left, right);
+        pInput->m_Jump = jump ? 1 : 0;
         pGame->m_Controls.m_aInputData[Dummy] = *pInput;
         return true;
 }

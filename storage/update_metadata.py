@@ -180,7 +180,7 @@ def parse_tas_v3(blob, native_version):
         take(8)
 
     version = number("<H")
-    if version != native_version or version // 10 != 3:
+    if version not in (30, native_version) or version // 10 != 3:
         raise ValueError("unsupported TAS version")
     ticks, spawners, chats, rcons, starts = struct.unpack("<5I", take(20))
     if not 0 < ticks <= 2000000 or max(spawners, chats, rcons) > 100000 or starts > 128:
@@ -191,6 +191,26 @@ def parse_tas_v3(blob, native_version):
     take(TAS_TUNING_ZONES * TAS_TUNING_PARAMS * 4)
     finish = number("<I")
     map_name, description, author, created = (string() for _ in range(4))
+    motions = beams = 0
+    if version == 31:
+        motions = number("<I")
+        if motions > 100000:
+            raise ValueError("invalid map timeline count")
+        for _ in range(motions):
+            values = struct.unpack("<13i", take(52))
+            if not (values[0] >= 0 and -1 <= values[2] <= 49 and 0 <= values[5] < 720 and
+                    -28 <= values[6] <= 28 and 0 <= values[7] <= values[8] <= 288 and
+                    -5 <= values[9] <= 5 and -35 <= values[10] <= 35):
+                raise ValueError("invalid map timeline state")
+            beams += 12 <= values[2] <= 18
+            floats(6)
+            flag()
+            flag()
+        for size in (71, 43):  # active weapon lasers and projectiles at the start
+            count = number("<I")
+            if count > 100000:
+                raise ValueError("invalid transient count")
+            take(count * size)
     slots = {0}
     for _ in range(ticks):
         take(76)  # Input and core position, velocity, hook and weapon.
@@ -329,6 +349,7 @@ def parse_tas_v3(blob, native_version):
     return {
         "Map": map_name, "Description": description, "Author": author,
         "Created": created, "Version": str(version), "Ticks": str(ticks),
+        "Timeline": f"{snapshot_tick}t | {beams} beams | {motions - beams} other" if motions else None,
         "Dummies": len(slots), "Used": ", ".join(used) or None,
         "FinishTicks": None if finish == 0xffffffff else finish,
     }, 3
@@ -401,6 +422,7 @@ def update_tas():
             "used": header.get("Used"),
             "ticks": int(header["Ticks"]) if header.get("Ticks", "").isdigit() else None,
             "finish_ticks": header.get("FinishTicks"),
+            "timeline": header.get("Timeline"),
             "updated": updated,
             "created": header.get("Created", updated),
         })

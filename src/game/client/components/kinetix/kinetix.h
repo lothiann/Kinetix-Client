@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,7 @@
 
 class CCharacter;
 class CGameWorld;
+struct SMapMotion;
 class CHelpersController;
 class CRtPfSimulationSnapshot;
 
@@ -622,13 +624,16 @@ public:
                 int LocalID = -1;
                 std::vector<SPfParticipant> m_vParticipants; // empty for Gores, RT and TAS preparation
                 int SimStartTick = 0;
-                PfAState RootCore;
+                PfAState RootCore{};
                 int RootFreeze = 0;
                 int RootJumpedTotal = 0;
                 const std::vector<vec2> *pGoalTiles = nullptr;
                 const float *pFlowField = nullptr;
                 const unsigned char *pForbiddenGrid = nullptr;
                 const unsigned char *pCustomFinishGrid = nullptr;
+                // Outside paint is local to a world tile, unlike the repeating game layer.
+                std::vector<vec2> vOutsideForbidden;
+                std::vector<vec2> vOutsideFinish;
                 int MapWidth = 0;
                 int MapHeight = 0;
                 vec2 TargetPoint = vec2(0.0f, 0.0f);
@@ -746,6 +751,7 @@ public:
         CGameWorld *m_PfBaseWorld = nullptr;
         CGameWorld *m_PfSimWorld = nullptr;
         int m_PfSimStartTick = 0;
+        std::shared_ptr<const std::vector<SMapMotion>> m_pPfMapTimeline;
         int m_PfLocalID = -1;
         std::thread m_PfThread;
         std::atomic<bool> m_PfThreadRunning{false};
@@ -788,6 +794,8 @@ public:
 	std::atomic<bool> m_RtPfSearchDone{false};     // current root's search completed (success or exhaustion)
 	bool m_RtPfAnchorPosted = false;               // one search attempt per anchor; prevents per-tick RT search starvation
 	std::mutex m_RtPfDataMutex; // guards the plan + the worker-to-main mailbox
+	std::condition_variable m_RtPfBufferChanged;
+	bool m_RtPfFollowing = false; // only a rolling point plan may discard played packets
 	// The plan — written ONLY by the main thread (UpdateRtPathfinder commits
 	// the chunks the worker generates).
 	std::vector<CNetObj_PlayerInput> m_RtPfInputs; // inputs[m] applied at plan tick m

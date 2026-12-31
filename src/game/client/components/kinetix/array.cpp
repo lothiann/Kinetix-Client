@@ -2805,9 +2805,11 @@ static bool AgentReadFile(const std::string &Path, std::string &Out, std::string
 
 static bool AgentWriteFile(const std::string &Path, const std::string &Data, std::string &Err)
 {
-	const size_t Slash = Path.find_last_of('/');
-	if(Slash != std::string::npos && Slash > 0)
-		fs_makedir_rec_for(Path.substr(0, Slash).c_str());
+	if(Path.empty() || fs_makedir_rec_for(Path.c_str()) != 0)
+	{
+		Err = "cannot create parent directories";
+		return false;
+	}
 	IOHANDLE File = io_open(Path.c_str(), IOFLAG_WRITE);
 	if(!File)
 	{

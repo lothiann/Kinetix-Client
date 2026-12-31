@@ -22,6 +22,14 @@ public:
 	bool Match(CDragger *pDragger);
 	void Read(const CLaserData *pData);
 	float GetStrength() const { return m_Strength; }
+	int TargetId() const { return m_TargetId; }
+	vec2 MoverVelocity() const { return m_Core; }
+	void RestoreMover(vec2 Pos, vec2 Velocity, int Target)
+	{
+		m_Pos = Pos;
+		m_Core = Velocity;
+		m_TargetId = Target;
+	}
 
 	void Tick() override;
 };

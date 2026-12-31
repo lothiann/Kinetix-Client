@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <climits>
 #include <iomanip>
 #include <limits>
@@ -66,12 +67,15 @@ void CTasState::CompressHistoryPayload()
 	vProjectiles.Compress();
 	vLasers.Compress();
 	vPickups.Compress();
+	vMapTimeline.Compress();
+	vSwitchers.Compress();
 	vCharacterOrder.Compress();
 }
 
 size_t CTasState::PayloadMemoryBytes() const
 {
 	return vProjectiles.MemoryBytes() + vLasers.MemoryBytes() + vPickups.MemoryBytes() +
+		vMapTimeline.MemoryBytes() + vSwitchers.MemoryBytes() +
 		vCharacterOrder.MemoryBytes() + vSpawnedEnts.capacity() * sizeof(SSpawnedEntSnapshot) +
 		vDummies.capacity() * sizeof(STasDummyState);
 }
@@ -79,6 +83,7 @@ size_t CTasState::PayloadMemoryBytes() const
 size_t CTasState::PayloadUncompressedBytes() const
 {
 	return vProjectiles.UncompressedBytes() + vLasers.UncompressedBytes() + vPickups.UncompressedBytes() +
+		vMapTimeline.UncompressedBytes() + vSwitchers.UncompressedBytes() +
 		vCharacterOrder.UncompressedBytes() + vSpawnedEnts.size() * sizeof(SSpawnedEntSnapshot) +
 		vDummies.size() * sizeof(STasDummyState);
 }
@@ -111,6 +116,7 @@ void CTas::OnReset()
 	m_TakeFromFile = false;
 	UnpickFile();
 	m_vSpawnerRecords.clear();
+	m_vSpawnedTiles.clear();
 	m_Spawner = STasSpawnerSettings{};
 	m_SpawnerHasPrev = false;
 	m_SpawnerPrevPos = vec2(0.0f, 0.0f);
@@ -151,6 +157,33 @@ int CTas::TakeDummyCount() const
 	for(bool Slot : aSlots)
 		Count += Slot ? 1 : 0;
 	return Count;
+}
+
+void CTas::TimelineInfo(char *pBuffer, int Size) const
+{
+	const auto &Start = m_Recording ? m_RecordStart : m_SavedStart;
+	const auto &vObjects = Start.vMapTimeline.Items();
+	if(!m_Recording && m_SavedTimelineRequired < 0)
+		m_SavedTimelineRequired = NeedsMapTimeline();
+	if(m_TimelineUnavailable)
+		str_copy(pBuffer, "Timeline: no matching phase", Size);
+	else if(m_RealPlaying && !m_RealIdx && m_TimelineInputTick >= 0)
+	{
+		const int Wait = std::max(0, m_TimelineInputTick - Client()->PredGameTick(g_Config.m_ClDummy));
+		str_format(pBuffer, Size, "Timeline: sync %dt (%.2fs)", Wait, Wait / 50.0);
+	}
+	else if(vObjects.empty() || (!m_Recording && !m_SavedTimelineRequired))
+		str_copy(pBuffer, "Timeline: none", Size);
+	else
+	{
+		int Beams = 0, Predicted = 0;
+		for(const auto &Object : vObjects)
+		{
+			Beams += Object.IsLight();
+			Predicted += Object.IsLight() && !Object.m_Observed;
+		}
+		str_format(pBuffer, Size, "Timeline: %dt | %d beams%s | %d other", Start.Tick, Beams, Predicted ? " (est.)" : "", (int)vObjects.size() - Beams);
+	}
 }
 
 int CTas::TakeFinishTicks() const
@@ -259,7 +292,7 @@ void CTas::OnUpdate()
 
 	// Map changed underneath us — the playground's collision pointer would be
 	// stale, so drop the playground (the recordings stay in memory).
-	if(GameClient()->m_PredictedWorld.Collision() != m_Playground.Collision())
+	if(GameClient()->m_PredictedWorld.Collision() != m_pJoinedCollision)
 	{
 		// A new map means a new tuning list: re-seed on the next join.
 		m_PgTuningInit = false;
@@ -347,20 +380,6 @@ static void SpawnPlaygroundHammerHit(CGameClient *pGame, vec2 Pos, float Scale)
 void CTas::OnRender()
 {
 	RenderVisuals();
-
-	// v6.2: CCollision::SetCollisionAt writes into the map's own game layer
-	// data, but the map renderer keeps pre-built GPU buffers — rebuild them so
-	// spawned/removed tiles appear exactly like normal map tiles (including
-	// with cl_overlay_entities = 100).
-	if(m_TileVisualDirty)
-	{
-		m_TileVisualDirty = false;
-		if(GameClient()->Layers() && GameClient()->Layers()->GameLayer())
-		{
-			GameClient()->m_MapLayersBackground.RefreshLayers();
-			GameClient()->m_MapLayersForeground.RefreshLayers();
-		}
-	}
 
 	if(!m_Joined)
 		return;
@@ -467,6 +486,24 @@ void CTas::OnRender()
 			Graphics()->QuadsEnd();
 		}
 	}
+
+	// Draw the same phase that the private world tested, even while paused.
+	for(const auto &Object : m_Playground.MapTimeline())
+	{
+		if(Object.m_Kind < 0 || !Object.m_Enabled)
+			continue;
+		const bool Door = Object.m_Kind == ENTITY_DOOR;
+		const bool Turret = Object.m_Kind >= ENTITY_PLASMAE && Object.m_Kind <= ENTITY_PLASMAU;
+		const int Type = Door ? LASERTYPE_DOOR : Object.IsLight() ? LASERTYPE_FREEZE : Turret ? LASERTYPE_GUN : LASERTYPE_DRAGGER;
+		const int Outer = Door ? g_Config.m_ClLaserDoorOutlineColor : Type == LASERTYPE_DRAGGER ? g_Config.m_ClLaserDraggerOutlineColor : g_Config.m_ClLaserFreezeOutlineColor;
+		const int Inner = Door ? g_Config.m_ClLaserDoorInnerColor : Type == LASERTYPE_DRAGGER ? g_Config.m_ClLaserDraggerInnerColor : g_Config.m_ClLaserFreezeInnerColor;
+		pGame->m_Items.RenderLaser(Turret ? Object.m_Pos : Object.m_End, Object.m_Pos,
+			color_cast<ColorRGBA>(ColorHSLA(Outer).WithAlpha(1.f)), color_cast<ColorRGBA>(ColorHSLA(Inner).WithAlpha(1.f)), 1.f, (float)m_PlaygroundTick, Type);
+	}
+	for(auto *p = m_Playground.FindFirst(CGameWorld::ENTTYPE_PLASMA); p; p = p->TypeNext())
+		if(!SpawnerOwnsEntity(p))
+			pGame->m_Items.RenderLaser(p->m_Pos, p->m_Pos, color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClLaserFreezeOutlineColor)),
+				color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClLaserFreezeInnerColor)), 1.f, (float)m_PlaygroundTick, LASERTYPE_PLASMA);
 
 	// Playground laser beams — rifle shots and the DDRace shotgun are both CLaser
 	// entities; CItems::RenderLaser(CLaserData*) times off the real client
@@ -590,37 +627,50 @@ void CTas::RenderPlaygroundNamePlates()
 	}
 }
 
-// Spawned tele/speedup tiles for maps without those layers. Called from
+// The playground owns a private collision copy. Refreshing the live map
+// buffers cannot display its edits, including visual-only tiles. Called from
 // CKinetixLines::OnRender — i.e. AFTER m_MapLayersForeground — so the tiles
 // stack like the native entity layers: ABOVE players and items.
 void CTas::RenderSpawnedTilesOverlay()
 {
-	if(!m_Joined)
+	if(!m_Joined || m_vSpawnedTiles.empty())
 		return;
 	CGameClient *pGame = GameClient();
+	Graphics()->MapScreenToInterface(pGame->m_Camera.m_Center.x, pGame->m_Camera.m_Center.y, pGame->m_Camera.m_Zoom);
+
+	CScreenRect Visible = Graphics()->GetScreen();
+	Visible.Expand(36.0f);
+	// Dim the repeated border under edits, without hiding the tee behind
+	// a solid background on traversable cells (including explicit air).
+	Graphics()->TextureClear();
+	Graphics()->QuadsBegin();
+	Graphics()->SetColor(0.12f, 0.12f, 0.12f, 0.55f);
+	for(const SSpawnedTile &T : m_vSpawnedTiles)
+	{
+		if(!Visible.Inside(T.m_Pos) || (!T.m_Outside && T.m_Tile != TILE_AIR))
+			continue;
+		const IGraphics::CQuadItem Quad(T.m_Pos.x, T.m_Pos.y, 32.0f, 32.0f);
+		Graphics()->QuadsDrawTL(&Quad, 1);
+	}
+	Graphics()->QuadsEnd();
 
 	// Speedup arrows: exactly what CRenderMap::RenderSpeedupOverlay draws for
 	// native tiles — the speedup arrow sprite from the game data, rotated.
 	for(const SSpawnedTile &T : m_vSpawnedTiles)
 	{
-		if(!T.m_SpeedupSet || !T.m_SpeedupSelfDraw)
+		if(!Visible.Inside(T.m_Pos) || T.m_Tile != TILE_SPEED_BOOST)
 			continue;
-		int Type = 0, Force = 0, MaxSpeed = 0, Angle = 0;
-		m_Playground.Collision()->GetSpeedupTileAt(T.m_Pos.x + 16.0f, T.m_Pos.y + 16.0f, &Type, &Force, &MaxSpeed, &Angle);
-		if(!Force && !MaxSpeed)
-			continue;
-		Graphics()->MapScreenToInterface(pGame->m_Camera.m_Center.x, pGame->m_Camera.m_Center.y, pGame->m_Camera.m_Zoom);
 		Graphics()->TextureClear();
 		Graphics()->TextureSet(g_pData->m_aImages[IMAGE_SPEEDUP_ARROW].m_Id);
 		Graphics()->QuadsBegin();
 		Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
 		Graphics()->SelectSprite(SPRITE_SPEEDUP_ARROW);
-		Graphics()->QuadsSetRotation(Angle * (pi / 180.0f));
+		Graphics()->QuadsSetRotation(T.m_SpeedupAngle * (pi / 180.0f));
 		Graphics()->DrawSprite(T.m_Pos.x + 16.0f, T.m_Pos.y + 16.0f, 35.0f);
 		Graphics()->QuadsEnd();
 	}
 
-	// Tele tiles: draw with the NATIVE entity texture using the exact
+	// Game, tune and tele tiles: draw with the native entity texture using the
 	// CRenderMap::RenderTelemap atlas math (same sprites, same top-left
 	// anchored quads → same alignment).
 	{
@@ -632,7 +682,6 @@ void CTas::RenderSpawnedTilesOverlay()
 		const float TexSize = 1024.0f;
 		const float Frac = (1.25f / TexSize) * (1 / FinalTilesetScale);
 		const float Nudge = (0.5f / TexSize) * (1 / FinalTilesetScale);
-		Graphics()->MapScreenToInterface(pGame->m_Camera.m_Center.x, pGame->m_Camera.m_Center.y, pGame->m_Camera.m_Zoom);
 		Graphics()->TextureSet(pGame->m_MapImages.GetEntities(MAP_IMAGE_ENTITY_LAYER_TYPE_ALL_EXCEPT_SWITCH));
 		if(TexArrays)
 			Graphics()->QuadsTex3DBegin();
@@ -641,7 +690,7 @@ void CTas::RenderSpawnedTilesOverlay()
 		Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
 		for(const SSpawnedTile &T : m_vSpawnedTiles)
 		{
-			if(!T.m_TeleSet || !T.m_TeleSelfDraw || !T.m_Tile)
+			if(!Visible.Inside(T.m_Pos) || !T.m_Tile || T.m_Tile == TILE_SPEED_BOOST)
 				continue;
 			const int Index = T.m_Tile;
 			const int tx = Index % 16;
@@ -689,7 +738,7 @@ void CTas::RenderSpawnedTilesOverlay()
 		// Number overlay on top, centered like the native tele overlay.
 		for(const SSpawnedTile &T : m_vSpawnedTiles)
 		{
-			if(!T.m_TeleSet || !T.m_TeleSelfDraw || !T.m_Number)
+			if(!Visible.Inside(T.m_Pos) || !T.m_Number)
 				continue;
 			char aBuf[16];
 			str_format(aBuf, sizeof(aBuf), "%d", T.m_Number);
@@ -1287,7 +1336,13 @@ bool CTas::SpawnerKill()
 	if(!m_Joined)
 		return false;
 
-	const vec2 Pos = SpawnerTargetPos();
+	vec2 Pos = SpawnerTargetPos();
+	if(m_Spawner.m_Mode == TAS_SPAWN_MODE_TILE)
+	{
+		Pos = vec2(floorf(Pos.x / 32) * 32, floorf(Pos.y / 32) * 32);
+		if(!m_Playground.Collision() || !m_Playground.Collision()->CanPlaceTasTile(Pos))
+			return false;
+	}
 	if(m_Recording)
 	{
 		STasSpawnerEvent Event;
@@ -1335,29 +1390,19 @@ bool CTas::SpawnerKill()
 		CCollision *pColl = m_Playground.Collision();
 		if(!pColl)
 			return false;
-		const int Index = pColl->GetPureMapIndex(Pos.x + 16.0f, Pos.y + 16.0f);
 		for(int i = (int)m_vSpawnedTiles.size() - 1; i >= 0; --i)
 		{
 			const SSpawnedTile &T = m_vSpawnedTiles[i];
-			if(T.m_Index != Index)
+			if(T.m_Pos != Pos)
 				continue;
-			if(T.m_Physics)
-			{
-				pColl->SetCollisionAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTile);
-				if(T.m_TuneSet)
-					pColl->RestoreTuneTileAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTuneType, T.m_OldTuneNumber);
-				if(T.m_TeleSet)
-					pColl->RestoreTeleTileAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTeleType, T.m_OldTeleNumber);
-				if(T.m_SpeedupSet)
-					pColl->RestoreSpeedupAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldSpeedupType, T.m_OldSpeedupForce, T.m_OldSpeedupMaxSpeed, T.m_OldSpeedupAngle);
-			}
-				m_vSpawnedTiles.erase(m_vSpawnedTiles.begin() + i);
-				Removed = true;
-				m_TileVisualDirty = true;
-			}
+			T.Restore(*pColl);
+			m_vSpawnedTiles.erase(m_vSpawnedTiles.begin() + i);
+			Removed = true;
+		}
+		SpawnerSyncTuneZones();
 		for(auto It = m_vSpawnerRecords.begin(); It != m_vSpawnerRecords.end();)
 		{
-			if(It->m_Mode == TAS_SPAWN_MODE_TILE && (int)It->m_Pos.x == (int)Pos.x && (int)It->m_Pos.y == (int)Pos.y)
+			if(It->m_Mode == TAS_SPAWN_MODE_TILE && It->m_Pos == Pos)
 				It = m_vSpawnerRecords.erase(It);
 			else
 				++It;
@@ -2771,11 +2816,9 @@ bool CTas::SpawnerSpawnTile(const STasSpawnerSettings &S, vec2 Pos, int Tick, bo
 		return false;
 
 	const vec2 TilePos(floorf(Pos.x / 32.0f) * 32.0f, floorf(Pos.y / 32.0f) * 32.0f);
-	const int Index = pColl->GetPureMapIndex(TilePos.x + 16.0f, TilePos.y + 16.0f);
-	// Only require the index to be inside the game layer: TileExists() is about
-	// freeze/tele/laser tiles, so using it here refused to place a tile on air.
-	if(Index < 0 || Index >= pColl->GetWidth() * pColl->GetHeight())
+	if(!pColl->CanPlaceTasTile(TilePos))
 		return false;
+	const bool Outside = TilePos.x < 0 || TilePos.y < 0 || TilePos.x >= pColl->GetWidth() * 32.0f || TilePos.y >= pColl->GetHeight() * 32.0f;
 
 	const int TileId = std::clamp(S.m_Tile, 0, 255);
 	// Layer dispatch: tele tiles live in the tele layer, the speedup tile in
@@ -2791,50 +2834,41 @@ bool CTas::SpawnerSpawnTile(const STasSpawnerSettings &S, vec2 Pos, int Tick, bo
 	for(auto It = m_vSpawnedTiles.begin(); It != m_vSpawnedTiles.end(); ++It)
 	{
 		const SSpawnedTile &T = *It;
-		if(T.m_Index != Index)
+		if(T.m_Pos != TilePos)
 			continue;
-		if(T.m_Physics)
-		{
-			const float X = TilePos.x + 16.0f, Y = TilePos.y + 16.0f;
-			pColl->SetCollisionAt(X, Y, T.m_OldTile);
-			if(T.m_TuneSet)
-				pColl->RestoreTuneTileAt(X, Y, T.m_OldTuneType, T.m_OldTuneNumber);
-			if(T.m_TeleSet)
-				pColl->RestoreTeleTileAt(X, Y, T.m_OldTeleType, T.m_OldTeleNumber);
-			if(T.m_SpeedupSet)
-				pColl->RestoreSpeedupAt(X, Y, T.m_OldSpeedupType, T.m_OldSpeedupForce, T.m_OldSpeedupMaxSpeed, T.m_OldSpeedupAngle);
-		}
+		T.Restore(*pColl);
 		m_vSpawnedTiles.erase(It);
 		break;
 	}
 
-	const int OldTile = pColl->GameLayer()[Index].m_Index;
 	SSpawnedTile T;
-	T.m_Index = Index;
-	T.m_OldTile = OldTile;
+	T.m_Outside = Outside;
 	T.m_Tile = TileId;
 	T.m_Number = TileUsesNumber ? TileNumber : 0;
 	T.m_Physics = S.m_TilePhysics;
 	T.m_Tick = Tick;
 	T.m_Pos = TilePos;
+	T.m_SpeedupAngle = std::clamp(S.m_SpeedupAngle, 0, 359);
 	if(S.m_TilePhysics)
 	{
+		const int Index = Outside ? pColl->AddTasOutsideTile(TilePos) : pColl->GetPureMapIndex(TilePos.x + 16, TilePos.y + 16);
+		if(Index < 0)
+			return false;
+		T.m_Index = Index;
+		T.m_OldTile = pColl->GetTileIndex(Index);
 		if(IsTeleTile)
 		{
 			T.m_TeleSet = true;
-			// Without a native tele layer the map renderer has nothing to
-			// draw — the TAS renderer draws the tile itself.
-			T.m_TeleSelfDraw = !(GameClient()->Layers() && GameClient()->Layers()->TeleLayer());
-			T.m_OldTeleType = pColl->GetTeleTileTypeAt(TilePos.x + 16.0f, TilePos.y + 16.0f);
-			T.m_OldTeleNumber = 0;
+			if(const CTeleTile *pTele = pColl->TeleLayer())
+			{
+				T.m_OldTeleType = pTele[Index].m_Type;
+				T.m_OldTeleNumber = pTele[Index].m_Number;
+			}
 			pColl->SetTeleTileAt(TilePos.x + 16.0f, TilePos.y + 16.0f, TileId, T.m_Number);
 		}
 		else if(IsSpeedupTile)
 		{
 			T.m_SpeedupSet = true;
-			// Without a native speedup layer the map renderer has nothing to
-			// draw — the TAS renderer draws the arrow itself.
-			T.m_SpeedupSelfDraw = !(GameClient()->Layers() && GameClient()->Layers()->SpeedupLayer());
 			pColl->GetSpeedupTileAt(TilePos.x + 16.0f, TilePos.y + 16.0f, &T.m_OldSpeedupType, &T.m_OldSpeedupForce, &T.m_OldSpeedupMaxSpeed, &T.m_OldSpeedupAngle);
 			pColl->SetSpeedupAt(TilePos.x + 16.0f, TilePos.y + 16.0f, S.m_SpeedupForce, S.m_SpeedupMaxSpeed, S.m_SpeedupAngle);
 		}
@@ -2845,21 +2879,26 @@ bool CTas::SpawnerSpawnTile(const STasSpawnerSettings &S, vec2 Pos, int Tick, bo
 			if(TileId == TILE_TUNE)
 			{
 				T.m_TuneSet = true;
-				const int OldZone = pColl->GetTuneZoneAt(TilePos.x + 16.0f, TilePos.y + 16.0f);
-				if(OldZone > 0)
+				if(const CTuneTile *pTune = pColl->TuneLayer())
 				{
-					T.m_OldTuneType = TILE_TUNE + ENTITY_OFFSET;
-					T.m_OldTuneNumber = OldZone;
+					T.m_OldTuneType = pTune[Index].m_Type;
+					T.m_OldTuneNumber = pTune[Index].m_Number;
 				}
 				pColl->SetTuneZoneAt(TilePos.x + 16.0f, TilePos.y + 16.0f, T.m_Number);
 			}
 		}
 	}
 	m_vSpawnedTiles.push_back(T);
-	m_TileVisualDirty = true;
+	SpawnerSyncTuneZones();
 
 	if(Record)
 	{
+		// The timeline keeps the history; a new take must capture only the
+		// current tile, even after replacing it and killing the new group.
+		m_vSpawnerRecords.erase(std::remove_if(m_vSpawnerRecords.begin(), m_vSpawnerRecords.end(), [TilePos](const STasSpawnerRecord &R) {
+			return R.m_Mode == TAS_SPAWN_MODE_TILE && R.m_Pos == TilePos;
+		}),
+			m_vSpawnerRecords.end());
 		STasSpawnerRecord Rec;
 		Rec.m_Tick = Tick;
 		Rec.m_Mode = S.m_Mode;
@@ -2873,30 +2912,48 @@ bool CTas::SpawnerSpawnTile(const STasSpawnerSettings &S, vec2 Pos, int Tick, bo
 	return true;
 }
 
+void CTas::SSpawnedTile::Restore(CCollision &Collision) const
+{
+	if(!m_Physics || m_Index < 0 || !Collision.CanPlaceTasTile(m_Pos))
+		return;
+	if(m_Outside)
+	{
+		Collision.RemoveTasOutsideTile(m_Pos);
+		return;
+	}
+	const float X = m_Pos.x + 16, Y = m_Pos.y + 16;
+	if(m_Index >= Collision.GetWidth() * Collision.GetHeight() || Collision.GetPos(m_Index) != vec2(X, Y))
+		return;
+	Collision.SetCollisionAt(X, Y, m_OldTile);
+	if(m_TuneSet)
+		Collision.RestoreTuneTileAt(X, Y, m_OldTuneType, m_OldTuneNumber);
+	if(m_TeleSet)
+		Collision.RestoreTeleTileAt(X, Y, m_OldTeleType, m_OldTeleNumber);
+	if(m_SpeedupSet)
+		Collision.RestoreSpeedupAt(X, Y, m_OldSpeedupType, m_OldSpeedupForce, m_OldSpeedupMaxSpeed, m_OldSpeedupAngle);
+}
+
+void CTas::SpawnerSyncTuneZones()
+{
+	m_Playground.m_WorldConfig.m_UseTuneZones = m_PgUseTuneZones || std::any_of(m_vSpawnedTiles.begin(), m_vSpawnedTiles.end(), [](const SSpawnedTile &T) { return T.m_TuneSet; });
+}
+
 void CTas::SpawnerRestoreTakeTiles(int Tick)
 {
 	CCollision *pColl = m_Playground.Collision();
 	if(!pColl || !pColl->GameLayer())
 		return;
 	for(auto It = m_vSpawnedTiles.rbegin(); It != m_vSpawnedTiles.rend(); ++It)
-	{
-		const SSpawnedTile &T = *It;
-		if(!T.m_Physics || T.m_Index < 0 || T.m_Index >= pColl->GetWidth() * pColl->GetHeight())
-			continue;
-		const float X = T.m_Pos.x + 16.0f, Y = T.m_Pos.y + 16.0f;
-		pColl->SetCollisionAt(X, Y, T.m_OldTile);
-		if(T.m_TuneSet)
-			pColl->RestoreTuneTileAt(X, Y, T.m_OldTuneType, T.m_OldTuneNumber);
-		if(T.m_TeleSet)
-			pColl->RestoreTeleTileAt(X, Y, T.m_OldTeleType, T.m_OldTeleNumber);
-		if(T.m_SpeedupSet)
-			pColl->RestoreSpeedupAt(X, Y, T.m_OldSpeedupType, T.m_OldSpeedupForce, T.m_OldSpeedupMaxSpeed, T.m_OldSpeedupAngle);
-	}
+		It->Restore(*pColl);
 	m_vSpawnedTiles.clear();
-	m_TileVisualDirty = true;
+	SpawnerSyncTuneZones();
+	m_vSpawnerRecords.erase(std::remove_if(m_vSpawnerRecords.begin(), m_vSpawnerRecords.end(), [](const STasSpawnerRecord &R) {
+		return R.m_Mode == TAS_SPAWN_MODE_TILE;
+	}),
+		m_vSpawnerRecords.end());
 	for(const STasSpawnerRecord &Record : m_vTakeSpawner)
 		if(Record.m_Mode == TAS_SPAWN_MODE_TILE)
-			SpawnerSpawnAt(Record.m_Settings, Record.m_Pos, Record.m_Tick, false);
+			SpawnerSpawnTile(Record.m_Settings, Record.m_Pos, Record.m_Tick, true);
 	for(const STasSpawnerEvent &Event : m_vTakeSpawnerEvents)
 		if(Event.m_Record.m_Tick < Tick && Event.m_Record.m_Mode == TAS_SPAWN_MODE_TILE)
 			ApplyTakeSpawnerEvent(Event);
@@ -2906,7 +2963,10 @@ void CTas::ApplyTakeSpawnerEvent(const STasSpawnerEvent &Event)
 {
 	const STasSpawnerSettings SavedSettings = m_Spawner;
 	const bool WasRecording = m_Recording;
-	const std::vector<STasSpawnerRecord> SavedRecords = m_vSpawnerRecords;
+	const bool TileEvent = Event.m_Record.m_Mode == TAS_SPAWN_MODE_TILE;
+	std::vector<STasSpawnerRecord> SavedRecords;
+	if(!TileEvent)
+		SavedRecords = m_vSpawnerRecords;
 	const bool SavedHasPrev = m_SpawnerHasPrev;
 	const vec2 SavedPrevPos = m_SpawnerPrevPos;
 	const bool SavedLoop = m_SpawnerLoop;
@@ -2914,7 +2974,7 @@ void CTas::ApplyTakeSpawnerEvent(const STasSpawnerEvent &Event)
 	m_Recording = false;
 	const STasSpawnerRecord &Record = Event.m_Record;
 	if(Event.m_Type == 0)
-		SpawnerSpawnAt(Record.m_Settings, Record.m_Pos, Record.m_Tick, false);
+		SpawnerSpawnAt(Record.m_Settings, Record.m_Pos, Record.m_Tick, TileEvent);
 	else
 	{
 		m_Spawner = Record.m_Settings;
@@ -2927,7 +2987,8 @@ void CTas::ApplyTakeSpawnerEvent(const STasSpawnerEvent &Event)
 		else if(Event.m_Type == 2)
 			SpawnerKillAll();
 	}
-	m_vSpawnerRecords = SavedRecords;
+	if(!TileEvent)
+		m_vSpawnerRecords = std::move(SavedRecords);
 	m_Spawner = SavedSettings;
 	m_Recording = WasRecording;
 	m_SpawnerHasPrev = SavedHasPrev;
@@ -3058,28 +3119,11 @@ void CTas::SpawnerClearLive()
 
 	CCollision *pColl = m_Playground.Collision();
 	if(pColl && pColl->GameLayer())
-	{
-		for(int i = (int)m_vSpawnedTiles.size() - 1; i >= 0; --i)
-		{
-			const SSpawnedTile &T = m_vSpawnedTiles[i];
-			if(!T.m_Physics || T.m_Index < 0)
-				continue;
-			// Do not write into a different (possibly smaller) map's layer after
-			// a map change.
-			if(T.m_Index >= pColl->GetWidth() * pColl->GetHeight())
-				continue;
-			pColl->SetCollisionAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTile);
-			if(T.m_TuneSet)
-				pColl->RestoreTuneTileAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTuneType, T.m_OldTuneNumber);
-			if(T.m_TeleSet)
-				pColl->RestoreTeleTileAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTeleType, T.m_OldTeleNumber);
-			if(T.m_SpeedupSet)
-				pColl->RestoreSpeedupAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldSpeedupType, T.m_OldSpeedupForce, T.m_OldSpeedupMaxSpeed, T.m_OldSpeedupAngle);
-		}
-	}
-		m_vSpawnedTiles.clear();
-		m_TileVisualDirty = true;
-		m_SpawnerLoop = false;
+		for(auto It = m_vSpawnedTiles.rbegin(); It != m_vSpawnedTiles.rend(); ++It)
+			It->Restore(*pColl);
+	m_vSpawnedTiles.clear();
+	SpawnerSyncTuneZones();
+	m_SpawnerLoop = false;
 	m_SpawnerLoopMs = 0.0f;
 	m_SpawnerRenderTick = -1;
 }
@@ -3112,18 +3156,7 @@ void CTas::SpawnerKillAll()
 			{
 				if(T.m_Tile != m_Spawner.m_Tile)
 					continue;
-				if(T.m_Index < 0 || T.m_Index >= pColl->GetWidth() * pColl->GetHeight())
-					continue;
-				if(T.m_Physics)
-				{
-					pColl->SetCollisionAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTile);
-					if(T.m_TuneSet)
-						pColl->RestoreTuneTileAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTuneType, T.m_OldTuneNumber);
-					if(T.m_TeleSet)
-						pColl->RestoreTeleTileAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldTeleType, T.m_OldTeleNumber);
-					if(T.m_SpeedupSet)
-						pColl->RestoreSpeedupAt((float)T.m_Pos.x + 16.0f, (float)T.m_Pos.y + 16.0f, T.m_OldSpeedupType, T.m_OldSpeedupForce, T.m_OldSpeedupMaxSpeed, T.m_OldSpeedupAngle);
-				}
+				T.Restore(*pColl);
 			}
 		}
 		m_vSpawnedTiles.erase(
@@ -3137,7 +3170,7 @@ void CTas::SpawnerKillAll()
 			else
 				++It;
 		}
-		m_TileVisualDirty = true;
+		SpawnerSyncTuneZones();
 	}
 	else
 	{
@@ -3232,27 +3265,14 @@ void CTas::SpawnerReattachLive()
 			m_vSpawnedEnts.pop_back();
 		}
 	}
-	// Tiles live in the map collision layer; re-apply them in case the layer was
-	// rebuilt (map change) while the playground was closed.
-	CCollision *pColl = m_Playground.Collision();
-	if(pColl && pColl->GameLayer())
-	{
-		for(SSpawnedTile &T : m_vSpawnedTiles)
-		{
-			const int Index = pColl->GetPureMapIndex(T.m_Pos.x + 16.0f, T.m_Pos.y + 16.0f);
-			if(Index < 0 || Index >= pColl->GetWidth() * pColl->GetHeight())
-				continue;
-			T.m_Index = Index;
-			if(!T.m_Physics)
-				continue;
-			if(pColl->GameLayer()[Index].m_Index != T.m_Tile)
-				T.m_OldTile = pColl->GameLayer()[Index].m_Index;
-				pColl->SetCollisionAt(T.m_Pos.x + 16.0f, T.m_Pos.y + 16.0f, T.m_Tile);
-			}
-		}
-		m_TileVisualDirty = true;
-		m_SpawnerRenderTick = -1;
-	}
+	// The new collision copy has its own slot indices and original layers.
+	// Records also cover files loaded while the playground was closed.
+	m_vSpawnedTiles.clear();
+	for(const STasSpawnerRecord &R : m_vSpawnerRecords)
+		if(R.m_Mode == TAS_SPAWN_MODE_TILE)
+			SpawnerSpawnTile(R.m_Settings, R.m_Pos, R.m_Tick, false);
+	m_SpawnerRenderTick = -1;
+}
 
 void CTas::SpawnerPruneRemoved()
 {
@@ -3327,10 +3347,6 @@ void CTas::RenderSpawned()
 	// 200x200 box), otherwise the spawned tees vanished while still on screen.
 	CScreenRect ScreenRect = Graphics()->GetScreen();
 	ScreenRect.Expand(100.0f);
-
-	// Spawned tiles live in the map's own game layer data, so the rebuilt map
-	// renderer draws them together with the normal tiles (see m_TileVisualDirty
-	// in OnRender) — no manual pass is needed here.
 
 	// Refresh the tracked render positions once per playground tick: the world
 	// steps discretely, so without this pair the spawned tees jump tick to tick.
@@ -4038,7 +4054,12 @@ void CTas::JoinPlayground()
 	if(LocalId < 0 || !pGame->m_PredictedWorld.GetCharacterById(LocalId))
 		return;
 
-	m_Playground.CopyWorld(&pGame->m_PredictedWorld);
+	// Door collision and switch state are writable. Never stamp the live map.
+	if(!m_Playground.CopyWorldForSimulation(pGame->m_PredictedWorld))
+		return;
+	m_pJoinedCollision = pGame->m_PredictedWorld.Collision();
+	m_Playground.m_LocalClientId = LocalId;
+	m_Playground.m_WorldConfig.m_PredictFreeze = 1;
 	m_Playground.m_WorldConfig.m_PredictWeapons = true;
 	m_Playground.m_WorldConfig.m_PredictTeleports = true;
 	// The real client may disable DDNet tile prediction (e.g. on vanilla
@@ -4046,6 +4067,7 @@ void CTas::JoinPlayground()
 	// process state-changing tiles such as Solo, NPC/NPH and endless modes.
 	m_Playground.m_WorldConfig.m_PredictTiles = true;
 	m_Playground.m_WorldConfig.m_PredictDDRace = true;
+	m_PgUseTuneZones = m_Playground.m_WorldConfig.m_UseTuneZones;
 	// Private tuning list: CopyWorld shares the pointer with the real predicted
 	// world, so a virtual-rcon "tune" would otherwise leak into the live game.
 	// Seeded once — leaving and re-entering keeps every applied tune; only a
@@ -4092,6 +4114,7 @@ void CTas::JoinPlayground()
 	// snapshot. Recreate map-placed pickups locally so every map weapon can be
 	// reached in the sandbox, including pickups beyond the snapshot range.
 	AddMapPickups(m_Playground);
+	m_Playground.PrepareMapTimeline();
 
 	m_LocalId = LocalId;
 	m_PlaygroundTick = m_Playground.m_GameTick;
@@ -4208,6 +4231,7 @@ void CTas::LeavePlayground()
 		m_Playground.m_pParent->m_pChild = nullptr;
 	m_Playground.m_pParent = nullptr;
 	m_Playground.Clear();
+	m_pJoinedCollision = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -4262,6 +4286,7 @@ struct STasSavedPfState
 	std::vector<std::pair<vec2, vec2>> m_VBranchSegsRender;
 	std::vector<CNetObj_PlayerInput> m_FullInputs;
 	std::shared_ptr<const std::vector<SPfRaceTrack>> m_pRaceTracks;
+	std::shared_ptr<const std::vector<SMapMotion>> m_pMapTimeline;
 	int m_SimStartTick = 0;
 	int m_ThreadResult = -1;
 	size_t m_FullInputsIdx = 0;
@@ -4344,6 +4369,7 @@ void CTas::SaveTabPathfinderState()
 	S.m_FullInputs = Bot.m_PfFullInputs;
 	S.m_pRaceTracks = Bot.m_pPfRaceTracks;
 	S.m_SimStartTick = Bot.m_PfSimStartTick;
+	S.m_pMapTimeline = Bot.m_pPfMapTimeline;
 	S.m_ThreadResult = Bot.m_PfThreadResult.load();
 	S.m_FullInputsIdx = Bot.m_PfFullInputsIdx;
 	S.m_LocalId = Bot.m_PfLocalID;
@@ -4775,6 +4801,7 @@ void CTas::RestoreTabPathfinder()
 	Bot.m_PfFullInputs = S.m_FullInputs;
 	Bot.m_pPfRaceTracks = std::move(S.m_pRaceTracks);
 	Bot.m_PfSimStartTick = S.m_SimStartTick;
+	Bot.m_pPfMapTimeline = std::move(S.m_pMapTimeline);
 	Bot.m_PfThreadResult.store(S.m_ThreadResult);
 	Bot.m_PfFullInputsIdx = S.m_FullInputsIdx;
 	Bot.m_PfLocalID = S.m_LocalId;
@@ -4817,6 +4844,9 @@ void CTas::RestoreTabPathfinder()
 
 void CTas::CancelPreparation()
 {
+	m_SavedTimelineRequired = -1;
+	m_TimelineInputTick = -1;
+	m_TimelineUnavailable = false;
 	RestoreTabPathfinder();
 	if(!m_RealPreparing)
 		return;
@@ -4829,6 +4859,114 @@ void CTas::CancelPreparation()
 	m_PrepTicks = 0;
 }
 
+// Without a live world, prove that no phase can reach the take. At Play,
+// compare the actual clipped contacts at the earliest possible start instead.
+// Any uncertainty keeps the entire timeline for NextMapPhase/RestoreMapTimeline.
+bool CTas::NeedsMapTimeline(const CGameWorld *pNow, int Earliest) const
+{
+	const auto &Start = m_Recording ? m_RecordStart : m_SavedStart;
+	const auto &vTake = m_Recording ? m_vRecord : m_vSaved;
+	const auto &vObjects = Start.vMapTimeline.Items();
+	if(vObjects.empty())
+		return false;
+	if(pNow && (!pNow->Collision() || pNow->GameTick() < 0 || Earliest < pNow->GameTick() || pNow->MapTimeline().size() != vObjects.size()))
+		return true;
+
+	std::vector<vec2> vStart;
+	std::bitset<MAX_DUMMIES> Slots;
+	if(m_TakeFromFile)
+	{
+		for(const auto &Loadout : m_vFileStartLoadouts)
+		{
+			Slots.set(Loadout.m_Slot);
+			vStart.push_back(Loadout.m_Pos);
+		}
+	}
+	else
+	{
+		Slots.set(0);
+		vStart.push_back(Start.Core.m_Pos);
+		for(const auto &Dummy : Start.vDummies)
+		{
+			Slots.set(Dummy.m_Slot);
+			vStart.push_back(Dummy.m_Core.m_Pos);
+		}
+	}
+
+	constexpr int Interval = int(SERVER_TICK_SPEED * 0.15f);
+	const float Radius = CCharacterCore::PhysicalSize();
+	// Bound the work on large imported files. Exhaustion means exact sync.
+	size_t Budget = 8000000;
+	for(size_t i = 0; i < vObjects.size(); ++i)
+	{
+		auto Saved = vObjects[i];
+		auto Live = pNow ? pNow->MapTimeline()[i] : Saved;
+		if(pNow && (!Saved.SameSource(Live) || Saved.m_Enabled != Live.m_Enabled || Saved.Moving() != Live.Moving()))
+			return true;
+		if(!Saved.Moving())
+			continue;
+		if(!Saved.IsLight() || !Slots[0] || vTake.empty() || Start.Tick < 0)
+			return true;
+		if(!pNow && Saved.m_Vel != vec2(0, 0))
+			return true; // A translating pivot can leave its initial reach circle.
+		if(pNow)
+		{
+			Live.Advance(*pNow->Collision(), Earliest / Interval - pNow->GameTick() / Interval);
+			Live.Clip(*pNow->Collision());
+			Saved.Clip(*pNow->Collision());
+		}
+		else if(!Saved.m_Turn)
+		{
+			// An extending arm sweeps only its own ray, even at full length.
+			const float Angle = Saved.m_Angle * (pi / 360.f);
+			Saved.m_End = Saved.m_Pos + normalize(vec2(std::sin(Angle), std::cos(Angle))) * Saved.m_MaxLength;
+		}
+		const auto Contact = [&](const SMapMotion &Beam, vec2 Pos) {
+			vec2 Hit;
+			return closest_point_on_line(Beam.m_Pos, Beam.m_End, Pos, Hit) && distance(Hit, Pos) < Radius;
+		};
+		const auto Affected = [&](vec2 Pos) {
+			if(!std::isfinite(Pos.x) || !std::isfinite(Pos.y))
+				return true;
+			if(!pNow)
+				return Saved.m_Turn ? distance(Saved.m_Pos, Pos) <= Saved.m_MaxLength + Radius : Contact(Saved, Pos);
+			return Contact(Saved, Pos) != Contact(Live, Pos);
+		};
+		for(size_t Frame = 0; Frame < vTake.size(); ++Frame)
+		{
+			if(Budget < vStart.size())
+				return true;
+			Budget -= vStart.size();
+			// TickMapTimeline advances first and tests before TickDeferred moves the tees.
+			if(pNow)
+			{
+				const auto Step = [&](SMapMotion &Beam, int Tick) {
+					if((Tick + Frame + 1) % Interval == 0)
+					{
+						Beam.Advance(*pNow->Collision(), 1);
+						Beam.Clip(*pNow->Collision());
+					}
+				};
+				Step(Saved, Start.Tick);
+				Step(Live, Earliest);
+			}
+			if(Frame ? Affected(vTake[Frame - 1].Core.m_Pos) : std::any_of(vStart.begin(), vStart.end(), Affected))
+				return true;
+			std::bitset<MAX_DUMMIES> Seen;
+			Seen.set(0);
+			for(const auto &Dummy : vTake[Frame].vDummyInputs)
+				Seen.set(Dummy.m_Slot);
+			if(Seen != Slots)
+				return true;
+			if(Frame)
+				for(const auto &Dummy : vTake[Frame - 1].vDummyInputs)
+					if(Affected(Dummy.m_Pos))
+						return true;
+		}
+	}
+	return false;
+}
+
 void CTas::StartRealPlay()
 {
 	RestoreTabPathfinder();
@@ -4838,6 +4976,29 @@ void CTas::StartRealPlay()
 	// Keep the recorded targets so the warning can be re-evaluated while the
 	// replay runs: it must disappear as soon as all dummies are in position.
 	RefreshPreparationWarning();
+	m_TimelineInputTick = -1;
+	m_TimelineUnavailable = false;
+	const auto &vTimeline = m_SavedStart.vMapTimeline.Items();
+	if(NeedsMapTimeline())
+	{
+		auto pNow = std::make_unique<CGameWorld>();
+		const int InputTick = Client()->PredGameTick(g_Config.m_ClDummy);
+		int Phase = -1;
+		if(pNow->CopyWorldForSimulation(GameClient()->m_PredictedWorld))
+		{
+			CBotNet::PfPrepareRacelineWorld(*pNow, GameClient()->m_Snap.m_LocalClientId);
+			const int Earliest = std::max(pNow->GameTick(), InputTick);
+			Phase = NeedsMapTimeline(pNow.get(), Earliest) ? pNow->NextMapPhase(vTimeline, m_SavedStart.Tick, Earliest) : Earliest;
+		}
+		if(Phase < 0 || Phase == INT_MAX)
+		{
+			m_TimelineUnavailable = true;
+			m_RealPlaying = false;
+			dbg_msg("tas", "cannot align map timeline; check map, movers and switches");
+			return;
+		}
+		m_TimelineInputTick = Phase + 1;
+	}
 	m_RealPlaying = true;
 	m_RealIdx = 0;
 	std::fill(std::begin(m_aFakeAim), std::end(m_aFakeAim), SFakeAim{});
@@ -5122,9 +5283,16 @@ void CTas::TogglePlay()
 				}
 				KxTasApplyStart(*pTee, Start);
 			}
+			auto Timeline = std::move(m_SavedStart.vMapTimeline);
+			auto Lasers = std::move(m_SavedStart.vLasers);
+			auto Projectiles = std::move(m_SavedStart.vProjectiles);
 			m_SavedStart = CaptureState();
 			if(m_PickedFormat == 0 && m_PickedVersion >= 3)
 			{
+				// An empty V3.1 header explicitly opts out of phase alignment.
+				m_SavedStart.vMapTimeline = std::move(Timeline);
+				m_SavedStart.vLasers = std::move(Lasers);
+				m_SavedStart.vProjectiles = std::move(Projectiles);
 				m_SavedStart.vSpawnedEnts = vFileSpawned;
 				m_SavedStart.Tick = FileStartTick;
 			}
@@ -5132,13 +5300,15 @@ void CTas::TogglePlay()
 		if(!m_TakeFromFile)
 		{
 			SpawnerClearLive();
-			for(const STasSpawnerRecord &Record : m_vTakeSpawner)
-				if(Record.m_Mode == TAS_SPAWN_MODE_TILE)
-					SpawnerSpawnAt(Record.m_Settings, Record.m_Pos, Record.m_Tick, false);
+			SpawnerRestoreTakeTiles(m_SavedStart.Tick);
 		}
 		RestoreState(m_SavedStart);
 		m_vPlaygroundHistory.clear();
 		m_vPlaygroundHistory.push_back(m_SavedStart);
+		// History must restore the actual world even for phase-independent files.
+		if(m_SavedStart.vMapTimeline.empty())
+			for(const auto &Object : m_Playground.MapTimeline())
+				m_vPlaygroundHistory.back().vMapTimeline.push_back(Object);
 		m_vPlaygroundInputs.clear();
 		m_PlayIdx = 0;
 		m_TickAccum = 0.0f;
@@ -5213,8 +5383,9 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 	if(vInputs.empty())
 		return;
 	const bool Joint = !vTracks.empty();
-	const int StartTick = Joint ? std::max(0, GameClient()->m_BotNet.m_PfSimStartTick) : 0;
-	if(Joint && (!KxTasValidRaceTracks(vInputs, vTracks) || vInputs.size() > (size_t)(INT_MAX - StartTick)))
+	const auto &Bot = GameClient()->m_BotNet;
+	const int StartTick = std::max(0, Bot.m_PfSimStartTick);
+	if((Joint && !KxTasValidRaceTracks(vInputs, vTracks)) || vInputs.size() > (size_t)(INT_MAX - StartTick))
 	{
 		dbg_msg("tas", "pathfinder paste refused: invalid joint route");
 		return;
@@ -5255,10 +5426,31 @@ void CTas::PasteRun(const std::vector<CNetObj_PlayerInput> &vInputs, const std::
 	m_vSaved.clear();
 	m_vSaved.reserve(vInputs.size());
 	CCollision *pCollision = GameClient()->Collision();
+	m_SavedStart.Tick = StartTick;
+	// A verified offline route may use a different phase than the live root.
+	if(Bot.m_pPfMapTimeline)
+		for(const auto &Object : *Bot.m_pPfMapTimeline)
+			m_SavedStart.vMapTimeline.push_back(Object);
+	if(Bot.m_PfBaseWorld && Bot.m_PfBaseWorld->GameTick() == StartTick)
+	{
+		if(!Bot.m_pPfMapTimeline)
+			for(const auto &Object : Bot.m_PfBaseWorld->MapTimeline())
+				m_SavedStart.vMapTimeline.push_back(Object);
+		if(!Joint)
+		{
+			if(auto *pTee = Bot.m_PfBaseWorld->GetCharacterById(Bot.m_PfLocalID))
+			{
+				int Mask = 0;
+				for(int W = 0; W < NUM_WEAPONS; ++W)
+					if(pTee->GetWeaponGot(W))
+						Mask |= 1 << W;
+				m_vFileStartLoadouts.push_back({0, pTee->GetActiveWeapon(), Mask, pTee->GetLatestInput(), pTee->m_Pos, pTee->Core()->m_Vel});
+			}
+		}
+	}
 	if(Joint)
 	{
 		// The start sample is the input baseline, never an extra playable tick.
-		m_SavedStart.Tick = StartTick;
 		for(const SPfRaceTrack &Track : vTracks)
 		{
 			const SPfRaceFrame &Start = Track.m_Start;
@@ -5881,6 +6073,31 @@ bool CTas::ApplyTasRealDummyInput(int Conn, CNetObj_PlayerInput *pInput)
 	if(Conn > 0 && (RecordedSlot <= 0 || RecordedSlot >= MAX_DUMMIES))
 		return false;
 	int &Idx = m_aRealDummyIdx[Conn];
+	if(m_TimelineInputTick >= 0 && !Idx)
+	{
+		const int Tick = Client()->PredGameTick(g_Config.m_ClDummy);
+		if(Tick > m_TimelineInputTick)
+		{
+			m_RealPlaying = false;
+			m_TimelineUnavailable = true;
+			return false;
+		}
+		if(Tick < m_TimelineInputTick)
+		{
+			// Waiting is not part of the recording. Release buttons without
+			// introducing a fire edge or changing the weapon counters.
+			CNetObj_PlayerInput Prev = *pInput;
+			if(const int *pLast = Client()->GetInput(Tick, Conn))
+				mem_copy(&Prev, pLast, sizeof(Prev));
+			*pInput = {};
+			pInput->m_TargetY = -1;
+			pInput->m_PlayerFlags = PLAYERFLAG_PLAYING;
+			pInput->m_Fire = (Prev.m_Fire + (Prev.m_Fire & 1)) & KxTasCounterMask;
+			pInput->m_NextWeapon = Prev.m_NextWeapon;
+			pInput->m_PrevWeapon = Prev.m_PrevWeapon;
+			return true;
+		}
+	}
 	if(Idx >= (int)m_vSaved.size())
 	{
 		// Main is the lifetime owner of the real replay.
@@ -6116,6 +6333,10 @@ CTasState CTas::CaptureState()
 {
 	CTasState State;
 	State.Tick = m_PlaygroundTick;
+	for(const auto &Object : m_Playground.MapTimeline())
+		State.vMapTimeline.push_back(Object);
+	for(const auto &Switch : m_Playground.Switchers())
+		State.vSwitchers.push_back(Switch);
 	State.AutoFireCounter = m_PgAutoFireCounter;
 	for(CEntity *pEnt = m_Playground.FindFirst(CGameWorld::ENTTYPE_CHARACTER); pEnt; pEnt = pEnt->TypeNext())
 		State.vCharacterOrder.push_back(pEnt->GetId());
@@ -6209,6 +6430,9 @@ CTasState CTas::CaptureState()
 			continue;
 		CPickup *pPickup = static_cast<CPickup *>(pEnt);
 		CPickupState Pickup;
+		Pickup.Id = pPickup->GetId();
+		Pickup.Velocity = pPickup->MoverVelocity();
+		Pickup.Moving = pPickup->InDDNetTile();
 		Pickup.Pos = pPickup->m_Pos;
 		Pickup.Type = pPickup->Type();
 		Pickup.Subtype = pPickup->Subtype();
@@ -6228,6 +6452,8 @@ void CTas::RestoreState(const CTasState &State)
 	m_Tps = std::clamp(State.Tps, 1.0f, 50.0f);
 	// Pause is a live playback control, not part of the rewound world state.
 	m_Playground.m_GameTick = State.Tick;
+	if(State.vSwitchers.size() == m_Playground.Switchers().size())
+		m_Playground.Switchers() = State.vSwitchers.Items();
 	CCharacter *pChar = m_Playground.GetCharacterById(m_LocalId);
 	if(!pChar)
 	{
@@ -6295,7 +6521,6 @@ void CTas::RestoreState(const CTasState &State)
 		}
 		pEnt = pNext;
 	}
-	int PickupId = 0;
 	for(const CPickupState &Pickup : State.vPickups)
 	{
 		CPickupData Data;
@@ -6304,9 +6529,11 @@ void CTas::RestoreState(const CTasState &State)
 		Data.m_Subtype = Pickup.Subtype;
 		Data.m_Flags = Pickup.Flags;
 		Data.m_SwitchNumber = Pickup.SwitchNumber;
-		CPickup *pPickup = new CPickup(&m_Playground, PickupId++, &Data);
-		m_Playground.InsertEntity(pPickup);
+		CPickup *pPickup = new CPickup(&m_Playground, Pickup.Id, &Data);
+		pPickup->RestoreMover(Pickup.Velocity, Pickup.Moving);
+		m_Playground.InsertEntity(pPickup, true);
 	}
+	m_Playground.RestoreMapTimeline(State.vMapTimeline.Items());
 
 	// Weapon beams are rebuilt from the snapshot (their live state is part of
 	// the rewind); predicted events beyond the rewound tick are dropped the
@@ -7022,15 +7249,19 @@ static void KxTasWeaponOverride(CNetObj_PlayerInput &Input, int ActiveWeapon)
 
 static bool KxTasFinishAt(CCollision *pCollision, vec2 Pos)
 {
-	if(!pCollision)
+	if(!pCollision || !pCollision->GameLayer())
 		return false;
-	const int TileX = (int)floorf(Pos.x / 32.0f);
-	const int TileY = (int)floorf(Pos.y / 32.0f);
-	if(TileX < 0 || TileX >= pCollision->GetWidth() || TileY < 0 || TileY >= pCollision->GetHeight())
+	const vec2 Origin(floorf(Pos.x / 32) * 32, floorf(Pos.y / 32) * 32);
+	const bool Outside = Origin.x < 0 || Origin.y < 0 || Origin.x >= pCollision->GetWidth() * 32.0f || Origin.y >= pCollision->GetHeight() * 32.0f;
+	if(Outside && !pCollision->CanPlaceTasTile(Origin))
 		return false;
-	const int Index = TileY * pCollision->GetWidth() + TileX;
+	const int Index = pCollision->GetPureMapIndex(Origin.x + 16, Origin.y + 16);
+	// Preserve the in-map finish rule: an unedited repeated border is not
+	// another finish, even if the map has a finish on its last row.
+	if(Outside && Index < pCollision->GetWidth() * pCollision->GetHeight())
+		return false;
 	return pCollision->GetTileIndex(Index) == TILE_FINISH ||
-		pCollision->GetFrontTileIndex(Index) == TILE_FINISH;
+	       pCollision->GetFrontTileIndex(Index) == TILE_FINISH;
 }
 
 static bool KxTasCrossedFinish(CCollision *pCollision, vec2 From, vec2 To)
@@ -7212,6 +7443,7 @@ void CTas::PickFile(const char *pPath)
 
 void CTas::UnpickFile()
 {
+	m_SavedTimelineRequired = -1;
 	m_FilePicked = false;
 	// v6.18: without a picked file a fresh recording starts in the native
 	// format, even if the previously picked take was a KRX replay.
@@ -7679,6 +7911,31 @@ struct CKxTasCompactWriter
 		Float(Record.m_Pos.y);
 		Settings(Record.m_Settings);
 	}
+	void Motion(const SMapMotion &M)
+	{
+		for(int Value : {M.m_Cell, M.m_Layer, M.m_Kind, M.m_Side, M.m_Number, M.m_Angle, M.m_Turn,
+			    M.m_Length, M.m_MaxLength, M.m_Speed, M.m_Remainder, M.m_Target, M.m_LastFire})
+			U32((uint32_t)Value);
+		for(vec2 Point : {M.m_Pos, M.m_Vel, M.m_End})
+		{
+			Float(Point.x);
+			Float(Point.y);
+		}
+		U8(M.m_Enabled);
+		U8(M.m_Observed);
+	}
+	void Laser(const CLaserState &L)
+	{
+		Float(L.Data.m_From.x); Float(L.Data.m_From.y);
+		Float(L.Data.m_To.x); Float(L.Data.m_To.y);
+		U32((uint32_t)L.Data.m_StartTick); U8(L.Data.m_ExtraInfo ? 1 : 0);
+		U32((uint32_t)L.Data.m_Owner); U32((uint32_t)L.Data.m_Type);
+		U32((uint32_t)L.Data.m_SwitchNumber); U32((uint32_t)L.Data.m_Subtype);
+		U8(L.Data.m_Predict ? 1 : 0); U32((uint32_t)L.Data.m_TuneZone);
+		Float(L.Dir.x); Float(L.Dir.y); Float(L.PrevPos.x); Float(L.PrevPos.y);
+		Float(L.Energy); U32((uint32_t)L.Bounces); U32((uint32_t)L.Owner);
+		U8(L.ZeroEnergyBounce ? 1 : 0);
+	}
 	void SpawnedSnapshot(const SSpawnedEntSnapshot &S)
 	{
 		U32((uint32_t)S.m_Entity);
@@ -7702,18 +7959,7 @@ struct CKxTasCompactWriter
 		else if(S.m_Entity == TAS_SPAWN_ENT_PROJECTILE)
 			Projectile(S.ProjData);
 		else if(S.m_Entity == TAS_SPAWN_ENT_LASER)
-		{
-			const CLaserState &L = S.Laser;
-			Float(L.Data.m_From.x); Float(L.Data.m_From.y);
-			Float(L.Data.m_To.x); Float(L.Data.m_To.y);
-			U32((uint32_t)L.Data.m_StartTick); U8(L.Data.m_ExtraInfo ? 1 : 0);
-			U32((uint32_t)L.Data.m_Owner); U32((uint32_t)L.Data.m_Type);
-			U32((uint32_t)L.Data.m_SwitchNumber); U32((uint32_t)L.Data.m_Subtype);
-			U8(L.Data.m_Predict ? 1 : 0); U32((uint32_t)L.Data.m_TuneZone);
-			Float(L.Dir.x); Float(L.Dir.y); Float(L.PrevPos.x); Float(L.PrevPos.y);
-			Float(L.Energy); U32((uint32_t)L.Bounces); U32((uint32_t)L.Owner);
-			U8(L.ZeroEnergyBounce ? 1 : 0);
-		}
+			Laser(S.Laser);
 	}
 	void Chat(const CTas::SPgChatLine &Line)
 	{
@@ -7955,20 +8201,48 @@ struct CKxTasCompactReader
 		return Float(&pRecord->m_Pos.x) && Float(&pRecord->m_Pos.y) &&
 			Settings(&pRecord->m_Settings);
 	}
+	bool Int(int &Field)
+	{
+		uint32_t V;
+		if(!U32(&V)) return false;
+		Field = (int32_t)V;
+		return true;
+	}
+	bool Bool(bool &Field)
+	{
+		uint8_t V;
+		if(!U8(&V) || V > 1) return false;
+		Field = V != 0;
+		return true;
+	}
+	bool Motion(SMapMotion &M)
+	{
+		for(int *pValue : {&M.m_Cell, &M.m_Layer, &M.m_Kind, &M.m_Side, &M.m_Number, &M.m_Angle, &M.m_Turn,
+			    &M.m_Length, &M.m_MaxLength, &M.m_Speed, &M.m_Remainder, &M.m_Target, &M.m_LastFire})
+			if(!Int(*pValue))
+				return false;
+		for(vec2 *pPoint : {&M.m_Pos, &M.m_Vel, &M.m_End})
+			if(!Float(&pPoint->x) || !Float(&pPoint->y) || std::abs(pPoint->x) > 1.e7f || std::abs(pPoint->y) > 1.e7f)
+				return false;
+		return Bool(M.m_Enabled) && Bool(M.m_Observed) && M.m_Cell >= 0 && M.m_Kind >= -1 && M.m_Kind <= ENTITY_DOOR &&
+			M.m_Side >= 0 && (M.m_Kind < 0 || M.m_Side < 8) && in_range(M.m_Number, 255) && in_range(M.m_Angle, 719) &&
+			in_range(M.m_Turn, -28, 28) && in_range(M.m_MaxLength, 288) && in_range(M.m_Length, M.m_MaxLength) &&
+			in_range(M.m_Speed, -5, 5) && in_range(M.m_Remainder, -35, 35) && in_range(M.m_Target, -1, MAX_CLIENTS - 1) &&
+			M.m_LastFire >= 0 && length(M.m_Vel) <= 16.f;
+	}
+	bool Laser(CLaserState &L)
+	{
+		return Float(&L.Data.m_From.x) && Float(&L.Data.m_From.y) &&
+			Float(&L.Data.m_To.x) && Float(&L.Data.m_To.y) &&
+			Int(L.Data.m_StartTick) && Bool(L.Data.m_ExtraInfo) &&
+			Int(L.Data.m_Owner) && Int(L.Data.m_Type) && Int(L.Data.m_SwitchNumber) &&
+			Int(L.Data.m_Subtype) && Bool(L.Data.m_Predict) && Int(L.Data.m_TuneZone) &&
+			Float(&L.Dir.x) && Float(&L.Dir.y) && Float(&L.PrevPos.x) &&
+			Float(&L.PrevPos.y) && Float(&L.Energy) && Int(L.Bounces) &&
+			Int(L.Owner) && Bool(L.ZeroEnergyBounce);
+	}
 	bool SpawnedSnapshot(SSpawnedEntSnapshot *pS)
 	{
-		const auto Int = [&](int &Field) {
-			uint32_t V;
-			if(!U32(&V)) return false;
-			Field = (int32_t)V;
-			return true;
-		};
-		const auto Bool = [&](bool &Field) {
-			uint8_t V;
-			if(!U8(&V) || V > 1) return false;
-			Field = V != 0;
-			return true;
-		};
 		if(!Int(pS->m_Entity) || !in_range(pS->m_Entity, TAS_SPAWN_ENT_COUNT - 1) ||
 			!Int(pS->m_Id) || !Int(pS->m_Tick) ||
 			!Float(&pS->m_Pos.x) || !Float(&pS->m_Pos.y) ||
@@ -7996,17 +8270,7 @@ struct CKxTasCompactReader
 		else if(pS->m_Entity == TAS_SPAWN_ENT_PROJECTILE)
 			return Projectile(&pS->ProjData);
 		else if(pS->m_Entity == TAS_SPAWN_ENT_LASER)
-		{
-			CLaserState &L = pS->Laser;
-			return Float(&L.Data.m_From.x) && Float(&L.Data.m_From.y) &&
-				Float(&L.Data.m_To.x) && Float(&L.Data.m_To.y) &&
-				Int(L.Data.m_StartTick) && Bool(L.Data.m_ExtraInfo) &&
-				Int(L.Data.m_Owner) && Int(L.Data.m_Type) && Int(L.Data.m_SwitchNumber) &&
-				Int(L.Data.m_Subtype) && Bool(L.Data.m_Predict) && Int(L.Data.m_TuneZone) &&
-				Float(&L.Dir.x) && Float(&L.Dir.y) && Float(&L.PrevPos.x) &&
-				Float(&L.PrevPos.y) && Float(&L.Energy) && Int(L.Bounces) &&
-				Int(L.Owner) && Bool(L.ZeroEnergyBounce);
-		}
+			return Laser(pS->Laser);
 		return true;
 	}
 	bool Chat(CTas::SPgChatLine *pLine)
@@ -8168,7 +8432,7 @@ bool CTas::WriteTakeFile(const char *pPath, const char *pMap, const char *pDescr
 	CKxTasCompactWriter Writer;
 	Writer.m_Data.reserve(std::min<size_t>(512u * 1024u * 1024u,
 		128 + vTake.size() * (sizeof(CNetObj_PlayerInput) + 40)));
-	Writer.U16(NATIVE_FILE_VERSION); // TAS release version code (30 = v3.0).
+	Writer.U16(NATIVE_FILE_VERSION);
 	Writer.U32((uint32_t)vTake.size());
 	Writer.U32((uint32_t)m_vTakeSpawner.size());
 	Writer.U32((uint32_t)m_vTakeChat.size());
@@ -8191,6 +8455,21 @@ bool CTas::WriteTakeFile(const char *pPath, const char *pMap, const char *pDescr
 	Writer.String(pDescription);
 	Writer.String(pAuthor);
 	Writer.String(pCreated);
+	// V3.1: one phase at the input boundary. Subsequent positions follow
+	// from the map and normal world ticks, independent of render FPS/TPS.
+	if(Start.vMapTimeline.size() > 100000 || Start.vLasers.size() > 100000 || Start.vProjectiles.size() > 100000)
+		return false;
+	const bool SaveTimeline = NeedsMapTimeline();
+	Writer.U32(SaveTimeline ? (uint32_t)Start.vMapTimeline.size() : 0);
+	if(SaveTimeline)
+		for(const auto &Object : Start.vMapTimeline)
+			Writer.Motion(Object);
+	Writer.U32((uint32_t)Start.vLasers.size());
+	for(const auto &Laser : Start.vLasers)
+		Writer.Laser(Laser);
+	Writer.U32((uint32_t)Start.vProjectiles.size());
+	for(const auto &Projectile : Start.vProjectiles)
+		Writer.Projectile(Projectile);
 
 	for(const CTasTick &Tick : vTake)
 	{
@@ -8332,7 +8611,7 @@ bool CTas::LoadCompactTake(const unsigned char *pData, size_t Size)
 	if(!Reader.U16(&VersionCode) ||
 		!Reader.U32(&TickCount) || !Reader.U32(&SpawnCount) ||
 		!Reader.U32(&ChatCount) || !Reader.U32(&RconCount) || !Reader.U32(&StartCount) ||
-		VersionCode != NATIVE_FILE_VERSION ||
+		(VersionCode != 30 && VersionCode != NATIVE_FILE_VERSION) ||
 		TickCount == 0 || TickCount > 2000000 || SpawnCount > 100000 ||
 		ChatCount > 100000 || RconCount > 100000 || StartCount > MAX_DUMMIES)
 		return false;
@@ -8360,6 +8639,41 @@ bool CTas::LoadCompactTake(const unsigned char *pData, size_t Size)
 	if(!Reader.String(aMap, sizeof(aMap)) || !Reader.String(aDescription, sizeof(aDescription)) ||
 		!Reader.String(aAuthor, sizeof(aAuthor)) || !Reader.String(aCreated, sizeof(aCreated)))
 		return false;
+	CTasState Initial;
+	if(VersionCode == 31)
+	{
+		uint32_t Count;
+		if(!Reader.U32(&Count) || Count > 100000 || Count > (Size - Reader.m_Offset) / 78)
+			return false;
+		for(uint32_t i = 0; i < Count; ++i)
+		{
+			SMapMotion Object;
+			if(!Reader.Motion(Object))
+				return false;
+			Initial.vMapTimeline.push_back(Object);
+		}
+		if(!Reader.U32(&Count) || Count > 100000 || Count > (Size - Reader.m_Offset) / 71)
+			return false;
+		for(uint32_t i = 0; i < Count; ++i)
+		{
+			CLaserState Laser;
+			if(!Reader.Laser(Laser) || !in_range(Laser.Data.m_TuneZone, TuneZone::NUM - 1) || !in_range(Laser.Owner, -1, MAX_CLIENTS - 1) ||
+				!in_range(Laser.Data.m_SwitchNumber, 255) || !in_range(Laser.Bounces, 100000) || Laser.Data.m_StartTick < 0 ||
+				std::abs(Laser.Energy) > 100000.f || length(Laser.Dir) > 2.f || length(Laser.Data.m_To) > 1.e7f || length(Laser.Data.m_From) > 1.e7f)
+				return false;
+			Initial.vLasers.push_back(Laser);
+		}
+		if(!Reader.U32(&Count) || Count > 100000 || Count > (Size - Reader.m_Offset) / 43)
+			return false;
+		for(uint32_t i = 0; i < Count; ++i)
+		{
+			CProjectileData P{};
+			if(!Reader.Projectile(&P) || !in_range(P.m_TuneZone, TuneZone::NUM - 1) || !in_range(P.m_Owner, -1, MAX_CLIENTS - 1) ||
+				!in_range(P.m_SwitchNumber, 255) || !in_range<int>(P.m_Type, WEAPON_GUN, WEAPON_GRENADE) || P.m_StartTick < 0 || length(P.m_StartVel) > 100.f || length(P.m_StartPos) > 1.e7f)
+				return false;
+			Initial.vProjectiles.push_back(P);
+		}
+	}
 	// Each tick has at least the main input/core plus the dummy, hook and
 	// projectile counts. Bound the owning CTasTick allocation before resizing.
 	static constexpr size_t MIN_TICK_BYTES = 82;
@@ -8556,7 +8870,7 @@ bool CTas::LoadCompactTake(const unsigned char *pData, size_t Size)
 		if(Start.m_Slot > 0)
 			m_vTasRecordedDummyStarts.push_back({Start.m_Slot, Start.m_Pos});
 	m_vSaved = std::move(vNew);
-	m_SavedStart = CTasState{};
+	m_SavedStart = std::move(Initial);
 	m_SavedStart.Tick = (int32_t)SnapshotTick;
 	m_SavedStart.vSpawnedEnts = std::move(vSpawned);
 	m_aPickedPath[0] = '\0';
@@ -8565,7 +8879,7 @@ bool CTas::LoadCompactTake(const unsigned char *pData, size_t Size)
 	str_copy(m_aPickedAuthor, aAuthor, sizeof(m_aPickedAuthor));
 	str_copy(m_aPickedCreated, aCreated, sizeof(m_aPickedCreated));
 	m_PickedVersion = NATIVE_FILE_FORMAT_VERSION;
-	str_format(m_aPickedVersionCode, sizeof(m_aPickedVersionCode), "%d", NATIVE_FILE_VERSION);
+	str_format(m_aPickedVersionCode, sizeof(m_aPickedVersionCode), "%d", VersionCode);
 	m_PickedFormat = 0;
 	const bool HasRconEvent = std::any_of(vTimelineEvents.begin(), vTimelineEvents.end(),
 		[](const STasTimelineEvent &Event) { return Event.m_Type == TAS_TIMELINE_EVENT_RCON_COMMAND; });
@@ -8960,6 +9274,11 @@ void CTas::SaveTake(const char *pMap, const char *pDescription, const char *pAut
 	// v6.18: the dropdown always determines the written format — even when an
 	// existing file was picked in another format.
 	m_PickedFormat = Krx ? 1 : 0;
+	if(!Krx)
+	{
+		m_PickedVersion = NATIVE_FILE_FORMAT_VERSION;
+		str_format(m_aPickedVersionCode, sizeof(m_aPickedVersionCode), "%d", NATIVE_FILE_VERSION);
+	}
 
 	if(m_FilePicked)
 	{
@@ -9136,6 +9455,7 @@ void CTas::GitHubFinishList(IHttpRequest *pReq)
 			Item.m_Used = TextField(json_object_get(pObj, "used"));
 			Item.m_Ticks = TextField(json_object_get(pObj, "ticks"));
 			Item.m_FinishTicks = TextField(json_object_get(pObj, "finish_ticks"));
+			Item.m_Timeline = TextField(json_object_get(pObj, "timeline"));
 			Item.m_Updated = Field("updated");
 			Item.m_Created = Field("created");
 			if(!Item.m_File.empty())

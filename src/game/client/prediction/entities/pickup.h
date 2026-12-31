@@ -18,6 +18,12 @@ public:
 	void FillInfo(CNetObj_Pickup *pPickup);
 	bool Match(CPickup *pPickup);
 	bool InDDNetTile() const { return m_IsCoreActive; }
+	vec2 MoverVelocity() const { return m_Core; }
+	void RestoreMover(vec2 Velocity, bool Active)
+	{
+		m_Core = Velocity;
+		m_IsCoreActive = Active;
+	}
 
 	int Type() const { return m_Type; }
 	int Subtype() const { return m_Subtype; }

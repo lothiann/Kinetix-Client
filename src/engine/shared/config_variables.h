@@ -628,7 +628,7 @@ MACRO_CONFIG_INT(KxPfThreads, kx_pf_threads, 1, 1, 32, CFGFLAG_CLIENT | CFGFLAG_
 MACRO_CONFIG_INT(KxPfType, kx_pf_type, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder type: 0=Gores, 1=DDrace")
 MACRO_CONFIG_INT(KxPfAlgorithm, kx_pf_algorithm, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Gores Pathfinder: 0=Raceline v1, 1=Blitz v1")
 MACRO_CONFIG_INT(KxPfUseWeapons, kx_pf_use_weapons, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Raceline: plan weapon pickups and use weapons")
-MACRO_CONFIG_INT(KxPfEffort, kx_pf_effort, 1, 0, 5, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder effort: 0=Very Low 1=Low(default) 2=Medium 3=High 4=Ultra 5=Max. Controls additional search work after the first complete route.")
+MACRO_CONFIG_INT(KxPfEffort, kx_pf_effort, 1, 0, 6, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder effort: 0=Very Low 1=Low(default) 2=Medium 3=High 4=Ultra 5=Max 6=Persistent (offline Raceline: stop after five consecutive passes without a faster race).")
 MACRO_CONFIG_INT(KxPfDummies, kx_pf_dummies, 2, 2, 6, CFGFLAG_CLIENT | CFGFLAG_SAVE, "DDrace Pathfinder: total number of players including Main (2-6)")
 MACRO_CONFIG_INT(KxPfShowPath, kx_pf_show_path, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Visuals: draw the path")
 MACRO_CONFIG_INT(KxPfFreezeSupport, kx_pf_freeze_support, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Pathfinder freeze support (beta): ON allows phase-2 route analysis through freeze tiles and shows the Freeze penalty toggle. OFF rejects ANY candidate that touches freeze for even 1 tick.")

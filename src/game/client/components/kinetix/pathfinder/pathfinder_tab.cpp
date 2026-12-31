@@ -42,6 +42,7 @@ void CBotNet::PfClearSearchState()
 	m_PfSearch.m_HookCellOrderHead = 0;
 	m_PfARefined = false;
 	m_PfARefinedInputs.clear();
+	m_pPfMapTimeline.reset();
 	m_PfARefinedPath.clear();
 	m_PfARefinedSegs.clear();
 	m_PfAGoalIdx = -1;
@@ -253,6 +254,7 @@ void CBotNet::PfPrepareRacelineWorld(CGameWorld &World, int LocalID)
 	while(CEntity *pPickup = World.FindFirst(CGameWorld::ENTTYPE_PICKUP))
 		delete pPickup;
 	CTas::AddMapPickups(World);
+	World.PrepareMapTimeline();
 }
 
 // kx_pf_paste: copy the found path into the TAS Playground as the current run.
@@ -349,12 +351,12 @@ void CBotNet::PfComputeFlowField(const vec2 &StartPos, bool IgnoreForbidden)
 	};
 
 	std::vector<std::pair<int, int>> vSrcTiles;
+	// Only the legacy flow fields need an in-map projection. The goal and
+	// editor masks keep their actual world positions.
 	for(const vec2 &fp : vSources)
 	{
-		int tx = (int)(fp.x / 32.0f);
-		int ty = (int)(fp.y / 32.0f);
-		if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
-			continue;
+		const int tx = std::clamp((int)(fp.x / 32.0f), 0, m_MapWidth - 1);
+		const int ty = std::clamp((int)(fp.y / 32.0f), 0, m_MapHeight - 1);
 		vSrcTiles.emplace_back(tx, ty);
 	}
 
@@ -456,10 +458,8 @@ void CBotNet::PfComputeFlowField(const vec2 &StartPos, bool IgnoreForbidden)
 	std::vector<std::pair<int, int>> vSrcSub;
 	for(const vec2 &fp : vSources)
 	{
-		int scx = (int)(fp.x / 8.0f);
-		int scy = (int)(fp.y / 8.0f);
-		if(scx < 0 || scy < 0 || scx >= m_PfScoreFieldW || scy >= m_PfScoreFieldH)
-			continue;
+		const int scx = std::clamp((int)(fp.x / 8.0f), 0, m_PfScoreFieldW - 1);
+		const int scy = std::clamp((int)(fp.y / 8.0f), 0, m_PfScoreFieldH - 1);
 		vSrcSub.emplace_back(scx, scy);
 	}
 
@@ -644,6 +644,8 @@ uint64_t CBotNet::PfInfoRetainedBytes(bool RealTime)
 			 PfInfoBufferBytes(m_PfVBranchSegsRender) +
 			 PfInfoBufferBytes(m_PfFinishTiles) + PfInfoBufferBytes(m_PfForbiddenTiles) + PfInfoBufferBytes(m_PfCustomFinishTiles);
 		Bytes += (m_PfFlowField ? Cells * sizeof(float) : 0) + (m_pForbiddenGrid ? Cells : 0) + (m_pCustomFinishGrid ? Cells : 0);
+		if(m_pPfMapTimeline)
+			Bytes += PfInfoBufferBytes(*m_pPfMapTimeline);
 		if(m_pPfRaceTracks)
 		{
 			Bytes += PfInfoBufferBytes(*m_pPfRaceTracks);
@@ -660,7 +662,8 @@ uint64_t CBotNet::PfInfoResultBytes(const PfChunkResult &Result)
 {
 	return sizeof(Result) + PfInfoBufferBytes(Result.inputs) + PfInfoBufferBytes(Result.traj) +
 	       PfInfoBufferBytes(Result.hookSegs) + PfInfoBufferBytes(Result.states) +
-	       PfInfoBufferBytes(Result.freezes) + PfInfoBufferBytes(Result.hookTicks);
+	       PfInfoBufferBytes(Result.freezes) + PfInfoBufferBytes(Result.hookTicks) +
+	       (Result.pMapTimeline ? PfInfoBufferBytes(*Result.pMapTimeline) : 0);
 }
 
 void CBotNet::PfGetInfoStats(bool RealTime, SPfUiStats &Stats)
@@ -1051,11 +1054,18 @@ bool CBotNet::PfBacktrack()
 // TILE EDITOR — forbidden zones + custom finish tiles
 // =========================================================
 
+static bool PfEditorInRange(int X, int Y, int Width, int Height)
+{
+	// GameLayerClipped divides rounded pixels by 32 towards zero: the
+	// center of tile -201 is -6416, which still maps to -200 there.
+	return Width > 0 && Height > 0 && X >= -201 && Y >= -201 && X <= Width + 200 && Y <= Height + 200;
+}
+
 bool CBotNet::PfTileCanBeCustomFinish(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
+	if(!PfEditorInRange(tx, ty, m_MapWidth, m_MapHeight) || !m_pMapGrid || !m_pFrontGrid)
 		return false;
-	int idx = ty * m_MapWidth + tx;
+	const int idx = std::clamp(ty, 0, m_MapHeight - 1) * m_MapWidth + std::clamp(tx, 0, m_MapWidth - 1);
 	auto fnOk = [](unsigned char t) {
 		return t == TILE_AIR || t == TILE_FINISH || t == TILE_FREEZE || t == TILE_DFREEZE ||
 			t == TILE_LFREEZE || t == TILE_UNFREEZE || t == TILE_DUNFREEZE || t == TILE_LUNFREEZE;
@@ -1087,116 +1097,122 @@ void CBotNet::PfEditorEndChange()
 		PfResetRun();
 }
 
+// Both editors use the same mutation rules but own independent paint and
+// worker lifetimes. Replacing one color with the other is a single change.
+enum class EPfTileEdit
+{
+	AddForbidden,
+	RemoveForbidden,
+	AddFinish,
+	RemoveFinish,
+};
+
+static void PfEditTile(CBotNet &Bot, int X, int Y, EPfTileEdit Edit, bool RealTime)
+{
+	if(!PfEditorInRange(X, Y, Bot.m_MapWidth, Bot.m_MapHeight))
+		return;
+	if(Edit == EPfTileEdit::AddFinish && !Bot.PfTileCanBeCustomFinish(X, Y))
+		return;
+	const bool Add = Edit == EPfTileEdit::AddForbidden || Edit == EPfTileEdit::AddFinish;
+	const bool Finish = Edit == EPfTileEdit::AddFinish || Edit == EPfTileEdit::RemoveFinish;
+	const vec2 Center(X * 32.0f + 16.0f, Y * 32.0f + 16.0f);
+	const bool Inside = X >= 0 && Y >= 0 && X < Bot.m_MapWidth && Y < Bot.m_MapHeight;
+	const int Index = Inside ? Y * Bot.m_MapWidth + X : -1;
+	struct SLayer
+	{
+		unsigned char *m_pGrid;
+		std::vector<vec2> &m_vCenters;
+	};
+	SLayer Forbidden{RealTime ? Bot.m_pRtForbiddenGrid : Bot.m_pForbiddenGrid, RealTime ? Bot.m_RtPfForbiddenTiles : Bot.m_PfForbiddenTiles};
+	SLayer Goal{RealTime ? Bot.m_pRtCustomFinishGrid : Bot.m_pCustomFinishGrid, RealTime ? Bot.m_RtPfCustomFinishTiles : Bot.m_PfCustomFinishTiles};
+	SLayer &Selected = Finish ? Goal : Forbidden;
+	if(Inside && !Selected.m_pGrid)
+		return;
+	const bool Present = Inside ? Selected.m_pGrid[Index] != 0 :
+				      std::find(Selected.m_vCenters.begin(), Selected.m_vCenters.end(), Center) != Selected.m_vCenters.end();
+	if(Present == Add)
+		return;
+	if(!RealTime)
+		Bot.PfEditorBeginChange();
+	SLayer &Erase = !Add ? Selected : (Finish ? Forbidden : Goal);
+	if(!Inside || (Erase.m_pGrid && Erase.m_pGrid[Index]))
+	{
+		if(Inside)
+			Erase.m_pGrid[Index] = 0;
+		const auto It = std::find(Erase.m_vCenters.begin(), Erase.m_vCenters.end(), Center);
+		if(It != Erase.m_vCenters.end())
+			Erase.m_vCenters.erase(It);
+	}
+	if(Add)
+	{
+		if(Inside)
+			Selected.m_pGrid[Index] = 1;
+		Selected.m_vCenters.push_back(Center);
+	}
+	if(RealTime)
+		Bot.RtPfAfterEditorChange();
+	else
+		Bot.PfEditorEndChange();
+}
+
 void CBotNet::PfAddForbiddenTile(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pForbiddenGrid)
-		return;
-	int idx = ty * m_MapWidth + tx;
-	if(m_pForbiddenGrid[idx])
-		return;
-	PfEditorBeginChange();
-	if(m_pCustomFinishGrid && m_pCustomFinishGrid[idx])
-	{
-		m_pCustomFinishGrid[idx] = 0;
-		vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-		for(size_t i = 0; i < m_PfCustomFinishTiles.size(); i++)
-		{
-			if(m_PfCustomFinishTiles[i].x == c.x && m_PfCustomFinishTiles[i].y == c.y)
-			{
-				m_PfCustomFinishTiles.erase(m_PfCustomFinishTiles.begin() + i);
-				break;
-			}
-		}
-	}
-	m_pForbiddenGrid[idx] = 1;
-	m_PfForbiddenTiles.push_back(vec2(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f));
-	PfEditorEndChange();
+	PfEditTile(*this, tx, ty, EPfTileEdit::AddForbidden, false);
 }
 
 void CBotNet::PfRemoveForbiddenTile(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pForbiddenGrid)
-		return;
-	int idx = ty * m_MapWidth + tx;
-	if(!m_pForbiddenGrid[idx])
-		return;
-	PfEditorBeginChange();
-	m_pForbiddenGrid[idx] = 0;
-	vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-	for(size_t i = 0; i < m_PfForbiddenTiles.size(); i++)
-	{
-		if(m_PfForbiddenTiles[i].x == c.x && m_PfForbiddenTiles[i].y == c.y)
-		{
-			m_PfForbiddenTiles.erase(m_PfForbiddenTiles.begin() + i);
-			break;
-		}
-	}
-	PfEditorEndChange();
+	PfEditTile(*this, tx, ty, EPfTileEdit::RemoveForbidden, false);
 }
 
 void CBotNet::PfAddCustomFinishTile(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pCustomFinishGrid)
-		return;
-	int idx = ty * m_MapWidth + tx;
-	if(m_pCustomFinishGrid[idx])
-		return;
-	PfEditorBeginChange();
-	if(m_pForbiddenGrid && m_pForbiddenGrid[idx])
-	{
-		m_pForbiddenGrid[idx] = 0;
-		vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-		for(size_t i = 0; i < m_PfForbiddenTiles.size(); i++)
-		{
-			if(m_PfForbiddenTiles[i].x == c.x && m_PfForbiddenTiles[i].y == c.y)
-			{
-				m_PfForbiddenTiles.erase(m_PfForbiddenTiles.begin() + i);
-				break;
-			}
-		}
-	}
-	m_pCustomFinishGrid[idx] = 1;
-	m_PfCustomFinishTiles.push_back(vec2(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f));
-	PfEditorEndChange();
+	PfEditTile(*this, tx, ty, EPfTileEdit::AddFinish, false);
 }
 
 void CBotNet::PfRemoveCustomFinishTile(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pCustomFinishGrid)
-		return;
-	int idx = ty * m_MapWidth + tx;
-	if(!m_pCustomFinishGrid[idx])
-		return;
-	PfEditorBeginChange();
-	m_pCustomFinishGrid[idx] = 0;
-	vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-	for(size_t i = 0; i < m_PfCustomFinishTiles.size(); i++)
-	{
-		if(m_PfCustomFinishTiles[i].x == c.x && m_PfCustomFinishTiles[i].y == c.y)
-		{
-			m_PfCustomFinishTiles.erase(m_PfCustomFinishTiles.begin() + i);
-			break;
-		}
-	}
-	PfEditorEndChange();
+	PfEditTile(*this, tx, ty, EPfTileEdit::RemoveFinish, false);
+}
+
+void CBotNet::RtPfAddForbiddenTile(int tx, int ty)
+{
+	PfEditTile(*this, tx, ty, EPfTileEdit::AddForbidden, true);
+}
+
+void CBotNet::RtPfRemoveForbiddenTile(int tx, int ty)
+{
+	PfEditTile(*this, tx, ty, EPfTileEdit::RemoveForbidden, true);
+}
+
+void CBotNet::RtPfAddCustomFinishTile(int tx, int ty)
+{
+	PfEditTile(*this, tx, ty, EPfTileEdit::AddFinish, true);
+}
+
+void CBotNet::RtPfRemoveCustomFinishTile(int tx, int ty)
+{
+	PfEditTile(*this, tx, ty, EPfTileEdit::RemoveFinish, true);
 }
 
 void CBotNet::PfClearForbiddenTiles()
 {
-	if(m_PfForbiddenTiles.empty() || !m_pForbiddenGrid)
+	if(m_PfForbiddenTiles.empty())
 		return;
 	PfEditorBeginChange();
-	mem_zero(m_pForbiddenGrid, (size_t)m_MapWidth * m_MapHeight);
+	if(m_pForbiddenGrid)
+		mem_zero(m_pForbiddenGrid, (size_t)m_MapWidth * m_MapHeight);
 	m_PfForbiddenTiles.clear();
 	PfEditorEndChange();
 }
 
 void CBotNet::PfClearCustomFinishTiles()
 {
-	if(m_PfCustomFinishTiles.empty() || !m_pCustomFinishGrid)
+	if(m_PfCustomFinishTiles.empty())
 		return;
 	PfEditorBeginChange();
-	mem_zero(m_pCustomFinishGrid, (size_t)m_MapWidth * m_MapHeight);
+	if(m_pCustomFinishGrid)
+		mem_zero(m_pCustomFinishGrid, (size_t)m_MapWidth * m_MapHeight);
 	m_PfCustomFinishTiles.clear();
 	PfEditorEndChange();
 }
@@ -1230,8 +1246,6 @@ void CBotNet::UpdatePfTileEditor()
 	vec2 aim = cam + (pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy] - cam) * pGame->m_Camera.m_Zoom;
 	int tx = (int)floorf(aim.x / 32.0f);
 	int ty = (int)floorf(aim.y / 32.0f);
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
-		return;
 	if(m_PfEditorMode == 1)
 	{
 		if(lmb && !rmb)
@@ -1243,7 +1257,7 @@ void CBotNet::UpdatePfTileEditor()
 	{
 		if(rmb && !lmb)
 			PfRemoveCustomFinishTile(tx, ty);
-		else if(lmb && !rmb && PfTileCanBeCustomFinish(tx, ty))
+		else if(lmb && !rmb)
 			PfAddCustomFinishTile(tx, ty);
 	}
 }
@@ -1293,7 +1307,7 @@ void CBotNet::RenderPfTileEditor()
 		vec2 aim = cam + (pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy] - cam) * zoom;
 		int tx = (int)floorf(aim.x / 32.0f);
 		int ty = (int)floorf(aim.y / 32.0f);
-		if(tx >= 0 && ty >= 0 && tx < m_MapWidth && ty < m_MapHeight &&
+		if(PfEditorInRange(tx, ty, m_MapWidth, m_MapHeight) &&
 			(m_PfEditorMode == 1 || PfTileCanBeCustomFinish(tx, ty)))
 		{
 			float x0 = tx * 32.0f;

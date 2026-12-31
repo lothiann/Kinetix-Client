@@ -11,6 +11,15 @@
 
 namespace
 {
+	vec2 RtPfClampTarget(vec2 Target, int Width, int Height)
+	{
+		// GameLayerClipped rounds to whole pixels first. The camera can
+		// reach the first lethal pixel on either side; aim one pixel inside.
+		constexpr float Min = -201.0f * 32.0f + 1.0f;
+		return vec2(std::clamp(Target.x, Min, (Width + 201) * 32.0f - 1.0f),
+			std::clamp(Target.y, Min, (Height + 201) * 32.0f - 1.0f));
+	}
+
 	std::array<int, 10> RtPfSimulationConfig()
 	{
 		return {g_Config.m_SvDeepfly, g_Config.m_SvFreezeDelay, g_Config.m_SvHit, g_Config.m_SvDraggerRange,
@@ -162,6 +171,7 @@ void CBotNet::RtPfThreadStop()
 	if(!m_RtPfThread.joinable())
 		return;
 	m_RtPfThreadCancel.store(true);
+	m_RtPfBufferChanged.notify_one();
 	m_RtPfThread.join();
 	m_RtPfThreadRunning.store(false);
 	m_RtPfThreadCancel.store(false);
@@ -291,7 +301,10 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 	}
 
 	RtPfEnsureEditorGrids();
-	RtPfComputeFlowField();
+	// Point solvers build their own guide on the worker. Running a full
+	// finish flood here can itself make the next input miss its tick.
+	if(m_RtPfRunMode == 0 || g_Config.m_KxRtPfShowField)
+		RtPfComputeFlowField();
 	if(m_RtPfRunMode == 0 && RtPfActiveFinishTiles().empty())
 	{
 		dbg_msg("rtpathfinder", "RtPfResetRun: no finish tiles (paint custom finish tiles or play a map with finish)");
@@ -321,7 +334,7 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 	m_RtPfAStar.Run.pGoalTiles = &m_RtPfAStar.GoalTiles;
 	m_RtPfAStar.GoalTiles = RtPfActiveFinishTiles();
 	m_RtPfAStar.FlowField.clear();
-	if(m_RtPfFlowField && m_MapWidth > 0 && m_MapHeight > 0)
+	if(m_RtPfRunMode == 0 && m_RtPfFlowField && m_MapWidth > 0 && m_MapHeight > 0)
 		m_RtPfAStar.FlowField.assign(m_RtPfFlowField, m_RtPfFlowField + (size_t)m_MapWidth * m_MapHeight);
 	m_RtPfAStar.ForbiddenGrid.clear();
 	m_RtPfAStar.CustomFinishGrid.clear();
@@ -339,6 +352,7 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 			m_RtPfAStar.CustomFinishGrid.data();
 	m_RtPfAStar.Run.MapWidth = m_MapWidth;
 	m_RtPfAStar.Run.MapHeight = m_MapHeight;
+	PfCaptureOutsideTiles(m_RtPfAStar.Run, m_RtPfForbiddenTiles, m_RtPfCustomFinishTiles);
 	m_RtPfAStar.Run.pExpandCount = &m_RtPfAStar.ExpandCount;
 	m_RtPfAStar.Run.pBestH = &m_RtPfAStar.BestH;
 	m_RtPfAStar.Run.pRootH = &m_RtPfAStar.RootH;
@@ -385,16 +399,17 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 		const int Mode = m_RtPfRunMode;
 		m_RtPfTargetValid = Mode == 0;
 		m_RtPfTargetPoint = Core.m_Pos;
+		m_RtPfFreeCamLastCheck = 0;
 		if(Mode == 1)
 		{
-			m_RtPfTargetPoint = pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy];
+			m_RtPfTargetPoint = RtPfClampTarget(pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy], m_MapWidth, m_MapHeight);
 			m_RtPfTargetValid = true;
 		}
 		else if(Mode == 3)
 		{
 			if(!pGame->m_Camera.RtFreeCamActive())
 				pGame->m_Camera.MoveRtFreeCam(vec2(0.0f, 0.0f));
-			m_RtPfTargetPoint = pGame->m_Camera.RtFreeCamPos();
+			m_RtPfTargetPoint = RtPfClampTarget(pGame->m_Camera.RtFreeCamPos(), m_MapWidth, m_MapHeight);
 			m_RtPfTargetValid = true;
 			m_RtPfFreeCamLastCheck = time_get();
 		}
@@ -418,6 +433,7 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 		m_RtPfAnchorTick = pGame->m_PredictedWorld.GameTick();
 		m_RtPfWorkTick.store(m_RtPfAnchorTick, std::memory_order_relaxed);
 		m_RtPfAStar.Run.SimStartTick = m_RtPfAnchorTick;
+		m_RtPfFollowing = false;
 		m_RtPfAnchorPosted = true;
 		m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 		m_RtPfRebuildPending.store(true);
@@ -442,8 +458,8 @@ void CBotNet::RtPfResetRun(bool PredictionCompleted)
 	m_RtPfThread = std::thread(&CBotNet::RtPfThreadWorker, this);
 	m_RtPfState = 1;
 
-	const char *pRtFlowStatus = "unavailable";
-	if(m_RtPfFlowField)
+	const char *pRtFlowStatus = m_RtPfRunMode == 0 ? "unavailable" : "point target";
+	if(m_RtPfRunMode == 0 && m_RtPfFlowField)
 	{
 		int sTX = pf_clamp((int)(pChar->GetCore().m_Pos.x / 32.0f), 0, m_MapWidth - 1);
 		int sTY = pf_clamp((int)(pChar->GetCore().m_Pos.y / 32.0f), 0, m_MapHeight - 1);
@@ -483,6 +499,7 @@ void CBotNet::RtPfStop()
 		m_RtPfOutSegs.clear();
 		m_RtPfPlayIdx = 0;
 		m_RtPfWorkTick.store(-1, std::memory_order_relaxed);
+		m_RtPfFollowing = false;
 		m_RtPfStartupInputs.clear();
 		m_RtPfOutRoot = {};
 		m_RtPfStartRoot = {};
@@ -613,11 +630,6 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 	}
 	// The worker owns its map data. OnMapLoad stops it; an unrelated
 	// invalidation of the shared grid must not reload it every frame.
-	if(m_RtPfFreshRootRequested.load(std::memory_order_relaxed))
-	{
-		RtPfResetRun(PredictionCompleted);
-		return;
-	}
 	if(!m_RtPfThreadRunning.load())
 	{
 		RtPfStop();
@@ -634,7 +646,8 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 	// runs every frame so the worker never stalls on the mailbox
 	{
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		RtPfCommitSearchOutput();
+		if(!m_RtPfFreshRootRequested.load(std::memory_order_relaxed))
+			RtPfCommitSearchOutput();
 	}
 	// Network input may have arrived before this frame's prediction. Only
 	// acknowledge a new model once the world has incorporated that input.
@@ -690,6 +703,7 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 					    std::vector<SRtPfExternalInput>{};
 		m_RtPfAStar.PendingIncrementalInputs = m_RtPfModelInputs;
 		m_RtPfModelContext = RtPfPredictionContext(*pGame, *Client());
+		m_RtPfFollowing = false;
 		++m_RtPfEpoch;
 		m_RtPfInfoRunId = PfInfoBegin(true);
 		m_RtPfStartupInputs.clear();
@@ -697,32 +711,17 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 		m_RtPfStartRoot = {};
 		return true;
 	};
-	bool FreeCamTargetChanged = false;
-	bool PointTargetChanged = false;
 	const int TargetMode = m_RtPfRunMode;
 	vec2 CurrentTarget = Core.m_Pos;
 	bool TargetValid = TargetMode == 0;
 	if(TargetMode == 1)
 	{
-		CurrentTarget = pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy];
+		CurrentTarget = RtPfClampTarget(pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy], m_MapWidth, m_MapHeight);
 		TargetValid = true;
 	}
 	else if(TargetMode == 3)
 	{
-		CurrentTarget = pGame->m_Camera.RtFreeCamPos();
-		const int64_t Now = time_get();
-		if(Now - m_RtPfFreeCamLastCheck >= time_freq() / 10)
-		{
-			m_RtPfFreeCamLastCheck = Now;
-			std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-			const float ReplanDistance = std::clamp(m_RtPfAStar.Run.GoalRadius * 0.5f, 1.0f, 64.0f);
-			if(distance(CurrentTarget, m_RtPfTargetPoint) >= ReplanDistance)
-			{
-				m_RtPfTargetPoint = CurrentTarget;
-				FreeCamTargetChanged = true;
-				m_RtPfSearchDone.store(false, std::memory_order_relaxed);
-			}
-		}
+		CurrentTarget = RtPfClampTarget(pGame->m_Camera.RtFreeCamPos(), m_MapWidth, m_MapHeight);
 		TargetValid = true;
 	}
 	else if(TargetMode == 2)
@@ -735,34 +734,29 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 			TargetValid = true;
 		}
 	}
-	if(TargetMode != 3)
-	{
-		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		const float ReplanDistance = TargetMode == 2 ?
-						     std::max(32.0f, (float)g_Config.m_KxRtPfStandRadius * 0.5f) :
-						     32.0f;
-		PointTargetChanged = TargetMode != 0 && (m_RtPfTargetValid != TargetValid ||
-								(TargetValid && distance(CurrentTarget, m_RtPfTargetPoint) >= ReplanDistance));
-		if(PointTargetChanged)
+	// Only the main thread writes the target. Post it together with the new
+	// epoch below. Coalesce moving goals so the worker can produce a suffix.
+	const float Radius = m_RtPfAStar.Run.GoalRadius;
+	const float Shift = distance(CurrentTarget, m_RtPfTargetPoint);
+	const float Remaining = distance(Core.m_Pos, m_RtPfTargetPoint);
+	const bool AtTarget = TargetMode != 0 && (!TargetValid || distance(Core.m_Pos, CurrentTarget) <= Radius);
+	const int64_t Now = time_get();
+	const bool CheckMovement = m_RtPfFreeCamLastCheck == 0 || Now - m_RtPfFreeCamLastCheck >= time_freq() / 10;
+	const bool Moved = Shift >= std::clamp(Radius * 0.5f, 1.0f, 64.0f) || AtTarget != (Remaining <= Radius);
+	const bool TargetChanged = TargetMode != 0 && (TargetValid != m_RtPfTargetValid || (TargetValid && CheckMovement && Moved));
+	auto PostTarget = [&]() {
+		if(TargetMode != 0)
 		{
 			m_RtPfTargetPoint = CurrentTarget;
-			m_RtPfSearchDone.store(false, std::memory_order_relaxed);
+			m_RtPfTargetValid = TargetValid;
+			m_RtPfFreeCamLastCheck = Now;
 		}
-		m_RtPfTargetValid = TargetValid;
-	}
-	if(TargetMode == 3)
-	{
-		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		m_RtPfTargetValid = TargetValid;
-	}
-	const bool ExternalInputsChanged = m_RtPfAStar.Run.RtPlayerPrediction &&
+	};
+	// Capture player inputs when anchoring. Once playback starts, new pre-inputs
+	// are not evidence of a deviation, and a world has no fixed expiry tick.
+	const bool ExternalInputsChanged = !m_RtPfReady && m_RtPfAStar.Run.RtPlayerPrediction &&
 					   !RtPfSameExternalInputs(m_RtPfModelInputs, RtPfCaptureExternalInputs(*pGame, *Client(), LocalID, m_RtPfAnchorTick, Tick + 1));
-	// Compact playback checks omit remote and hidden world state. Limit how
-	// long a captured model can be reused even when the local core matches.
-	const bool ModelExpired = m_RtPfAStar.Run.RtPlayerPrediction &&
-				  (Tick < m_RtPfAnchorTick || Tick - m_RtPfAnchorTick >= std::max(1, pGame->m_PredictedWorld.GameTickSpeed() / 5));
 	const bool ContextChanged = m_RtPfModelContext != RtPfPredictionContext(*pGame, *Client());
-	const bool RefreshModel = ExternalInputsChanged || ModelExpired || ContextChanged;
 
 	// ── Finish: the live tee reached a finish tile — the run is complete.
 	if(TargetMode == 0 && RtPfIsAtFinishPos(Core.m_Pos))
@@ -770,6 +764,15 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 		dbg_msg("rtpathfinder", "finish reached — run complete");
 		RtPfStop();
 		return;
+	}
+	// Missed ticks, an exhausted buffer or a counter mismatch invalidate the
+	// prediction, not the map or the worker. Leave the old search cancelled
+	// until the replacement snapshot is posted under the same mailbox lock.
+	if(m_RtPfFreshRootRequested.load(std::memory_order_relaxed))
+	{
+		std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+		m_RtPfReady = false;
+		m_RtPfAnchorPosted = false;
 	}
 
 	// ── Keep one search alive per root while braking. Reposting the root every
@@ -779,10 +782,20 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 	if(!m_RtPfReady)
 	{
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		const bool TargetChanged = FreeCamTargetChanged || PointTargetChanged;
 		const bool SearchExhausted = m_RtPfSearchDone.load(std::memory_order_relaxed) &&
 					     m_RtPfInputs.size() <= (size_t)m_RtPfPlayIdx;
-		if(m_RtPfAnchorPosted && !RefreshModel && !TargetChanged && !SearchExhausted &&
+		// A stationary, unreachable point must not launch an identical
+		// search every prediction tick. Retry on movement or model change.
+		const bool SameRoot = SearchExhausted && TargetMode != 0 && !Moved && TargetValid == m_RtPfTargetValid &&
+				      !ContextChanged && !ExternalInputsChanged && RtPfMatchesExactState(*pChar, m_RtPfRebuildCore, m_RtPfRebuildFreeze);
+		if(SearchExhausted && !m_RtPfFreshRootRequested.load(std::memory_order_relaxed) &&
+			((!TargetValid && !TargetChanged) || (SameRoot && !AtTarget)))
+		{
+			// No search to catch up with. Resume from a fresh world on exit.
+			m_RtPfAnchorPosted = false;
+			return;
+		}
+		if(m_RtPfAnchorPosted && !ExternalInputsChanged && !ContextChanged && !TargetChanged && !SearchExhausted &&
 			Tick >= m_RtPfAnchorTick && (int64_t)Tick <= (int64_t)m_RtPfAnchorTick + (int64_t)m_RtPfStartupInputs.size())
 		{
 			const int Depth = Tick - m_RtPfAnchorTick;
@@ -799,6 +812,7 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 				return;
 			m_RtPfAnchorPosted = false;
 		}
+		PostTarget();
 		m_RtPfInputs.clear();
 		m_RtPfExpectedStates.clear();
 		m_RtPfExpectedFreeze.clear();
@@ -830,6 +844,8 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 		m_RtPfAnchorPosted = true;
 		m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 		m_RtPfRebuildPending.store(true);
+		m_RtPfFreshRootRequested.store(false, std::memory_order_relaxed);
+		m_RtPfBufferChanged.notify_one();
 		return;
 	}
 
@@ -839,74 +855,144 @@ void CBotNet::UpdateRtPathfinder(bool PredictionCompleted)
 	if(NewTick && Core.m_HookState == HOOK_GRABBED && m_RtPfPrevHookState != HOOK_GRABBED)
 		m_RtPfPassedHookSegs.push_back({Core.m_Pos, Core.m_HookPos, Tick});
 	m_RtPfPrevHookState = Core.m_HookState;
-
-	// Reconstruct: planned position after this tick vs the real one — clear
-	// the plan and post the live state as the new root; the worker refills it
-	// and the input hook resumes playback in sync (anchor-freshness check).
-	bool PlaybackDeviation = m_RtPfLastInputTick != Tick;
-	if(m_RtPfLastInputTick == Tick)
+	if(TargetMode != 0)
 	{
-		const int I = m_RtPfLastInputIdx;
-		PlaybackDeviation = I < 0 || I >= (int)m_RtPfExpectedStates.size() || I >= (int)m_RtPfExpectedFreeze.size();
-		if(!PlaybackDeviation)
-			PlaybackDeviation = !RtPfMatchesExactState(*pChar, m_RtPfExpectedStates[I], m_RtPfExpectedFreeze[I]);
+		// Show Previous Path is a visual trail, not the input journal.
+		if(m_RtPfPassedPath.size() > 8192)
+			m_RtPfPassedPath.erase(m_RtPfPassedPath.begin(), m_RtPfPassedPath.begin() + 1024);
+		if(m_RtPfPassedHookSegs.size() > 8192)
+			m_RtPfPassedHookSegs.erase(m_RtPfPassedHookSegs.begin(), m_RtPfPassedHookSegs.begin() + 1024);
 	}
-	if(FreeCamTargetChanged || PointTargetChanged || PlaybackDeviation || RefreshModel ||
-		(m_RtPfLastInputTick == Tick && g_Config.m_KxRtPfReconstruct &&
-			m_RtPfLastInputIdx + 1 < (int)m_RtPfPath.size() &&
-			distance(Core.m_Pos, m_RtPfPath[m_RtPfLastInputIdx + 1]) >= (float)g_Config.m_KxRtPfTrigger))
+
+	// The exact state stamp gates startup. During playback only a broken
+	// timeline forces resynchronization; position corrections use Trigger.
+	const int Index = m_RtPfLastInputIdx;
+	// A second prediction of the retarget tick still describes the new root.
+	const bool AtRoot = Tick == m_RtPfAnchorTick && m_RtPfPlayIdx == 0 && Index == -1;
+	const bool HasState = Index >= 0 && (size_t)Index < m_RtPfExpectedStates.size() &&
+			      (size_t)Index < m_RtPfExpectedFreeze.size() && (size_t)Index + 1 < m_RtPfPath.size();
+	const bool MissingState = m_RtPfLastInputTick != Tick || (!AtRoot && !HasState);
+	const vec2 Expected = HasState ? m_RtPfExpectedStates[Index].Pos : m_RtPfRebuildCore.Pos;
+	const bool Reconstruct = !MissingState && g_Config.m_KxRtPfReconstruct &&
+				 distance(Core.m_Pos, Expected) >= (float)g_Config.m_KxRtPfTrigger;
+	// Exhausting a partial approach (or losing every safe continuation)
+	// requests another search before playback releases the last hook.
+	const bool Retry = TargetMode != 0 && TargetValid && m_RtPfSearchDone.load(std::memory_order_relaxed) &&
+			   (int64_t)m_RtPfPlayIdx + std::max(1, m_RtPfAStar.Run.RtCommitTicks) >= (int64_t)m_RtPfInputs.size();
+	if(TargetChanged || MissingState || ContextChanged || Reconstruct || Retry)
 	{
-		if(ExternalInputsChanged)
-			dbg_msg("rtpathfinder", "external inputs changed, capturing a fresh root");
-		else if(ContextChanged)
+		if(ContextChanged)
 			dbg_msg("rtpathfinder", "prediction context changed, capturing a fresh root");
-		else if(ModelExpired)
-			dbg_msg("rtpathfinder", "refreshing the captured model");
-		else if(FreeCamTargetChanged || PointTargetChanged)
-			dbg_msg("rtpathfinder", "point target moved — rebuilding the future path");
-		else if(m_RtPfLastInputIdx >= 0 && m_RtPfLastInputIdx + 1 < (int)m_RtPfPath.size())
+		else if(Reconstruct)
 		{
-			const vec2 Expected = m_RtPfPath[m_RtPfLastInputIdx + 1];
 			dbg_msg("rtpathfinder", "reconstruct tick %d: deviation %.1f (threshold %d), expected (%.0f,%.0f), live (%.0f,%.0f)",
 				Tick, distance(Core.m_Pos, Expected), g_Config.m_KxRtPfTrigger,
 				Expected.x, Expected.y, Core.m_Pos.x, Core.m_Pos.y);
 		}
-		else
+		else if(MissingState)
 			dbg_msg("rtpathfinder", "missing playback state, capturing a fresh root");
 		std::lock_guard<std::mutex> lock(m_RtPfDataMutex);
-		m_RtPfInputs.clear();
-		m_RtPfExpectedStates.clear();
-		m_RtPfExpectedFreeze.clear();
+		if(Retry && !TargetChanged && !MissingState && !ContextChanged && !Reconstruct && m_RtPfOutValid)
+			return;
+		// Retain only future packets on their original absolute ticks. The
+		// captured world already includes all sent inputs, including this tick.
+		// This also allows reversing toward a point crossed earlier in the run.
+		const size_t Played = m_RtPfPlayIdx;
+		const size_t End = m_RtPfInputs.size();
+		size_t Keep = 0;
+		if((TargetChanged || Retry) && TargetValid && !MissingState && !ContextChanged && !Reconstruct &&
+			m_RtPfLastSentTick == Tick && (int64_t)m_RtPfAnchorTick + m_RtPfPlayIdx == Tick &&
+			Index == m_RtPfPlayIdx - 1 && Played < End && m_RtPfPath.size() == End + 1 &&
+			m_RtPfExpectedStates.size() == End && m_RtPfExpectedFreeze.size() == End &&
+			!m_RtPfFreshRootRequested.load(std::memory_order_relaxed))
+		{
+			const size_t Available = End - Played;
+			const size_t Committed = std::min(Available, (size_t)std::max(0, m_RtPfAStar.Run.RtCommitTicks));
+			Keep = Committed;
+			// Replan the fraction displaced relative to the distance left.
+			// A goal behind us or within the commit horizon needs only Keep.
+			if(TargetChanged && !AtTarget && Shift < Remaining)
+			{
+				Keep += (size_t)((Available - Committed) * (1.0 - (double)Shift / Remaining));
+				for(size_t i = 1; i < Keep; ++i)
+					if(distance(m_RtPfPath[Played + i], CurrentTarget) <= Radius)
+						Keep = std::max(i, Committed);
+			}
+		}
+		PostTarget();
+		auto Retain = [&](auto &vBuffer, size_t Extra = 0) {
+			if(Keep)
+			{
+				vBuffer.resize(Played + Keep + Extra);
+				vBuffer.erase(vBuffer.begin(), vBuffer.begin() + Played);
+			}
+			else
+				vBuffer.clear();
+		};
+		Retain(m_RtPfInputs);
+		Retain(m_RtPfExpectedStates);
+		Retain(m_RtPfExpectedFreeze);
+		Retain(m_RtPfPath, 1);
+		if(Keep)
+			m_RtPfPath.front() = Core.m_Pos;
+		else
+			m_RtPfPath.push_back(Core.m_Pos);
+		m_RtPfHookSegs.erase(std::remove_if(m_RtPfHookSegs.begin(), m_RtPfHookSegs.end(), [&](const RtPfHookSeg &Seg) {
+			return (size_t)Seg.tick < Played || (size_t)Seg.tick >= Played + Keep;
+		}),
+			m_RtPfHookSegs.end());
+		for(auto &Seg : m_RtPfHookSegs)
+			Seg.tick -= m_RtPfPlayIdx;
 		m_RtPfOutStates.clear();
 		m_RtPfOutFreeze.clear();
-		m_RtPfPath.clear();
-		m_RtPfHookSegs.clear();
 		m_RtPfOutInputs.clear();
 		m_RtPfOutPath.clear();
 		m_RtPfOutSegs.clear();
-		m_RtPfPath.push_back(Core.m_Pos);
 		m_RtPfPlayIdx = 0;
-		m_RtPfLastInputTick = -1;
+		m_RtPfLastInputIdx = -1;
+		m_RtPfLastInputTick = Keep ? Tick : -1;
 		m_RtPfOutValid = false;
 		m_RtPfOutTruncateTo = -1;
 		m_RtPfPreviewPath.clear();
-		m_RtPfReady = false; // brake + re-anchor; the hook resumes on a fresh plan
-		m_RtPfAnchorPosted = true;
+		m_RtPfReady = Keep != 0;
+		m_RtPfAnchorPosted = !m_RtPfReady;
 		m_RtPfSearchDone.store(false, std::memory_order_relaxed);
 		m_RtPfAnchorTick = Tick;
-		m_RtPfRebuildCore.Pos = Core.m_Pos;
-		m_RtPfRebuildCore.Vel = Core.m_Vel;
-		m_RtPfRebuildCore.HookState = Core.m_HookState;
-		m_RtPfRebuildCore.HookPos = Core.m_HookPos;
-		m_RtPfRebuildCore.HookDir = Core.m_HookDir;
-		m_RtPfRebuildCore.HookTick = Core.m_HookTick;
-		m_RtPfRebuildCore.Jumped = Core.m_Jumped;
-		m_RtPfRebuildCore.JumpedTotal = Core.m_JumpedTotal;
+		m_RtPfRebuildCore = RtPfCharacterState(*pChar);
 		m_RtPfRebuildFreeze = pChar->m_FreezeTime;
 		if(!CapturePendingWorld())
 			return;
 		m_RtPfRebuildPending.store(true);
+		m_RtPfBufferChanged.notify_one();
 		return; // cursor stays at 0 — the fresh plan starts at the live position
+	}
+
+	// The main thread owns playback. Only shift the origin after consuming
+	// the mailbox; a racing publication must still match the absolute tick.
+	constexpr int Drop = 256;
+	if(TargetMode != 0 && NewTick && m_RtPfPlayIdx >= Drop + 128 && Index == m_RtPfPlayIdx - 1 &&
+		(int64_t)m_RtPfAnchorTick + m_RtPfPlayIdx == Tick)
+	{
+		std::lock_guard<std::mutex> Lock(m_RtPfDataMutex);
+		if(!m_RtPfFollowing || m_RtPfRebuildPending.load(std::memory_order_relaxed))
+			return;
+		RtPfCommitSearchOutput();
+		m_RtPfRebuildCore = m_RtPfExpectedStates[Drop - 1];
+		m_RtPfRebuildFreeze = m_RtPfExpectedFreeze[Drop - 1];
+		auto Trim = [](auto &v) { v.erase(v.begin(), v.begin() + Drop); };
+		Trim(m_RtPfInputs);
+		Trim(m_RtPfExpectedStates);
+		Trim(m_RtPfExpectedFreeze);
+		Trim(m_RtPfPath);
+		std::erase_if(m_RtPfHookSegs, [](const RtPfHookSeg &Seg) { return Seg.tick < Drop; });
+		for(auto &Seg : m_RtPfHookSegs)
+			Seg.tick -= Drop;
+		m_RtPfAnchorTick += Drop;
+		m_RtPfPlayIdx -= Drop;
+		m_RtPfLastInputIdx -= Drop;
+		m_RtPfStartupInputs.clear();
+		m_RtPfStartRoot = {};
+		m_RtPfBufferChanged.notify_one();
 	}
 }
 
@@ -959,7 +1045,10 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 		if(InputIdx < 0 || InputIdx >= (int)m_RtPfInputs.size() ||
 			(Tick != m_RtPfLastInputTick && (int64_t)Tick != (int64_t)m_RtPfLastInputTick + 1) ||
 			(int64_t)Tick != (int64_t)m_RtPfAnchorTick + InputIdx + 1 ||
-			m_RtPfRebuildPending.load(std::memory_order_relaxed) ||
+			// A target-only rebuild leaves verified packets playable while
+			// the worker switches roots. All hard resets close the Ready gate.
+			(m_RtPfRebuildPending.load(std::memory_order_relaxed) && !m_RtPfAStar.PendingBaseWorld) ||
+			m_RtPfThreadCancel.load(std::memory_order_relaxed) ||
 			m_RtPfFreshRootRequested.load(std::memory_order_relaxed))
 		{
 			InputIdx = -1;
@@ -997,7 +1086,7 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 	if(InputIdx >= 0 && m_RtPfAStar.Run.UseWeapons)
 	{
 		const auto &Planned = m_RtPfInputs[InputIdx];
-		if(Planned.m_WantedWeapon == WEAPON_GRENADE + 1 || Planned.m_WantedWeapon == WEAPON_SHOTGUN + 1 || Planned.m_WantedWeapon == WEAPON_GUN + 1)
+		if(Planned.m_WantedWeapon == WEAPON_GRENADE + 1 || Planned.m_WantedWeapon == WEAPON_SHOTGUN + 1 || Planned.m_WantedWeapon == WEAPON_GUN + 1 || Planned.m_WantedWeapon == WEAPON_LASER + 1)
 			Expected.m_WantedWeapon = Planned.m_WantedWeapon;
 		if(Planned.m_Fire & 1)
 			Expected.m_Fire = pPrevious ? (pPrevious->m_Fire & 0x3f) | 1 : (Expected.m_Fire + 1) & 0x3f;
@@ -1016,6 +1105,8 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 		if(Tick != m_RtPfLastInputTick)
 		{
 			m_RtPfPlayIdx = InputIdx + 1;
+			if(m_RtPfFollowing)
+				m_RtPfBufferChanged.notify_one();
 		}
 		m_RtPfLastInputTick = Tick;
 		m_RtPfLastInputIdx = InputIdx;
@@ -1061,6 +1152,7 @@ bool CBotNet::ApplyRtPfRealInput(CNetObj_PlayerInput *pInput)
 			m_RtPfExpectedFreeze.push_back(0);
 			m_RtPfPath.push_back(m_RtPfPath.back());
 			m_RtPfPlayIdx = Brakes + 1;
+			m_RtPfBufferChanged.notify_one();
 			m_RtPfLastInputTick = Tick;
 			m_RtPfLastInputIdx = Brakes;
 		}
@@ -1201,12 +1293,11 @@ void CBotNet::RtPfComputeFlowField()
 	};
 
 	std::vector<std::pair<int, int>> vSrcTiles;
+	// Project only the flow-field sources; the captured goals remain outside.
 	for(const vec2 &fp : vSources)
 	{
-		const int tx = (int)(fp.x / 32.0f);
-		const int ty = (int)(fp.y / 32.0f);
-		if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
-			continue;
+		const int tx = std::clamp((int)(fp.x / 32.0f), 0, m_MapWidth - 1);
+		const int ty = std::clamp((int)(fp.y / 32.0f), 0, m_MapHeight - 1);
 		vSrcTiles.emplace_back(tx, ty);
 	}
 
@@ -1294,112 +1385,24 @@ bool CBotNet::RtPfTileCanBeCustomFinish(int tx, int ty)
 	return PfTileCanBeCustomFinish(tx, ty);
 }
 
-void CBotNet::RtPfAddForbiddenTile(int tx, int ty)
-{
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pRtForbiddenGrid)
-		return;
-	const int idx = ty * m_MapWidth + tx;
-	if(m_pRtForbiddenGrid[idx])
-		return;
-	if(m_pRtCustomFinishGrid && m_pRtCustomFinishGrid[idx])
-	{
-		// mutual exclusion with the RT custom finish (inlined: no double re-anchor)
-		m_pRtCustomFinishGrid[idx] = 0;
-		vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-		for(size_t i = 0; i < m_RtPfCustomFinishTiles.size(); i++)
-		{
-			if(m_RtPfCustomFinishTiles[i].x == c.x && m_RtPfCustomFinishTiles[i].y == c.y)
-			{
-				m_RtPfCustomFinishTiles.erase(m_RtPfCustomFinishTiles.begin() + i);
-				break;
-			}
-		}
-	}
-	m_pRtForbiddenGrid[idx] = 1;
-	m_RtPfForbiddenTiles.push_back(vec2(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f));
-	RtPfAfterEditorChange();
-}
-
-void CBotNet::RtPfRemoveForbiddenTile(int tx, int ty)
-{
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pRtForbiddenGrid)
-		return;
-	const int idx = ty * m_MapWidth + tx;
-	if(!m_pRtForbiddenGrid[idx])
-		return;
-	m_pRtForbiddenGrid[idx] = 0;
-	vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-	for(size_t i = 0; i < m_RtPfForbiddenTiles.size(); i++)
-	{
-		if(m_RtPfForbiddenTiles[i].x == c.x && m_RtPfForbiddenTiles[i].y == c.y)
-		{
-			m_RtPfForbiddenTiles.erase(m_RtPfForbiddenTiles.begin() + i);
-			break;
-		}
-	}
-	RtPfAfterEditorChange();
-}
-
-void CBotNet::RtPfAddCustomFinishTile(int tx, int ty)
-{
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pRtCustomFinishGrid)
-		return;
-	const int idx = ty * m_MapWidth + tx;
-	if(m_pRtCustomFinishGrid[idx])
-		return;
-	if(m_pRtForbiddenGrid && m_pRtForbiddenGrid[idx])
-	{
-		// mutual exclusion with the RT forbidden zone (inlined: no double re-anchor)
-		m_pRtForbiddenGrid[idx] = 0;
-		vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-		for(size_t i = 0; i < m_RtPfForbiddenTiles.size(); i++)
-		{
-			if(m_RtPfForbiddenTiles[i].x == c.x && m_RtPfForbiddenTiles[i].y == c.y)
-			{
-				m_RtPfForbiddenTiles.erase(m_RtPfForbiddenTiles.begin() + i);
-				break;
-			}
-		}
-	}
-	m_pRtCustomFinishGrid[idx] = 1;
-	m_RtPfCustomFinishTiles.push_back(vec2(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f));
-	RtPfAfterEditorChange();
-}
-
-void CBotNet::RtPfRemoveCustomFinishTile(int tx, int ty)
-{
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight || !m_pRtCustomFinishGrid)
-		return;
-	const int idx = ty * m_MapWidth + tx;
-	if(!m_pRtCustomFinishGrid[idx])
-		return;
-	m_pRtCustomFinishGrid[idx] = 0;
-	vec2 c(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
-	for(size_t i = 0; i < m_RtPfCustomFinishTiles.size(); i++)
-	{
-		if(m_RtPfCustomFinishTiles[i].x == c.x && m_RtPfCustomFinishTiles[i].y == c.y)
-		{
-			m_RtPfCustomFinishTiles.erase(m_RtPfCustomFinishTiles.begin() + i);
-			break;
-		}
-	}
-	RtPfAfterEditorChange();
-}
+// RT add/remove methods live alongside PfEditTile in pathfinder_tab.cpp.
 
 void CBotNet::RtPfClearForbiddenTiles()
 {
-	if(m_RtPfForbiddenTiles.empty() || !m_pRtForbiddenGrid)
+	if(m_RtPfForbiddenTiles.empty())
 		return;
-	mem_zero(m_pRtForbiddenGrid, (size_t)m_MapWidth * m_MapHeight);
+	if(m_pRtForbiddenGrid)
+		mem_zero(m_pRtForbiddenGrid, (size_t)m_MapWidth * m_MapHeight);
 	m_RtPfForbiddenTiles.clear();
 	RtPfAfterEditorChange();
 }
 
 void CBotNet::RtPfClearCustomFinishTiles()
 {
-	if(m_RtPfCustomFinishTiles.empty() || !m_pRtCustomFinishGrid)
+	if(m_RtPfCustomFinishTiles.empty())
 		return;
-	mem_zero(m_pRtCustomFinishGrid, (size_t)m_MapWidth * m_MapHeight);
+	if(m_pRtCustomFinishGrid)
+		mem_zero(m_pRtCustomFinishGrid, (size_t)m_MapWidth * m_MapHeight);
 	m_RtPfCustomFinishTiles.clear();
 	RtPfAfterEditorChange();
 }
@@ -1428,14 +1431,13 @@ void CBotNet::UpdateRtPfTileEditor()
 	bool rmb = Input()->KeyIsPressed(KEY_MOUSE_2) || m_RtPfEditHookHeld;
 	if(!m_MapGridLoaded)
 		LoadMapGrid();
+	RtPfEnsureEditorGrids();
 	if(!m_MapGridLoaded || !m_pRtForbiddenGrid || !m_pRtCustomFinishGrid)
 		return;
 	vec2 cam = pGame->m_Camera.m_Center;
 	vec2 aim = cam + (pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy] - cam) * pGame->m_Camera.m_Zoom;
 	int tx = (int)floorf(aim.x / 32.0f);
 	int ty = (int)floorf(aim.y / 32.0f);
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
-		return;
 	if(m_RtPfEditorMode == 1)
 	{
 		if(lmb && !rmb)
@@ -1447,7 +1449,7 @@ void CBotNet::UpdateRtPfTileEditor()
 	{
 		if(rmb && !lmb)
 			RtPfRemoveCustomFinishTile(tx, ty);
-		else if(lmb && !rmb && RtPfTileCanBeCustomFinish(tx, ty))
+		else if(lmb && !rmb)
 			RtPfAddCustomFinishTile(tx, ty);
 	}
 }
@@ -1497,7 +1499,7 @@ void CBotNet::RenderRtPfTileEditor()
 		vec2 aim = cam + (pGame->m_Controls.m_aTargetPos[g_Config.m_ClDummy] - cam) * zoom;
 		int tx = (int)floorf(aim.x / 32.0f);
 		int ty = (int)floorf(aim.y / 32.0f);
-		if(tx >= 0 && ty >= 0 && tx < m_MapWidth && ty < m_MapHeight &&
+		if(tx >= -201 && ty >= -201 && tx <= m_MapWidth + 200 && ty <= m_MapHeight + 200 &&
 			(m_RtPfEditorMode == 1 || RtPfTileCanBeCustomFinish(tx, ty)))
 		{
 			float x0 = tx * 32.0f;
@@ -1592,6 +1594,8 @@ void CBotNet::RenderRtPathfinderPath()
 	};
 
 	// ── Show Field — own flow field (same arrows as the Pathfinder tab) ──
+	if(g_Config.m_KxRtPfShowField && !m_RtPfFlowField)
+		RtPfComputeFlowField();
 	if(g_Config.m_KxRtPfShowField && m_RtPfFlowField && m_MapWidth > 0 && m_MapHeight > 0)
 	{
 		float halfTilesW = pGame->m_Camera.m_Zoom * (float)Graphics()->ScreenWidth() / 64.0f + 1.0f;

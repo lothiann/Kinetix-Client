@@ -85,7 +85,137 @@ struct CCollision::SSimulationData
 		std::map<int, std::vector<vec2>> m_aTele[4];
 	};
 	std::shared_ptr<STeleData> m_pTeleData;
+	// Only TAS edits allocate this lookup. Keep the original width, height
+	// and row-major indices; append one slot per simultaneous outside edit.
+	struct SOutside
+	{
+		std::map<std::pair<int, int>, int> m_Indices; // (Y, X), also tele output order
+		std::vector<vec2> m_vCenters;
+		std::vector<int> m_vFree;
+
+		size_t MemoryUsage() const
+		{
+			return sizeof(*this) + (m_Indices.size() + 1) * (sizeof(decltype(m_Indices)::value_type) + 4 * sizeof(void *)) +
+			       m_vCenters.capacity() * sizeof(vec2) + m_vFree.capacity() * sizeof(int);
+		}
+	};
+	std::shared_ptr<SOutside> m_pOutside;
+
+	SOutside &WriteOutside()
+	{
+		if(!m_pOutside)
+			m_pOutside = std::make_shared<SOutside>();
+		else if(m_pOutside.use_count() != 1)
+			m_pOutside = std::make_shared<SOutside>(*m_pOutside);
+		return *m_pOutside;
+	}
 };
+
+bool CCollision::HasOutsideTiles() const
+{
+	return m_pSimulationData && m_pSimulationData->m_pOutside && !m_pSimulationData->m_pOutside->m_Indices.empty();
+}
+
+size_t CCollision::LayerSize() const
+{
+	return m_pSimulationData->m_pTiles->size();
+}
+
+bool CCollision::CanPlaceTasTile(vec2 Origin) const
+{
+	// GameLayerClipped tests the centre with truncating division by 32.
+	// Thus the first usable negative centre is -201 * 32 + 16.
+	return m_pSimulationData && Origin.x >= -201 * 32 && Origin.y >= -201 * 32 &&
+	       Origin.x < (m_Width + 201.0f) * 32 && Origin.y < (m_Height + 201.0f) * 32;
+}
+
+int CCollision::AddTasOutsideTile(vec2 Origin)
+{
+	if(!CanPlaceTasTile(Origin))
+		return -1;
+	const int X = (int)std::floor(Origin.x / 32);
+	const int Y = (int)std::floor(Origin.y / 32);
+	if(X >= 0 && X < m_Width && Y >= 0 && Y < m_Height)
+		return -1;
+	auto &Data = *m_pSimulationData;
+	auto &Outside = Data.WriteOutside();
+	const auto Key = std::make_pair(Y, X);
+	if(Outside.m_Indices.count(Key) || LayerSize() >= std::numeric_limits<int>::max())
+		return -1;
+	int Index = (int)LayerSize();
+	if(!Outside.m_vFree.empty())
+	{
+		Index = Outside.m_vFree.back();
+		Outside.m_vFree.pop_back();
+	}
+	else
+		Outside.m_vCenters.emplace_back();
+	Outside.m_Indices.emplace(Key, Index);
+	Outside.m_vCenters[Index - m_Width * m_Height] = vec2(X * 32.0f + 16, Y * 32.0f + 16);
+
+	// A placed outside tile is a new cell, not a stack containing the
+	// repeated border's walls, freeze, switches or teleporters underneath.
+	const auto ClearSlot = [Index](auto &pLayer, auto *&pTiles) {
+		if(!pLayer)
+			return;
+		WriteSimulationLayer(pLayer, pTiles, 0);
+		if(pLayer->size() == (size_t)Index)
+			pLayer->emplace_back();
+		pTiles = pLayer->data();
+		pTiles[Index] = {};
+	};
+	ClearSlot(Data.m_pTiles, m_pTiles);
+	ClearSlot(Data.m_pFront, m_pFront);
+	ClearSlot(Data.m_pDoor, m_pDoor);
+	ClearSlot(Data.m_pSwitch, m_pSwitch);
+	ClearSlot(Data.m_pTele, m_pTele);
+	ClearSlot(Data.m_pSpeedup, m_pSpeedup);
+	ClearSlot(Data.m_pTune, m_pTune);
+	return Index;
+}
+
+void CCollision::RemoveTasOutsideTile(vec2 Origin)
+{
+	if(!HasOutsideTiles() || !CanPlaceTasTile(Origin))
+		return;
+	auto &Outside = m_pSimulationData->WriteOutside();
+	const auto It = Outside.m_Indices.find({(int)std::floor(Origin.y / 32), (int)std::floor(Origin.x / 32)});
+	if(It == Outside.m_Indices.end())
+		return;
+	const int Index = It->second;
+	Outside.m_vFree.push_back(Index);
+	Outside.m_Indices.erase(It);
+	if(m_pTele && m_pTele[Index].m_Type)
+		RebuildTeleData();
+}
+
+int CCollision::OutsideIndex(int TileX, int TileY) const
+{
+	if(HasOutsideTiles())
+	{
+		const auto &Indices = m_pSimulationData->m_pOutside->m_Indices;
+		const auto It = Indices.find({TileY, TileX});
+		if(It != Indices.end())
+			return It->second;
+	}
+	return std::clamp(TileY, 0, m_Height - 1) * m_Width + std::clamp(TileX, 0, m_Width - 1);
+}
+
+inline int CCollision::MapIndexAt(int X, int Y) const
+{
+	if(X >= 0 && Y >= 0 && X / 32 < m_Width && Y / 32 < m_Height)
+		return Y / 32 * m_Width + X / 32;
+	// Floor division also distinguishes [-32,-1] from the edge tile.
+	const auto Tile = [](int P) { return P < 0 ? (P + 1) / 32 - 1 : P / 32; };
+	return OutsideIndex(Tile(X), Tile(Y));
+}
+
+inline int CCollision::MapIndexAt(vec2 Pos) const
+{
+	if(HasOutsideTiles())
+		return MapIndexAt((int)std::floor(Pos.x), (int)std::floor(Pos.y));
+	return std::clamp((int)Pos.y / 32, 0, m_Height - 1) * m_Width + std::clamp((int)Pos.x / 32, 0, m_Width - 1);
+}
 
 vec2 ClampVel(int MoveRestriction, vec2 Vel)
 {
@@ -176,6 +306,8 @@ size_t CCollision::SimulationMemoryUsage(bool IncludeShared) const
 		{
 			Bytes += SimulationLayerMemory(Data.m_pTiles) + SimulationLayerMemory(Data.m_pTele) + SimulationLayerMemory(Data.m_pSpeedup) + SimulationLayerMemory(Data.m_pFront) + SimulationLayerMemory(Data.m_pSwitch) + SimulationLayerMemory(Data.m_pTune) + SimulationLayerMemory(Data.m_pDoor);
 			Bytes += sizeof(*Data.m_pTeleData);
+			if(Data.m_pOutside)
+				Bytes += Data.m_pOutside->MemoryUsage();
 			for(const auto &Tele : Data.m_pTeleData->m_aTele)
 				Bytes += TeleDataMemory(Tele);
 		}
@@ -197,6 +329,8 @@ size_t CCollision::SimulationMemoryUsageComparedTo(const CCollision &Model) cons
 	Bytes += SimulationLayerMemoryComparedTo(Data.m_pSwitch, ModelData.m_pSwitch);
 	Bytes += SimulationLayerMemoryComparedTo(Data.m_pTune, ModelData.m_pTune);
 	Bytes += SimulationLayerMemoryComparedTo(Data.m_pDoor, ModelData.m_pDoor);
+	if(Data.m_pOutside && Data.m_pOutside != ModelData.m_pOutside)
+		Bytes += Data.m_pOutside->MemoryUsage();
 	if(Data.m_pTeleData != ModelData.m_pTeleData)
 	{
 		Bytes += sizeof(*Data.m_pTeleData);
@@ -377,13 +511,12 @@ void CCollision::RebuildTeleData()
 	m_HasHookTeleIns = false;
 	if(!m_pTele)
 		return;
-	for(int i = 0; i < m_Width * m_Height; i++)
-	{
+	const auto AddTele = [&](int i) {
 		const unsigned char Number = m_pTele[i].m_Number;
 		const unsigned char Type = m_pTele[i].m_Type;
 		if(Number && Type)
 		{
-			const vec2 TelePos = vec2(i % m_Width * 32.0f + 16.0f, i / m_Width * 32.0f + 16.0f);
+			const vec2 TelePos = GetPos(i);
 			if(Type == TILE_TELEIN)
 			{
 				TeleIns[Number - 1].push_back(TelePos);
@@ -403,7 +536,12 @@ void CCollision::RebuildTeleData()
 					m_HasHookTeleIns = true;
 			}
 		}
-	}
+	};
+	for(int i = 0; i < m_Width * m_Height; ++i)
+		AddTele(i);
+	if(HasOutsideTiles())
+		for(const auto &Entry : m_pSimulationData->m_pOutside->m_Indices)
+			AddTele(Entry.second);
 }
 
 void CCollision::Unload()
@@ -581,9 +719,7 @@ int CCollision::GetTile(int x, int y) const
 	if(!m_pTiles)
 		return 0;
 
-	int Nx = std::clamp(x / 32, 0, m_Width - 1);
-	int Ny = std::clamp(y / 32, 0, m_Height - 1);
-	const int Index = Ny * m_Width + Nx;
+	const int Index = MapIndexAt(x, y);
 
 	if(m_pTiles[Index].m_Index >= TILE_SOLID && m_pTiles[Index].m_Index <= TILE_NOLASER)
 		return m_pTiles[Index].m_Index;
@@ -686,7 +822,7 @@ int CCollision::IntersectLineTeleHookFast(vec2 Pos0, vec2 Pos1, vec2 *pOutCollis
 {
 	// The tile-jump search below needs a non-empty map for its clamped tile
 	// coordinates. Keep the engine tracer's behavior for an uninitialized map.
-	if(m_Width <= 0 || m_Height <= 0)
+	if(m_Width <= 0 || m_Height <= 0 || HasOutsideTiles())
 		return IntersectLineTeleHook(Pos0, Pos1, pOutCollision, pOutBeforeCollision, pTeleNr);
 
 	const float Distance = distance(Pos0, Pos1);
@@ -1140,9 +1276,8 @@ int CCollision::GetSwitchDelay(int Index) const
 
 int CCollision::MoverSpeed(int x, int y, vec2 *pSpeed) const
 {
-	int Nx = std::clamp(x / 32, 0, m_Width - 1);
-	int Ny = std::clamp(y / 32, 0, m_Height - 1);
-	int Index = m_pTiles[Ny * m_Width + Nx].m_Index;
+	const int Cell = MapIndexAt(x, y);
+	int Index = m_pTiles[Cell].m_Index;
 
 	if(Index != TILE_CP && Index != TILE_CP_F)
 	{
@@ -1150,7 +1285,7 @@ int CCollision::MoverSpeed(int x, int y, vec2 *pSpeed) const
 	}
 
 	vec2 Target;
-	switch(m_pTiles[Ny * m_Width + Nx].m_Flags)
+	switch(m_pTiles[Cell].m_Flags)
 	{
 	case ROTATION_0:
 		Target.x = 0.0f;
@@ -1187,9 +1322,7 @@ bool CCollision::HasHookTeleIns() const
 
 int CCollision::GetPureMapIndex(float x, float y) const
 {
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-	return Ny * m_Width + Nx;
+	return MapIndexAt(round_to_int(x), round_to_int(y));
 }
 
 bool CCollision::TileExists(int Index) const
@@ -1222,6 +1355,14 @@ bool CCollision::TileExistsNext(int Index) const
 	int TileOnTheRight = (Index + 1 < m_Width * m_Height) ? Index + 1 : Index;
 	int TileBelow = (Index + m_Width < m_Width * m_Height) ? Index + m_Width : Index;
 	int TileAbove = (Index - m_Width > 0) ? Index - m_Width : Index;
+	if(HasOutsideTiles() && (Index >= m_Width * m_Height || Index < m_Width || Index >= m_Width * (m_Height - 1) || Index % m_Width == 0 || Index % m_Width == m_Width - 1))
+	{
+		const vec2 Center = GetPos(Index);
+		TileOnTheLeft = GetPureMapIndex(Center.x - 32, Center.y);
+		TileOnTheRight = GetPureMapIndex(Center.x + 32, Center.y);
+		TileBelow = GetPureMapIndex(Center.x, Center.y + 32);
+		TileAbove = GetPureMapIndex(Center.x, Center.y - 32);
+	}
 
 	if((m_pTiles[TileOnTheRight].m_Index == TILE_STOP && m_pTiles[TileOnTheRight].m_Flags == ROTATION_270) || (m_pTiles[TileOnTheLeft].m_Index == TILE_STOP && m_pTiles[TileOnTheLeft].m_Flags == ROTATION_90))
 		return true;
@@ -1258,9 +1399,7 @@ bool CCollision::TileExistsNext(int Index) const
 
 int CCollision::GetMapIndex(vec2 Pos) const
 {
-	int Nx = std::clamp((int)Pos.x / 32, 0, m_Width - 1);
-	int Ny = std::clamp((int)Pos.y / 32, 0, m_Height - 1);
-	int Index = Ny * m_Width + Nx;
+	const int Index = MapIndexAt(Pos);
 
 	if(TileExists(Index))
 		return Index;
@@ -1275,9 +1414,7 @@ std::vector<int> CCollision::GetMapIndices(vec2 PrevPos, vec2 Pos, unsigned MaxI
 	int End(d + 1);
 	if(!d)
 	{
-		int Nx = std::clamp((int)Pos.x / 32, 0, m_Width - 1);
-		int Ny = std::clamp((int)Pos.y / 32, 0, m_Height - 1);
-		int Index = Ny * m_Width + Nx;
+		const int Index = MapIndexAt(Pos);
 
 		if(TileExists(Index))
 		{
@@ -1294,9 +1431,7 @@ std::vector<int> CCollision::GetMapIndices(vec2 PrevPos, vec2 Pos, unsigned MaxI
 		{
 			float a = i / d;
 			vec2 Tmp = mix(PrevPos, Pos, a);
-			int Nx = std::clamp((int)Tmp.x / 32, 0, m_Width - 1);
-			int Ny = std::clamp((int)Tmp.y / 32, 0, m_Height - 1);
-			int Index = Ny * m_Width + Nx;
+			const int Index = MapIndexAt(Tmp);
 			if(TileExists(Index) && LastIndex != Index)
 			{
 				if(MaxIndices && vIndices.size() > MaxIndices)
@@ -1322,9 +1457,7 @@ int CCollision::GetMapIndicesBuf(vec2 PrevPos, vec2 Pos, int *pInds, int MaxInds
 	int End(d + 1);
 	if(!d)
 	{
-		int Nx = std::clamp((int)Pos.x / 32, 0, m_Width - 1);
-		int Ny = std::clamp((int)Pos.y / 32, 0, m_Height - 1);
-		int Index = Ny * m_Width + Nx;
+		const int Index = MapIndexAt(Pos);
 		if(TileExists(Index))
 			pInds[Count++] = Index;
 		return Count;
@@ -1334,9 +1467,7 @@ int CCollision::GetMapIndicesBuf(vec2 PrevPos, vec2 Pos, int *pInds, int MaxInds
 	{
 		float a = i / d;
 		vec2 Tmp = mix(PrevPos, Pos, a);
-		int Nx = std::clamp((int)Tmp.x / 32, 0, m_Width - 1);
-		int Ny = std::clamp((int)Tmp.y / 32, 0, m_Height - 1);
-		int Index = Ny * m_Width + Nx;
+		const int Index = MapIndexAt(Tmp);
 		if(TileExists(Index) && LastIndex != Index)
 		{
 			if(Count >= MaxInds)
@@ -1352,6 +1483,8 @@ vec2 CCollision::GetPos(int Index) const
 {
 	if(Index < 0)
 		return vec2(0, 0);
+	if(HasOutsideTiles() && Index >= m_Width * m_Height)
+		return m_pSimulationData->m_pOutside->m_vCenters[Index - m_Width * m_Height];
 
 	int x = Index % m_Width;
 	int y = Index / m_Width;
@@ -1388,6 +1521,8 @@ int CCollision::GetFrontTileFlags(int Index) const
 
 int CCollision::GetIndex(int Nx, int Ny) const
 {
+	if(Nx < 0 || Nx >= m_Width || Ny < 0 || Ny >= m_Height)
+		return m_pTiles ? GetTileIndex(OutsideIndex(Nx, Ny)) : 0;
 	return m_pTiles[Ny * m_Width + Nx].m_Index;
 }
 
@@ -1397,14 +1532,9 @@ int CCollision::GetIndex(vec2 PrevPos, vec2 Pos) const
 
 	if(!Distance)
 	{
-		int Nx = std::clamp((int)Pos.x / 32, 0, m_Width - 1);
-		int Ny = std::clamp((int)Pos.y / 32, 0, m_Height - 1);
-
-		if((m_pTele) ||
-			(m_pSpeedup && m_pSpeedup[Ny * m_Width + Nx].m_Force > 0))
-		{
-			return Ny * m_Width + Nx;
-		}
+		const int Index = MapIndexAt(Pos);
+		if(m_pTele || IsSpeedup(Index))
+			return Index;
 	}
 
 	const int DistanceRounded = std::ceil(Distance);
@@ -1412,13 +1542,9 @@ int CCollision::GetIndex(vec2 PrevPos, vec2 Pos) const
 	{
 		float a = (float)i / Distance;
 		vec2 Tmp = mix(PrevPos, Pos, a);
-		int Nx = std::clamp((int)Tmp.x / 32, 0, m_Width - 1);
-		int Ny = std::clamp((int)Tmp.y / 32, 0, m_Height - 1);
-		if((m_pTele) ||
-			(m_pSpeedup && m_pSpeedup[Ny * m_Width + Nx].m_Force > 0))
-		{
-			return Ny * m_Width + Nx;
-		}
+		const int Index = MapIndexAt(Tmp);
+		if(m_pTele || IsSpeedup(Index))
+			return Index;
 	}
 
 	return -1;
@@ -1428,6 +1554,8 @@ int CCollision::GetFrontIndex(int Nx, int Ny) const
 {
 	if(!m_pFront)
 		return 0;
+	if(Nx < 0 || Nx >= m_Width || Ny < 0 || Ny >= m_Height)
+		return GetFrontTileIndex(OutsideIndex(Nx, Ny));
 	return m_pFront[Ny * m_Width + Nx].m_Index;
 }
 
@@ -1435,10 +1563,9 @@ int CCollision::GetFrontTile(int x, int y) const
 {
 	if(!m_pFront)
 		return 0;
-	int Nx = std::clamp(x / 32, 0, m_Width - 1);
-	int Ny = std::clamp(y / 32, 0, m_Height - 1);
-	if(m_pFront[Ny * m_Width + Nx].m_Index == TILE_DEATH || m_pFront[Ny * m_Width + Nx].m_Index == TILE_NOLASER)
-		return m_pFront[Ny * m_Width + Nx].m_Index;
+	const int Index = MapIndexAt(x, y);
+	if(m_pFront[Index].m_Index == TILE_DEATH || m_pFront[Index].m_Index == TILE_NOLASER)
+		return m_pFront[Index].m_Index;
 	else
 		return 0;
 }
@@ -1470,25 +1597,19 @@ int CCollision::Entity(int x, int y, int Layer) const
 
 void CCollision::SetCollisionAt(float x, float y, int Index)
 {
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pTiles, m_pTiles, static_cast<size_t>(m_Width) * m_Height);
-	m_pTiles[Ny * m_Width + Nx].m_Index = Index;
+		WriteSimulationLayer(m_pSimulationData->m_pTiles, m_pTiles, LayerSize());
+	m_pTiles[GetPureMapIndex(x, y)].m_Index = Index;
 }
 
 void CCollision::SetTuneZoneAt(float x, float y, int Zone)
 {
+	if(m_pSimulationData)
+		WriteSimulationLayer(m_pSimulationData->m_pTune, m_pTune, LayerSize());
 	if(!m_pTune)
 		return;
-	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pTune, m_pTune, static_cast<size_t>(m_Width) * m_Height);
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	CTuneTile &Tile = m_pTune[Ny * m_Width + Nx];
-	Tile.m_Type = TILE_TUNE + ENTITY_OFFSET;
+	CTuneTile &Tile = m_pTune[GetPureMapIndex(x, y)];
+	Tile.m_Type = TILE_TUNE;
 	Tile.m_Number = std::clamp(Zone, 0, 255);
 }
 
@@ -1496,9 +1617,7 @@ int CCollision::GetTuneZoneAt(float x, float y) const
 {
 	if(!m_pTune)
 		return 0;
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-	return m_pTune[Ny * m_Width + Nx].m_Type ? m_pTune[Ny * m_Width + Nx].m_Number : 0;
+	return IsTune(GetPureMapIndex(x, y));
 }
 
 void CCollision::RestoreTuneTileAt(float x, float y, int Type, int Number)
@@ -1506,11 +1625,8 @@ void CCollision::RestoreTuneTileAt(float x, float y, int Type, int Number)
 	if(!m_pTune)
 		return;
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pTune, m_pTune, static_cast<size_t>(m_Width) * m_Height);
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	CTuneTile &Tile = m_pTune[Ny * m_Width + Nx];
+		WriteSimulationLayer(m_pSimulationData->m_pTune, m_pTune, LayerSize());
+	CTuneTile &Tile = m_pTune[GetPureMapIndex(x, y)];
 	Tile.m_Type = Type;
 	Tile.m_Number = Number;
 }
@@ -1518,7 +1634,7 @@ void CCollision::RestoreTuneTileAt(float x, float y, int Type, int Number)
 void CCollision::SetTeleTileAt(float x, float y, int Type, int Number)
 {
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pTele, m_pTele, static_cast<size_t>(m_Width) * m_Height);
+		WriteSimulationLayer(m_pSimulationData->m_pTele, m_pTele, LayerSize());
 	// Maps without a tele layer have no m_pTele at all — allocate a zeroed
 	// fallback buffer so spawned teleports work on any map.
 	if(!m_pTele)
@@ -1529,10 +1645,7 @@ void CCollision::SetTeleTileAt(float x, float y, int Type, int Number)
 		mem_zero(m_pTeleFallback, (size_t)m_Width * m_Height * sizeof(CTeleTile));
 		m_pTele = m_pTeleFallback;
 	}
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	CTeleTile &Tile = m_pTele[Ny * m_Width + Nx];
+	CTeleTile &Tile = m_pTele[GetPureMapIndex(x, y)];
 	Tile.m_Type = (unsigned char)std::clamp(Type, 0, 255);
 	Tile.m_Number = (unsigned char)std::clamp(Number, 0, 255);
 	// The prediction resolves teleports through the load-time tables, not the
@@ -1544,9 +1657,7 @@ int CCollision::GetTeleTileTypeAt(float x, float y) const
 {
 	if(!m_pTele)
 		return 0;
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-	return m_pTele[Ny * m_Width + Nx].m_Type;
+	return m_pTele[GetPureMapIndex(x, y)].m_Type;
 }
 
 void CCollision::RestoreTeleTileAt(float x, float y, int Type, int Number)
@@ -1554,11 +1665,8 @@ void CCollision::RestoreTeleTileAt(float x, float y, int Type, int Number)
 	if(!m_pTele)
 		return;
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pTele, m_pTele, static_cast<size_t>(m_Width) * m_Height);
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	CTeleTile &Tile = m_pTele[Ny * m_Width + Nx];
+		WriteSimulationLayer(m_pSimulationData->m_pTele, m_pTele, LayerSize());
+	CTeleTile &Tile = m_pTele[GetPureMapIndex(x, y)];
 	Tile.m_Type = (unsigned char)std::clamp(Type, 0, 255);
 	Tile.m_Number = (unsigned char)std::clamp(Number, 0, 255);
 	RebuildTeleData();
@@ -1567,7 +1675,7 @@ void CCollision::RestoreTeleTileAt(float x, float y, int Type, int Number)
 void CCollision::SetSpeedupAt(float x, float y, int Force, int MaxSpeed, int Angle)
 {
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pSpeedup, m_pSpeedup, static_cast<size_t>(m_Width) * m_Height);
+		WriteSimulationLayer(m_pSimulationData->m_pSpeedup, m_pSpeedup, LayerSize());
 	// Maps without a speedup layer have no m_pSpeedup at all — allocate a
 	// zeroed fallback buffer so the physics (IsSpeedup/GetSpeedup) still sees
 	// the spawned tile.
@@ -1579,10 +1687,7 @@ void CCollision::SetSpeedupAt(float x, float y, int Force, int MaxSpeed, int Ang
 		mem_zero(m_pSpeedupFallback, (size_t)m_Width * m_Height * sizeof(CSpeedupTile));
 		m_pSpeedup = m_pSpeedupFallback;
 	}
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	CSpeedupTile &Tile = m_pSpeedup[Ny * m_Width + Nx];
+	CSpeedupTile &Tile = m_pSpeedup[GetPureMapIndex(x, y)];
 	// Plain tile id: the map format stores the speedup type WITHOUT the entity
 	// offset and both the physics and the renderer compare it directly.
 	Tile.m_Type = TILE_SPEED_BOOST;
@@ -1603,9 +1708,7 @@ void CCollision::GetSpeedupTileAt(float x, float y, int *pType, int *pForce, int
 		*pAngle = 0;
 	if(!m_pSpeedup)
 		return;
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-	const CSpeedupTile &Tile = m_pSpeedup[Ny * m_Width + Nx];
+	const CSpeedupTile &Tile = m_pSpeedup[GetPureMapIndex(x, y)];
 	if(pType)
 		*pType = Tile.m_Type; // raw layer value, restore writes it back as-is
 	if(pForce)
@@ -1621,11 +1724,8 @@ void CCollision::RestoreSpeedupAt(float x, float y, int Type, int Force, int Max
 	if(!m_pSpeedup)
 		return;
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pSpeedup, m_pSpeedup, static_cast<size_t>(m_Width) * m_Height);
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	CSpeedupTile &Tile = m_pSpeedup[Ny * m_Width + Nx];
+		WriteSimulationLayer(m_pSimulationData->m_pSpeedup, m_pSpeedup, LayerSize());
+	CSpeedupTile &Tile = m_pSpeedup[GetPureMapIndex(x, y)];
 	Tile.m_Type = (unsigned char)std::clamp(Type, 0, 255);
 	Tile.m_Force = (unsigned char)std::clamp(Force, 0, 255);
 	Tile.m_MaxSpeed = (unsigned char)std::clamp(MaxSpeed, 0, 255);
@@ -1637,13 +1737,11 @@ void CCollision::SetDoorCollisionAt(float x, float y, unsigned char Type, unsign
 	if(!m_pDoor)
 		return;
 	if(m_pSimulationData)
-		WriteSimulationLayer(m_pSimulationData->m_pDoor, m_pDoor, static_cast<size_t>(m_Width) * m_Height);
-	int Nx = std::clamp(round_to_int(x) / 32, 0, m_Width - 1);
-	int Ny = std::clamp(round_to_int(y) / 32, 0, m_Height - 1);
-
-	m_pDoor[Ny * m_Width + Nx].m_Index = Type;
-	m_pDoor[Ny * m_Width + Nx].m_Flags = Flags;
-	m_pDoor[Ny * m_Width + Nx].m_Number = Number;
+		WriteSimulationLayer(m_pSimulationData->m_pDoor, m_pDoor, LayerSize());
+	const int Index = GetPureMapIndex(x, y);
+	m_pDoor[Index].m_Index = Type;
+	m_pDoor[Index].m_Flags = Flags;
+	m_pDoor[Index].m_Number = Number;
 }
 
 void CCollision::GetDoorTile(int Index, CDoorTile *pDoorTile) const
@@ -1700,15 +1798,15 @@ int CCollision::IntersectNoLaser(vec2 Pos0, vec2 Pos1, vec2 *pOutCollision, vec2
 	{
 		float a = i / Distance;
 		vec2 Pos = mix(Pos0, Pos1, a);
-		int Nx = std::clamp(round_to_int(Pos.x) / 32, 0, m_Width - 1);
-		int Ny = std::clamp(round_to_int(Pos.y) / 32, 0, m_Height - 1);
-		if(GetIndex(Nx, Ny) == TILE_SOLID || GetIndex(Nx, Ny) == TILE_NOHOOK || GetIndex(Nx, Ny) == TILE_NOLASER || GetFrontIndex(Nx, Ny) == TILE_NOLASER)
+		const int Index = GetPureMapIndex(Pos);
+		const int Tile = GetTileIndex(Index);
+		if(Tile == TILE_SOLID || Tile == TILE_NOHOOK || Tile == TILE_NOLASER || GetFrontTileIndex(Index) == TILE_NOLASER)
 		{
 			if(pOutCollision)
 				*pOutCollision = Pos;
 			if(pOutBeforeCollision)
 				*pOutBeforeCollision = Last;
-			if(GetFrontIndex(Nx, Ny) == TILE_NOLASER)
+			if(GetFrontTileIndex(Index) == TILE_NOLASER)
 				return GetFrontCollisionAt(Pos.x, Pos.y);
 			else
 				return GetCollisionAt(Pos.x, Pos.y);

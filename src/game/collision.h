@@ -46,6 +46,11 @@ public:
 	// until a setter detaches the layer it writes, including door collision.
 	// No CLayers/map-file pointers are retained by the simulation copy.
 	bool CopyForSimulation(const CCollision &From);
+	// TAS only. An explicit outside cell shadows the repeated edge until
+	// removed. Its index is valid in all present layers of this simulation.
+	bool CanPlaceTasTile(vec2 Origin) const;
+	int AddTasOutsideTile(vec2 Origin);
+	void RemoveTasOutsideTile(vec2 Origin);
 	// Object/buffer bytes, excluding allocator bookkeeping. Shared storage can
 	// be excluded when an epoch's immutable model is already accounted for.
 	size_t SimulationMemoryUsage(bool IncludeShared = true) const;
@@ -78,7 +83,7 @@ public:
 	// previous state after a spawned TILE_TUNE is removed.
 	void RestoreTuneTileAt(float x, float y, int Type, int Number);
 	// TAS playground: tele-layer tiles (the prediction teleports through them).
-	// No-op when the map has no tele layer.
+	// A missing tele layer is allocated on first use.
 	void SetTeleTileAt(float x, float y, int Type, int Number);
 	// Type of the tele-layer tile at the position (0 = none).
 	int GetTeleTileTypeAt(float x, float y) const;
@@ -190,6 +195,11 @@ public:
 private:
 	struct SSimulationData;
 	std::unique_ptr<SSimulationData> m_pSimulationData;
+	bool HasOutsideTiles() const;
+	int OutsideIndex(int TileX, int TileY) const;
+	int MapIndexAt(int X, int Y) const;
+	int MapIndexAt(vec2 Pos) const;
+	size_t LayerSize() const;
 	const std::map<int, std::vector<vec2>> &TeleData(int Type) const;
 	std::map<int, std::vector<vec2>> &MutableTeleData(int Type);
 	bool OldTeleportHook() const;

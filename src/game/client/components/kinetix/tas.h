@@ -60,6 +60,9 @@
 
 struct CPickupState
 {
+	int Id = -1;
+	vec2 Velocity{};
+	bool Moving = false;
 	vec2 Pos = vec2(0.0f, 0.0f);
 	int Type = 0;
 	int Subtype = 0;
@@ -193,6 +196,8 @@ struct CTasState
 	CTasHistoryList<CProjectileData> vProjectiles;
 	CTasHistoryList<CLaserState> vLasers;
 	CTasHistoryList<CPickupState> vPickups;
+	CTasHistoryList<SMapMotion> vMapTimeline;
+	CTasHistoryList<SSwitchers> vSwitchers;
 	// v6.3: state of every Spawner-owned entity at this tick (tees, spawner
 	// projectiles and spawner lasers), so Rewind moves them back too.
 	std::vector<SSpawnedEntSnapshot> vSpawnedEnts;
@@ -484,10 +489,10 @@ public:
 	bool FakeAimOffset(int Conn, vec2 *pOffset);
 	bool PlaybackCursorOffset(vec2 *pOffset);
 	void RenderPlaygroundNamePlates();
-	// TAS release version is stored as two digits: 30 = v3.0. This is
+	// TAS release version is stored as two digits: 31 = v3.1. This is
 	// independent of the KXT binary layout version used by the parser, which
 	// follows the major digit.
-	static constexpr int NATIVE_FILE_VERSION = 30;
+	static constexpr int NATIVE_FILE_VERSION = 31;
 	static constexpr int NATIVE_FILE_FORMAT_VERSION = NATIVE_FILE_VERSION / 10;
 
 	// Auto Rewind/Forward (Record-mode convenience): when the fake tee hits a
@@ -629,6 +634,7 @@ public:
 		return Flags;
 	}
 	int TakeFinishTicks() const;
+	void TimelineInfo(char *pBuffer, int Size) const;
 	size_t PlaygroundMemoryBytes(bool Uncompressed) const;
 	void PickFile(const char *pPath);
 	void UnpickFile();
@@ -657,6 +663,7 @@ public:
 		std::string m_Used;
 		std::string m_Ticks;
 		std::string m_FinishTicks;
+		std::string m_Timeline;
 		std::string m_Updated;
 		std::string m_Created;
 	};
@@ -811,6 +818,7 @@ private:
 	bool CollectPreparationTargets();
 	bool RealDummyPos(int Slot, vec2 *pPos) const;
 	void StartRealPlay();
+	bool NeedsMapTimeline(const CGameWorld *pNow = nullptr, int Earliest = 0) const;
 	void BeginRealPlayback();
 	void UpdatePreparation();
 	void RefreshPreparationWarning();
@@ -837,6 +845,7 @@ private:
 	bool SpawnerSpawnAt(const STasSpawnerSettings &Settings, vec2 Pos, int Tick, bool Record);
 	bool SpawnerSpawnEntity(const STasSpawnerSettings &Settings, vec2 Pos, int Tick, bool Record);
 	bool SpawnerSpawnTile(const STasSpawnerSettings &Settings, vec2 Pos, int Tick, bool Record);
+	void SpawnerSyncTuneZones();
 	void SpawnerRestoreTakeTiles(int Tick);
 	void ApplyTakeSpawnerEvent(const STasSpawnerEvent &Event);
 	void ApplyTakeTimelineEvents(int Tick);
@@ -884,6 +893,8 @@ private:
 	};
 	struct SSpawnedTile
 	{
+		void Restore(CCollision &Collision) const;
+		bool m_Outside = false;
 		int m_Index = -1;
 		int m_OldTile = 0;
 		int m_Tile = 0;
@@ -893,16 +904,12 @@ private:
 		bool m_TuneSet = false;
 		int m_OldTuneType = 0;
 		int m_OldTuneNumber = 0;
-		// Tele layer state (tele tile spawns). The tile is drawn by the TAS
-		// renderer itself when the map has no tele layer.
+		// Original special layers for in-map cells.
 		bool m_TeleSet = false;
-		bool m_TeleSelfDraw = false;
 		int m_OldTeleType = 0;
 		int m_OldTeleNumber = 0;
-		// Speedup layer state (TILE_SPEED_BOOST spawns). The arrow is drawn by
-		// the TAS renderer itself when the map has no speedup layer.
 		bool m_SpeedupSet = false;
-		bool m_SpeedupSelfDraw = false;
+		int m_SpeedupAngle = 0;
 		int m_OldSpeedupType = 0;
 		int m_OldSpeedupForce = 0;
 		int m_OldSpeedupMaxSpeed = 0;
@@ -923,10 +930,8 @@ private:
 	float m_SpawnerLoopMs = 0.0f;
 	// Playground tick the spawned render positions were last refreshed for.
 	int m_SpawnerRenderTick = -1;
-	// Set whenever spawned tiles were written to (or restored in) the map's
-	// game layer: the map renderer keeps pre-built buffers, so they must be
-	// rebuilt for the change to be visible.
-	bool m_TileVisualDirty = false;
+	// Restore the world's setting when the last spawned tune tile is removed.
+	bool m_PgUseTuneZones = false;
 
 	// ---- Playground settings state (v6.2) ----
 	bool m_PgMaster = false;
@@ -978,6 +983,7 @@ private:
 	vec2 m_TakeTimelineCursor = vec2(0.0f, 0.0f);
 
 	CGameWorld m_Playground;
+	const CCollision *m_pJoinedCollision = nullptr;
 	bool m_Joined = false;
 	// v6.18: playground-local dummies — no real client connections are created.
 	int m_PgDummyLimit = 8;
@@ -1071,6 +1077,9 @@ private:
 
 	// Real-world playback. Slot zero shares the same counter history as the dummies.
 	bool m_RealPlaying = false;
+	int m_TimelineInputTick = -1;
+	bool m_TimelineUnavailable = false;
+	mutable int8_t m_SavedTimelineRequired = -1; // Cache only the finished take's UI label.
 	int m_RealIdx = 0;
 	int m_aRealDummyFire[MAX_DUMMIES] = {};
 	int m_aRealDummyNextWeapon[MAX_DUMMIES] = {};

@@ -94,9 +94,7 @@ extern "C" __declspec(dllimport) int __stdcall GetSystemTimes(KxFileTime *pIdleT
 extern "C" void KxSetCursorShape(int Shape);
 
 namespace {
-// Total number of ClickGUI panels. Must match CClickGui::NUM_PANELS in .h.
-// v1.56.177: was stale at 5 — caused "too many initializers" on g_Panels[6].
-constexpr int NUM_PANELS = 11; // v1.56.286: + Search (last panel)
+constexpr int NUM_PANELS = CClickGui::NUM_PANELS;
 } // namespace
 
 // v1.56.284: live panel geometry. The file-local macros below route every
@@ -592,12 +590,13 @@ static const char *const g_EmoteNames[] = {
 	"sushi", "splattee", "deviltee", "zomg", "zzz", "wtf", "eyes", "question"};
 static SRow g_EmoteSpamChildren[19];
 
-static SRow BoundRow(ERowType Type, const char *pName, int *pConfig)
+static SRow BoundRow(ERowType Type, const char *pName, int *pConfig, const char *pToolTip = nullptr)
 {
 	SRow Row{};
 	Row.type = Type;
 	Row.pName = pName;
 	Row.m_pConfig = pConfig;
+	Row.pToolTip = pToolTip;
 	return Row;
 }
 
@@ -2410,7 +2409,44 @@ static SRow g_SettingsRows[] = {
                 "Measure frame rate, frame time, and time spent rendering component groups."},
 };
 
-// ---------- Pathfinder panel (7) ----------
+// ---------- Pathfinder: shared controls and Offline view ----------
+static const char *const g_PfModeOpts[] = {"Offline", "Online"};
+
+template<size_t N>
+static SRow PfDropdown(const char *pName, int *pConfig, const char *const (&aOptions)[N], const char *pToolTip = nullptr)
+{
+	SRow Row = BoundRow(ERowType::Dropdown, pName, pConfig, pToolTip);
+	Row.pOptions = aOptions;
+	Row.optionCount = (int)N;
+	return Row;
+}
+
+static SRow PfModeRow(bool Online)
+{
+	SRow Row = PfDropdown("Mode", nullptr, g_PfModeOpts, "Offline plans a route. Online plans and plays the route in real time.");
+	Row.valueIdx = Online ? 1 : 0;
+	return Row;
+}
+
+static SRow PfSlider(const char *pName, int *pConfig, int Min, int Max, const char *pSuffix, const char *pToolTip = nullptr)
+{
+	SRow Row = BoundRow(ERowType::Slider, pName, pConfig, pToolTip);
+	Row.min = (float)Min;
+	Row.max = (float)Max;
+	Row.step = 1.0f;
+	Row.pSuffix = pSuffix;
+	return Row;
+}
+
+template<size_t N>
+static SRow PfExpandable(const char *pName, int *pConfig, SRow (&aChildren)[N], const char *pToolTip = nullptr)
+{
+	SRow Row = BoundRow(ERowType::Expandable, pName, pConfig, pToolTip);
+	Row.pChildren = aChildren;
+	Row.childCount = (int)N;
+	return Row;
+}
+
 static SRow PfLiveBranchesRow(int *pConfig)
 {
 	SRow Row = BoundRow(ERowType::Toggle, "Live Branches", pConfig);
@@ -2420,20 +2456,16 @@ static SRow PfLiveBranchesRow(int *pConfig)
 
 // "Visuals" visual expandable.
 static SRow g_VisualsChildren[] = {
-        {ERowType::Toggle, "Show field", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Show hooks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        BoundRow(ERowType::Toggle, "Show field", &g_Config.m_KxPfShowField),
+        BoundRow(ERowType::Toggle, "Show hooks", &g_Config.m_KxPfShowHooks),
         PfLiveBranchesRow(&g_Config.m_KxPfShowBranches),
-        {ERowType::Toggle, "Show speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        BoundRow(ERowType::Toggle, "Show speed", &g_Config.m_KxPfShowSpeed),
 };
 static const char *const g_PfTypeOpts[] = {"Gores", "DDrace (Experimental)"};
 static SRow PfAlgorithmRow(int *pConfig)
 {
 	static const char *const s_apAlgorithms[] = {"Raceline v1", "Blitz v1"};
-	SRow Row = BoundRow(ERowType::Dropdown, "Algorithm", pConfig);
-	Row.pOptions = s_apAlgorithms;
-	Row.optionCount = std::size(s_apAlgorithms);
-	Row.pToolTip = "Raceline uses Retake from the first tick at every effort. Blitz prioritizes fast path generation.";
-	return Row;
+	return PfDropdown("Algorithm", pConfig, s_apAlgorithms, "Raceline uses Retake from the first tick at every effort. Blitz prioritizes fast path generation.");
 }
 
 static SRow PfWeaponsRow(int *pConfig)
@@ -2443,89 +2475,66 @@ static SRow PfWeaponsRow(int *pConfig)
 	return Row;
 }
 static const char *const g_PfEffortOpts[] = {"Very Low", "Low", "Medium", "High", "Ultra", "Max"};
+static const char *const g_PfOfflineEffortOpts[] = {"Very Low", "Low", "Medium", "High", "Ultra", "Max", "Persistent"};
 static SRow g_PfFreedomPathChildren[] = {
         {ERowType::Slider, "Ratio", nullptr, false, false, true, 0.1f, 10.0f, 0.1f, 1.0f, "x", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Freedom path ratio (x)."},
 };
-struct SPfInfoGraphs
+static SRow g_RtFreedomPathChildren[] = {g_PfFreedomPathChildren[0]};
+struct SPfInfoLabels
 {
-        enum
-        {
-                PERCENT,
-                TILES,
-                TIME,
-                RACE_TIME,
-                GENERATION_TIME,
-                NODES,
-                EXPANSIONS,
-                MEMORY,
-                COMPRESSED_MEMORY,
-                NUM_GRAPHS,
-        };
-
-        KxGraphSeries aSeries[NUM_GRAPHS];
-        SRow aProgress[2] = {};
-        SRow aTime[3] = {};
-        SRow aNodes[2] = {};
-        SRow aMemory[2] = {};
-        char aProgressLabel[64] = "Progress";
+        char aPhase[64] = {};
+        char aProgress[64] = {};
+        char aTiles[64] = {};
+        char aTime[64] = {};
+        char aRaceTime[64] = {};
+        char aGenerationTime[64] = {};
         char aEta[64] = {};
+        char aNodes[64] = {};
+        char aExpansions[64] = {};
+        char aMemory[64] = {};
+        char aCompressedMemory[64] = {};
         char aCompressions[64] = {};
-        uint64_t RunId = 0;
-        int64_t LastSample = 0;
-        bool Running = false;
-        bool Finished = false;
-        bool ShowShots = false;
-
-        SPfInfoGraphs()
-        {
-                auto Init = [&](SRow &Row, int Graph, const char *pName, const char *pToolTip, int Decimals = 0) {
-                        Row.type = ERowType::Graph;
-                        Row.pName = pName;
-                        Row.pToolTip = pToolTip;
-                        Row.pGraph = &aSeries[Graph];
-                        aSeries[Graph].Decimals = Decimals;
-                };
-                Init(aProgress[0], PERCENT, "%", "Distance to the goal. At 100% a route exists; improvements continue while Stop is visible.", 1);
-                Init(aProgress[1], TILES, "Tiles", "Covered and estimated total tile distance to the goal.");
-                Init(aTime[0], TIME, "Time", "Duration of the planned inputs, including the approach to Start.", 2);
-                Init(aTime[1], RACE_TIME, "RTime", "Best verified Start-to-Finish time. Refinement can change the whole route while running; Stop keeps the current best.", 2);
-                Init(aTime[2], GENERATION_TIME, "GTime", "Time spent generating the route.", 1);
-                Init(aNodes[0], NODES, "Nodes", "Number of search nodes.");
-                Init(aNodes[1], EXPANSIONS, "Expansions", "Number of expanded search nodes.");
-                Init(aMemory[0], MEMORY, "Memory", "Estimated search memory before compression (MB).", 1);
-                Init(aMemory[1], COMPRESSED_MEMORY, "CMemory", "Estimated current search memory, including compressed storage (MB).", 1);
-        }
 };
-static SPfInfoGraphs g_PfInfoGraphs;
-static SPfInfoGraphs g_RtPfInfoGraphs;
+static SPfInfoLabels g_PfInfoLabels;
+static SPfInfoLabels g_RtPfInfoLabels;
+
+static SRow PfInfoLabel(const char *pText, const char *pToolTip = nullptr)
+{
+        SRow Row = BoundRow(ERowType::Label, pText, nullptr);
+        Row.pToolTip = pToolTip;
+        return Row;
+}
+
+#define KX_PF_INFO_ROWS(Info, Tip) \
+        KX_CONTAINER_ROW("Info", 0, Tip), \
+        PfInfoLabel(Info.aPhase), \
+        PfInfoLabel(Info.aProgress, "At 100% a route exists; improvements continue while Stop is visible."), \
+        PfInfoLabel(Info.aTiles, "Covered and estimated total tile distance to the goal."), \
+        PfInfoLabel(Info.aTime, "Duration of the planned inputs, including the approach to Start."), \
+        PfInfoLabel(Info.aRaceTime, "Time since Start. After Finish, Stop keeps the best verified route."), \
+        PfInfoLabel(Info.aGenerationTime, "Time spent generating the route."), \
+        PfInfoLabel(Info.aEta), \
+        PfInfoLabel(Info.aNodes, "Number of search nodes."), \
+        PfInfoLabel(Info.aExpansions, "Number of expanded search nodes."), \
+        PfInfoLabel(Info.aMemory, "Estimated search memory before compression."), \
+        PfInfoLabel(Info.aCompressedMemory, "Estimated current search memory, including compressed storage."), \
+        PfInfoLabel(Info.aCompressions)
 
 // v1.56.283: "Settings" visual expandable - effort-based knobs in one place.
 // kx_pf_hook_angles removed entirely: the hook fan is always 36 rays.
 static SRow g_PfPerformanceChildren[] = {
-        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Pathfinder performance (1-100%). Mouse wheel changes the value; right-click resets to 100%."},
-        {ERowType::Slider, "Threads", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Pathfinder search threads (1-32), applied when a search starts. Mouse wheel changes the value; right-click resets to 1."},
+        PfSlider("Performance", &g_Config.m_KxPfPerf, 1, 100, "%",
+                "Pathfinder performance (1-100%). Mouse wheel changes the value; right-click resets to 100%."),
+        PfSlider("Threads", &g_Config.m_KxPfThreads, 1, 32, "",
+                "Pathfinder search threads (1-32), applied when a search starts. Mouse wheel changes the value; right-click resets to 1."),
 };
 static SRow g_RtPerformanceChildren[] = {
-        {ERowType::Slider, "Performance", nullptr, false, false, true, 1.0f, 100.0f, 1.0f, 100.0f, "%", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "RT Pathfinder performance (1-100%). Mouse wheel changes the value; right-click resets to 100%."},
-        {ERowType::Slider, "Threads", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 1.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "RT Pathfinder search threads (1-32), applied when a search starts. Mouse wheel changes the value; right-click resets to 1."},
+        PfSlider("Performance", &g_Config.m_KxRtPfPerf, 1, 100, "%",
+                "RT Pathfinder performance (1-100%). Mouse wheel changes the value; right-click resets to 100%."),
+        PfSlider("Threads", &g_Config.m_KxRtPfThreads, 1, 32, "",
+                "RT Pathfinder search threads (1-32), applied when a search starts. Mouse wheel changes the value; right-click resets to 1."),
 };
-static int *PfPerformanceSliderCvar(const SRow *pRow)
-{
-        if(pRow == &g_PfPerformanceChildren[0])
-                return &g_Config.m_KxPfPerf;
-        if(pRow == &g_PfPerformanceChildren[1])
-                return &g_Config.m_KxPfThreads;
-        if(pRow == &g_RtPerformanceChildren[0])
-                return &g_Config.m_KxRtPfPerf;
-        if(pRow == &g_RtPerformanceChildren[1])
-                return &g_Config.m_KxRtPfThreads;
-        return nullptr;
-}
 static SRow g_PfSettingsChildren[] = {
         PfWeaponsRow(&g_Config.m_KxPfUseWeapons),
         {ERowType::Custom, "Performance / Threads", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
@@ -2672,37 +2681,38 @@ static constexpr int ARR_SECTION_INFO = 1;
 static constexpr int ARR_SECTION_AGENT = 2;
 static constexpr int ARR_SECTION_PLAYER = 3;
 
-// v6.17: Tunnel is a visual expandable again (pre-v6.16 view state) wrapping
-// the tunnel size slider + the generate button. The child names are kept —
-// all sync/dispatch matches them by name regardless of depth.
 static SRow g_PfTunnelChildren[] = {
-        {ERowType::Slider, "Tunnel size", nullptr, false, false, true, 0.0f, 10.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Size of the generated tunnel."},
+        PfSlider("Tunnel size", &g_Config.m_KxPfTunnelSize, 0, 10, "", "Size of the generated tunnel."),
         {ERowType::Button, "Generate tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
                 "Generate a tunnel using the tunnel size."},
 };
 enum
 {
         PF_ROW_MAIN_SETTINGS,
+        PF_ROW_MODE,
         PF_ROW_TYPE,
         PF_ROW_ALGORITHM,
         PF_ROW_EFFORT,
         PF_ROW_DUMMIES,
+
+        RT_PF_ROW_ALGORITHM = PF_ROW_MODE + 1,
+        RT_PF_ROW_EFFORT,
+        RT_PF_ROW_GOAL,
+        RT_PF_ROW_STAND_RADIUS,
+        RT_PF_ROW_TARGET_ID,
 };
 static SRow g_PathfinderRows[] = {
         // ---- Main Settings ----
-        KX_CONTAINER_ROW("Main Settings", 4, "Search core settings."),
-        {ERowType::Dropdown, "Type", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfTypeOpts, 2, 0, nullptr, 0,
-                "Choose Gores for a single player or DDrace for a team."},
+        KX_CONTAINER_ROW("Main Settings", PF_ROW_EFFORT, "Search core settings."),
+        PfModeRow(false),
+        PfDropdown("Type", nullptr, g_PfTypeOpts, "Choose Gores for a single player or DDrace for a team."),
         PfAlgorithmRow(&g_Config.m_KxPfAlgorithm),
-        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 0, nullptr, 0,
-                "Search effort (Very Low … Max). Higher values give the search more work to improve its first complete route."},
-        {ERowType::Slider, "Dummies", nullptr, false, false, true, 2.0f, 6.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Total players including Main. Set to 2 for Main and one dummy."},
+        PfDropdown("Effort", &g_Config.m_KxPfEffort, g_PfOfflineEffortOpts,
+                "Persistent polishes the whole race until five consecutive passes fail to save at least one tick. Stop keeps the best verified route."),
+        PfSlider("Dummies", &g_Config.m_KxPfDummies, 2, 6, "", "Total players including Main. Set to 2 for Main and one dummy."),
         // ---- Map Settings ----
         KX_CONTAINER_ROW("Map Settings", 2, "Map edit tools."),
-        {ERowType::Expandable, "Freedom Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfFreedomPathChildren, 1,
-                "Allow freer paths through the search space."},
+        PfExpandable("Freedom Path", &g_Config.m_KxPfFreedom, g_PfFreedomPathChildren, "Allow freer paths through the search space."),
         {ERowType::Expandable, "Tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfTunnelChildren, 2,
                 "Generate a tunnel through the map."},
         {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
@@ -2718,14 +2728,7 @@ static SRow g_PathfinderRows[] = {
                 g_PfForbiddenChildren, (int)(sizeof(g_PfForbiddenChildren) / sizeof(g_PfForbiddenChildren[0]))},
         {ERowType::Custom, "Editor Finish Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_PfFinishChildren, (int)(sizeof(g_PfFinishChildren) / sizeof(g_PfFinishChildren[0]))},
-        KX_CONTAINER_ROW("Info", 7, "Pathfinder progress, timing and search statistics."),
-        {ERowType::Label, g_PfInfoGraphs.aProgressLabel, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Custom, "PF Progress", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aProgress, 2},
-        {ERowType::Custom, "PF Time", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aTime, 3},
-        {ERowType::Label, g_PfInfoGraphs.aEta, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Custom, "PF Nodes", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aNodes, 2},
-        {ERowType::Custom, "PF Memory", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfInfoGraphs.aMemory, 2},
-        {ERowType::Label, g_PfInfoGraphs.aCompressions, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        KX_PF_INFO_ROWS(g_PfInfoLabels, "Pathfinder progress, timing and search statistics."),
 };
 
 struct SPanel
@@ -3019,6 +3022,7 @@ static char g_aGitHubTasMap[GITHUB_TAS_MAX_ITEMS][96];
 static char g_aGitHubTasDesc[GITHUB_TAS_MAX_ITEMS][160];
 static char g_aGitHubTasAuthor[GITHUB_TAS_MAX_ITEMS][96];
 static char g_aGitHubTasVersion[GITHUB_TAS_MAX_ITEMS][64];
+static char g_aGitHubTasTimeline[GITHUB_TAS_MAX_ITEMS][128];
 static char g_aGitHubTasDummies[GITHUB_TAS_MAX_ITEMS][64];
 static char g_aGitHubTasUsed[GITHUB_TAS_MAX_ITEMS][160];
 static char g_aGitHubTasTicks[GITHUB_TAS_MAX_ITEMS][64];
@@ -3121,6 +3125,7 @@ static char g_TasWarn_Dummies[192] = "";
 // v6.17: Info section labels (the old combined status label is gone).
 static char g_TasDyn_Created[96] = "";
 static char g_TasDyn_TasVersion[32] = "";
+static char g_TasDyn_Timeline[128] = "";
 static char g_TasDyn_Dummies[32] = "";
 static char g_TasDyn_Used[96] = "";
 static char g_TasDyn_Ticks[64] = "";
@@ -3471,9 +3476,11 @@ static SRow g_TasRows[] = {
         {ERowType::Expandable, "Visuals", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_TasVisualsChildren, 5,
                 "TAS visualization toggles."},
         // ---- Info ----
-        KX_CONTAINER_ROW("Info", 8, "TAS metadata and timing."),
+        KX_CONTAINER_ROW("Info", 9, "TAS metadata and timing."),
         {ERowType::Label, g_TasDyn_Created, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Label, g_TasDyn_TasVersion, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        {ERowType::Label, g_TasDyn_Timeline, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
+                "Map state before input 1. Estimated beams are reconstructed from the map clock. Play waits for the recorded phase; Stop cancels."},
         {ERowType::Label, g_TasDyn_Dummies, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Label, g_TasDyn_Used, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
         {ERowType::Label, g_TasDyn_Ticks, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
@@ -3482,40 +3489,40 @@ static SRow g_TasRows[] = {
         {ERowType::Label, g_TasDyn_Memory, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 
-// ---------- Real-Time Pathfinder panel (9, v1.56.280) ----------
-// Single-branch real-time planner on a worker thread, reproduced on the live
-// player. Reconstruct re-anchors the plan from the live position when the
-// deviation from the planned path exceeds the trigger (Anti-TAS chaos).
-// The tile editors are SEPARATE from the Pathfinder tab (own mode/tiles/grids).
+// ---------- Pathfinder: Online view ----------
+// Keep the planner, editor data and control state independent of Offline.
 static SRow g_RtVisualsChildren[] = {
-        {ERowType::Toggle, "Show Field", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Show Previous Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Draw the previous planned path as well."},
-        {ERowType::Toggle, "Show Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Show Speed", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Toggle, "Show Hooks", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        BoundRow(ERowType::Toggle, "Show Field", &g_Config.m_KxRtPfShowField),
+        BoundRow(ERowType::Toggle, "Show Previous Path", &g_Config.m_KxRtPfShowPrevPath, "Draw the previous planned path as well."),
+        BoundRow(ERowType::Toggle, "Show Path", &g_Config.m_KxRtPfShowPath),
+        BoundRow(ERowType::Toggle, "Show Speed", &g_Config.m_KxRtPfShowSpeed),
+        BoundRow(ERowType::Toggle, "Show Hooks", &g_Config.m_KxRtPfShowHooks),
         PfLiveBranchesRow(&g_Config.m_KxRtPfShowBranches),
 };
 // v1.56.281: "Reconstruct" expandable — the header checkbox is the master
 // toggle (kx_rt_pf_reconstruct); the trigger slider lives inside it.
 static SRow g_RtReconstructChildren[] = {
-        {ERowType::Slider, "Trigger", nullptr, false, false, true, 1.0f, 32.0f, 1.0f, 8.0f, "u", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Deviation from the plan (tiles) that triggers a re-anchor."},
+        PfSlider("Trigger", &g_Config.m_KxRtPfTrigger, 1, 32, "u",
+                "Replan at this distance from the expected position, in world units (32 = one tile)."),
 };
 // "Future Buffer Limit" expandable — the header checkbox is the master
 // toggle (kx_rt_pf_future_limit); the Future Ticks slider lives inside it.
 static SRow g_RtFutureLimitChildren[] = {
-        {ERowType::Slider, "Ticks", nullptr, false, false, true, 1.0f, 300.0f, 1.0f, 50.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "How far ahead the plan is allowed to extend (ticks)."},
+        PfSlider("Ticks", &g_Config.m_KxRtPfFutureTicks, 1, 300, "", "How far ahead the plan is allowed to extend (ticks)."),
 };
 static const char *const g_RtModeOpts[] = {"Finish", "Aim", "Free Cam", "Target"};
+// The UI lists Free Cam before Target; kx_rt_pf_mode stores them in the opposite order.
+static int RtPfGoalIndex(int Value)
+{
+	return Value == 2 ? 3 : Value == 3 ? 2 : Value;
+}
 static const char *const g_RtFakeAimModeOpts[] = {"Real", "Smooth", "Random", "Robot", "Spin", "Lag"};
 static SRow g_RtTunnelChildren[] = {
-        {ERowType::Slider, "Tunnel size", nullptr, false, false, true, 0.0f, 10.0f, 1.0f, 2.0f, "", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        PfSlider("Tunnel size", &g_Config.m_KxRtPfTunnelSize, 0, 10, ""),
         {ERowType::Button, "Generate tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
 };
 static SRow g_RtFakeAimChildren[] = {
-        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtFakeAimModeOpts, 6, 0, nullptr, 0},
+        PfDropdown("Mode", &g_Config.m_KxRtPfFakeAimMode, g_RtFakeAimModeOpts),
 };
 static SRow g_RtActionChildren[] = {
         {ERowType::Button, "Pathfinding", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
@@ -3523,31 +3530,30 @@ static SRow g_RtActionChildren[] = {
 };
 static SRow g_RtSettingsChildren[] = {
         PfWeaponsRow(&g_Config.m_KxRtPfUseWeapons),
-        {ERowType::Toggle, "Simulate Players", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                "Simulate nearby players instead of the local tee alone."},
+        BoundRow(ERowType::Toggle, "Simulate Players", &g_Config.m_KxRtPfPlayerPrediction, "Simulate nearby players instead of the local tee alone."),
         {ERowType::Custom, "Performance / Threads", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_RtPerformanceChildren, (int)(sizeof(g_RtPerformanceChildren) / sizeof(g_RtPerformanceChildren[0]))},
 };
 static SRow g_RtPathfinderRows[] = {
-        KX_CONTAINER_ROW("Main Settings", 5, "Search core settings."),
+        KX_CONTAINER_ROW("Main Settings", RT_PF_ROW_GOAL, "Search core settings."),
+        PfModeRow(true),
         PfAlgorithmRow(&g_Config.m_KxRtPfAlgorithm),
-        {ERowType::Dropdown, "Effort", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_PfEffortOpts, 6, 1, nullptr, 0},
-        {ERowType::Dropdown, "Mode", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, g_RtModeOpts, 4, 0, nullptr, 0,
-                "What the planner drives toward: finish, aim, free camera or target client."},
-        {ERowType::Slider, "Stand Radius", nullptr, false, false, true, 1.0f, 320.0f, 1.0f, 32.0f, "u", nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        PfDropdown("Effort", &g_Config.m_KxRtPfEffort, g_PfEffortOpts),
+        PfDropdown("Goal", nullptr, g_RtModeOpts, "What the planner drives toward: finish, aim, free camera or target client."),
+        PfSlider("Stand Radius", &g_Config.m_KxRtPfStandRadius, 1, 320, "u"),
         {ERowType::Input, "Target ID", nullptr, false, false, true, 0, 0, 0, 0, nullptr, "0", "id...", nullptr, 0, 0, nullptr, 0,
-                "Client id used when Mode = Target."},
+                "Client id used when Goal = Target."},
         KX_CONTAINER_ROW("Map Settings", 2, "RT Pathfinder map settings."),
-        {ERowType::Expandable, "Freedom Path", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_PfFreedomPathChildren, 1},
+        PfExpandable("Freedom Path", &g_Config.m_KxRtPfFreedom, g_RtFreedomPathChildren),
         {ERowType::Expandable, "Tunnel", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtTunnelChildren, 2},
         KX_CONTAINER_ROW("Settings", 5, "Planning, reconstruction and display settings."),
-        {ERowType::Expandable, "Reconstruct", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtReconstructChildren, 1,
-                "Re-anchor the plan from the live position on deviation."},
-        {ERowType::Expandable, "Future Buffer Limit", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFutureLimitChildren, 1,
-                "Limit how far ahead the plan may extend."},
+        PfExpandable("Reconstruct", &g_Config.m_KxRtPfReconstruct, g_RtReconstructChildren,
+                "Replan when your position deviates by Trigger or more. Off keeps following the current route."),
+        PfExpandable("Future Buffer Limit", &g_Config.m_KxRtPfFutureLimit, g_RtFutureLimitChildren,
+                "Limit how far ahead the plan may extend."),
         {ERowType::Expandable, "Settings", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtSettingsChildren, (int)(sizeof(g_RtSettingsChildren) / sizeof(g_RtSettingsChildren[0])),
                 "Player simulation, search performance and thread settings."},
-        {ERowType::Expandable, "Fake Aim", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtFakeAimChildren, 1},
+        PfExpandable("Fake Aim", &g_Config.m_KxRtPfFakeAim, g_RtFakeAimChildren),
         {ERowType::Expandable, "Visuals", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtVisualsChildren, 6,
                 "RT pathfinder visualization toggles."},
         KX_CONTAINER_ROW("Actions", 3, "Pathfinder actions and map editors."),
@@ -3558,15 +3564,9 @@ static SRow g_RtPathfinderRows[] = {
                 g_RtForbiddenChildren, (int)(sizeof(g_RtForbiddenChildren) / sizeof(g_RtForbiddenChildren[0]))},
         {ERowType::Custom, "Editor Finish Tiles", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0,
                 g_RtFinishChildren, (int)(sizeof(g_RtFinishChildren) / sizeof(g_RtFinishChildren[0]))},
-        KX_CONTAINER_ROW("Info", 7, "RT Pathfinder progress, timing and search statistics."),
-        {ERowType::Label, g_RtPfInfoGraphs.aProgressLabel, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Custom, "RT Progress", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aProgress, 2},
-        {ERowType::Custom, "RT Time", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aTime, 3},
-        {ERowType::Label, g_RtPfInfoGraphs.aEta, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
-        {ERowType::Custom, "RT Nodes", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aNodes, 2},
-        {ERowType::Custom, "RT Memory", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_RtPfInfoGraphs.aMemory, 2},
-        {ERowType::Label, g_RtPfInfoGraphs.aCompressions, nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0},
+        KX_PF_INFO_ROWS(g_RtPfInfoLabels, "RT Pathfinder progress, timing and search statistics."),
 };
+#undef KX_PF_INFO_ROWS
 
 // ---------- Visuals panel (v1.56.260) ----------
 // v1.56.275: rainbow expandables — Color (hex) + Opacity (0-100%) + Rainbow
@@ -4068,23 +4068,34 @@ static SRow g_SearchRows[] = {
         {ERowType::Expandable, "Search parameters", nullptr, false, false, true, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, g_SearchParamChildren, 4},
 };
 
-static SPanel g_Panels[NUM_PANELS] = {
+// Only the active row list participates in layout, drawing and input. The same
+// panel keeps its position, stacking order and collapse state in both modes.
+static SPanel PathfinderPanel(bool Online)
+{
+	return {"Pathfinder", Online ? g_RtPathfinderRows : g_PathfinderRows,
+		Online ? (int)std::size(g_RtPathfinderRows) : (int)std::size(g_PathfinderRows)};
+}
+
+static bool IsPathfinderPanel(const SPanel &Panel)
+{
+	return Panel.pRows == g_PathfinderRows || Panel.pRows == g_RtPathfinderRows;
+}
+
+static SPanel g_Panels[] = {
         {"Functions", g_FunctionsRows, sizeof(g_FunctionsRows) / sizeof(g_FunctionsRows[0])},
         // v1.56.260: Visuals panel replaces Advanced (same slot position).
         {"Visuals", g_VisualsRows, sizeof(g_VisualsRows) / sizeof(g_VisualsRows[0])},
         {"Settings", g_SettingsRows, sizeof(g_SettingsRows) / sizeof(g_SettingsRows[0])},
-        {"Pathfinder", g_PathfinderRows, sizeof(g_PathfinderRows) / sizeof(g_PathfinderRows[0])},
+        PathfinderPanel(false),
         {"Binds", g_BindsRows, sizeof(g_BindsRows) / sizeof(g_BindsRows[0])},
         {"Info", g_InfoRows, sizeof(g_InfoRows) / sizeof(g_InfoRows[0])},
         {"Code Execution (Lua)", g_CodeExecRows, sizeof(g_CodeExecRows) / sizeof(g_CodeExecRows[0])},
         {"TAS", g_TasRows, sizeof(g_TasRows) / sizeof(g_TasRows[0])},
-        // v1.56.280: Real-Time Pathfinder — placed AFTER all other panels.
-        {"Real-Time Pathfinder", g_RtPathfinderRows, sizeof(g_RtPathfinderRows) / sizeof(g_RtPathfinderRows[0])},
-        // v1.56.282: Dummy Manager — last panel (NUM_PANELS = 10).
         {"Dummy Manager", g_DummyMgrRows, sizeof(g_DummyMgrRows) / sizeof(g_DummyMgrRows[0])},
         // v1.56.286: Search — real-time filter of every other panel (last panel).
         {"Search", g_SearchRows, sizeof(g_SearchRows) / sizeof(g_SearchRows[0])},
 };
+static_assert(std::size(g_Panels) == NUM_PANELS);
 
 // Conditional visibility for Functions panel top-level rows.
 // Mirror aim X/Y visible only when Aim mode = Mirror (valueIdx=1).
@@ -4247,6 +4258,34 @@ static void SearchUpdateMatches()
         for(int p = 0; p < NUM_PANELS; ++p)
         {
                 SPanel &panel = g_Panels[p];
+                if(IsPathfinderPanel(panel))
+                {
+                        // A query for a setting in the other view must leave Mode reachable.
+                        // Update both lists now so switching views keeps the current filter.
+                        const bool MatchAll = !Active || SearchMatchName(panel.pTitle);
+                        auto MatchView = [](auto &aRows, bool ShowAll) {
+                                bool Matched = false;
+                                for(SRow &Row : aRows)
+                                {
+                                        SearchUpdateRowMatches(Row, ShowAll);
+                                        if(Row.type == ERowType::Dropdown && Row.pOptions != g_PfModeOpts)
+                                                for(int i = 0; i < Row.optionCount && !Row.m_SearchMatch; ++i)
+                                                        Row.m_SearchMatch = SearchMatchName(Row.pOptions[i]);
+                                        Matched |= Row.m_SearchMatch || Row.m_SearchChildMatch;
+                                }
+                                return Matched;
+                        };
+                        const bool Offline = MatchView(g_PathfinderRows, MatchAll || SearchMatchName(g_PfModeOpts[0]));
+                        const bool Online = MatchView(g_RtPathfinderRows, MatchAll || SearchMatchName(g_PfModeOpts[1]) || SearchMatchName("Real-Time Pathfinder"));
+                        g_PathfinderRows[PF_ROW_MODE].m_SearchMatch = Offline || Online;
+                        g_RtPathfinderRows[PF_ROW_MODE].m_SearchMatch = Offline || Online;
+                        // Keep the controls that can reveal a conditional match.
+                        if(g_PathfinderRows[PF_ROW_DUMMIES].m_SearchMatch || g_PathfinderRows[PF_ROW_ALGORITHM].m_SearchMatch)
+                                g_PathfinderRows[PF_ROW_TYPE].m_SearchMatch = true;
+                        if(g_RtPathfinderRows[RT_PF_ROW_STAND_RADIUS].m_SearchMatch || g_RtPathfinderRows[RT_PF_ROW_TARGET_ID].m_SearchMatch)
+                                g_RtPathfinderRows[RT_PF_ROW_GOAL].m_SearchMatch = true;
+                        continue;
+                }
                 const bool IsSearchPanel = (str_comp(panel.pTitle, "Search") == 0);
                 for(int r = 0; r < panel.rowCount; ++r)
                 {
@@ -4254,54 +4293,32 @@ static void SearchUpdateMatches()
                 }
         }
 }
-static bool PfInfoRowVisible(const SRow &Row, const SPfInfoGraphs &Info)
+static void SyncPfMainSettings(const SRow *pEditing = nullptr)
 {
-        if((Row.type == ERowType::Container && str_comp(Row.pName, "Info") == 0) || Row.pChildren == Info.aTime)
-                return Info.Running || Info.Finished;
-        if(Row.pName == Info.aEta)
-                return Info.Running || (Info.Finished && Info.ShowShots);
-        if(Row.pName == Info.aProgressLabel || Row.pName == Info.aCompressions ||
-                Row.pChildren == Info.aProgress || Row.pChildren == Info.aNodes || Row.pChildren == Info.aMemory)
-                return Info.Running;
-        return true;
-}
-
-static void SyncPfMainSettings()
-{
-        // The last visible member carries the outline's bottom padding in both layout and hit-testing.
-        const int LastRow = g_Config.m_KxPfType == 1 ? PF_ROW_DUMMIES : PF_ROW_EFFORT;
-        g_PathfinderRows[PF_ROW_MAIN_SETTINGS].ContainerRows = LastRow - PF_ROW_MAIN_SETTINGS;
+        // SearchKeepsRow checks visible throughout drawing, layout and input.
+        const bool Team = g_Config.m_KxPfType == 1;
         g_PathfinderRows[PF_ROW_TYPE].valueIdx = g_Config.m_KxPfType;
-        g_PathfinderRows[PF_ROW_ALGORITHM].valueIdx = g_Config.m_KxPfAlgorithm;
-        g_RtPathfinderRows[1].valueIdx = g_Config.m_KxRtPfAlgorithm;
-        g_PfSettingsChildren[0].on = g_Config.m_KxPfUseWeapons != 0;
-        g_RtSettingsChildren[0].on = g_Config.m_KxRtPfUseWeapons != 0;
-        g_VisualsChildren[2].on = g_Config.m_KxPfShowBranches != 0;
-        g_RtVisualsChildren[5].on = g_Config.m_KxRtPfShowBranches != 0;
-        g_PathfinderRows[PF_ROW_DUMMIES].value = (float)g_Config.m_KxPfDummies;
-}
+        g_PathfinderRows[PF_ROW_ALGORITHM].visible = !Team;
+        SRow &Effort = g_PathfinderRows[PF_ROW_EFFORT];
+        Effort.optionCount = !Team && g_Config.m_KxPfAlgorithm == 0 ? std::size(g_PfOfflineEffortOpts) : std::size(g_PfEffortOpts);
+        Effort.valueIdx = std::min(g_Config.m_KxPfEffort, Effort.optionCount - 1);
+        g_PathfinderRows[PF_ROW_DUMMIES].visible = Team;
+        g_PathfinderRows[PF_ROW_MAIN_SETTINGS].ContainerRows = (Team ? PF_ROW_DUMMIES : PF_ROW_EFFORT) - PF_ROW_MAIN_SETTINGS;
 
-static bool PfRowVisible(const SRow *pRows, int rowCount, int idx)
-{
-        if(idx < 0 || idx >= rowCount)
-                return false;
-        if(idx == PF_ROW_ALGORITHM)
-                return g_Config.m_KxPfType == 0;
-        if(idx == PF_ROW_DUMMIES)
-                return g_Config.m_KxPfType == 1;
-        return PfInfoRowVisible(pRows[idx], g_PfInfoGraphs);
-}
-
-static bool RtPfRowVisible(const SRow *pRows, int rowCount, int idx)
-{
-        if(idx < 0 || idx >= rowCount)
-                return false;
-        const SRow &row = pRows[idx];
-        if(str_comp(row.pName, "Target ID") == 0)
-                return g_Config.m_KxRtPfMode == 2;
-        if(str_comp(row.pName, "Stand Radius") == 0)
-                return g_Config.m_KxRtPfMode == 2 || g_Config.m_KxRtPfMode == 3;
-        return PfInfoRowVisible(row, g_RtPfInfoGraphs);
+        const int Goal = g_Config.m_KxRtPfMode;
+        SRow &Target = g_RtPathfinderRows[RT_PF_ROW_TARGET_ID];
+        g_RtPathfinderRows[RT_PF_ROW_GOAL].valueIdx = RtPfGoalIndex(Goal);
+        g_RtPathfinderRows[RT_PF_ROW_STAND_RADIUS].visible = Goal == 2 || Goal == 3;
+        Target.visible = Goal == 2;
+        const int Last = Target.visible ? RT_PF_ROW_TARGET_ID : Goal == 3 ? RT_PF_ROW_STAND_RADIUS : RT_PF_ROW_GOAL;
+        g_RtPathfinderRows[PF_ROW_MAIN_SETTINGS].ContainerRows = Last - PF_ROW_MAIN_SETTINGS;
+        if(pEditing != &Target)
+        {
+                str_format(Target.m_aInputBuf, sizeof(Target.m_aInputBuf), "%d", g_Config.m_KxRtPfTargetId);
+                Target.m_InputInitialized = true;
+        }
+        g_PfFreedomPathChildren[0].value = g_Config.m_KxPfFreedomRatio / 10.0f;
+        g_RtFreedomPathChildren[0].value = g_Config.m_KxRtPfFreedomRatio / 10.0f;
 }
 
 static bool FunctionsRowVisible(const SRow *pRows, int rowCount, int idx)
@@ -4413,7 +4430,7 @@ static bool TasRowVisible(const SRow *pRows, int rowCount, int idx)
                 return g_TasInfoHasPlayground;
         if(row.pName == g_TasDyn_TasVersion)
                 return true;
-        if(row.pName == g_TasDyn_Dummies)
+        if(row.pName == g_TasDyn_Dummies || row.pName == g_TasDyn_Timeline)
                 return g_TasFileHasBuffer;
         // v6.17: a container whose members are ALL hidden hides itself
         // (e.g. "Play" — its only member Fake Aim is hidden in Record mode).
@@ -6237,7 +6254,7 @@ static bool CustomChildStyle(IClient *pClient, CClickGui &Gui, CBotNet &BN, CTas
         }
 
         // Pathfinder tab — Pathfinding (IDLE/RUNNING/FINISHED) + Paste + Spectate.
-        if(str_comp(Container.pName, "Pathfinding") == 0 && str_comp(pPanel, "Pathfinder") == 0)
+        if(Container.pChildren == g_PfActionChildren)
         {
                 if(str_comp(Child.pName, "Pathfinding") == 0)
                 {
@@ -6273,7 +6290,7 @@ static bool CustomChildStyle(IClient *pClient, CClickGui &Gui, CBotNet &BN, CTas
                         return true;
                 }
         }
-        if(str_comp(Container.pName, "Pathfinding") == 0 && str_comp(pPanel, "Real-Time Pathfinder") == 0)
+        if(Container.pChildren == g_RtActionChildren)
         {
                 Accent = false;
                 if(str_comp(Child.pName, "Pathfinding") == 0)
@@ -6289,10 +6306,10 @@ static bool CustomChildStyle(IClient *pClient, CClickGui &Gui, CBotNet &BN, CTas
                         return true;
                 }
         }
-        // Tile editor pairs — Pathfinder and Real-Time Pathfinder panels.
+        // The two modes have independent tile editors.
         if(str_comp(Container.pName, "Editor Forbidden Tiles") == 0 || str_comp(Container.pName, "Editor Finish Tiles") == 0)
         {
-                const bool RtPanel = str_comp(pPanel, "Real-Time Pathfinder") == 0;
+                const bool RtPanel = Container.pChildren == g_RtForbiddenChildren || Container.pChildren == g_RtFinishChildren;
                 const bool isForbidden = str_comp(Container.pName, "Editor Forbidden Tiles") == 0;
                 const bool editorActive = isForbidden ? (RtPanel ? BN.m_RtPfEditorMode == 1 : BN.m_PfEditorMode == 1)
                         : (RtPanel ? BN.m_RtPfEditorMode == 2 : BN.m_PfEditorMode == 2);
@@ -6471,9 +6488,14 @@ static bool RowInContainerGroup(const SRow *pRows, int r)
 }
 
 // Pathfinder's top-level dropdowns sit inside Main Settings unless search strips the outline.
-static float PfDropdownRightInset(const SPanel &Panel, int Row)
+static CScreenRect TopLevelDropdownField(const SPanel &Panel, int Row, float X, float Y, float Width, float Height)
 {
-        return Panel.pRows == g_PathfinderRows && RowInContainerGroup(Panel.pRows, Row) ? CONT_PAD_R : 0.0f;
+        if(IsPathfinderPanel(Panel) && RowInContainerGroup(Panel.pRows, Row))
+        {
+                X += CONT_INNER_INDENT;
+                Width -= CONT_INNER_INDENT + CONT_PAD_R;
+        }
+        return DropdownFieldRect(CScreenRect(X, Y, Width, Height));
 }
 
 // Extra cursorY advance after row r (bottom padding of the last member so
@@ -6931,12 +6953,6 @@ static CImageInfo RasterizeKxPanelIcon(const char *pTitle, bool Outline)
         {
                 Circle(12, 12, 10); Path({{12, 11}, {12, 17}}); Circle(12, 7, 0.3f);
         }
-        else if(str_comp(pTitle, "Real-Time Pathfinder") == 0) // waypoints
-        {
-                Path({{6, 6}, {10, 10}}); Path({{18, 6}, {14, 10}}); Path({{6, 18}, {10, 14}}); Path({{18, 18}, {14, 14}});
-                Path({{6, 12}, {18, 12}});
-                Circle(4, 4, 2); Circle(20, 4, 2); Circle(4, 20, 2); Circle(20, 20, 2); Circle(12, 12, 2);
-        }
         else if(str_comp(pTitle, "TAS") == 0) // timer
         {
                 Circle(12, 14, 8); Path({{10, 2}, {14, 2}}); Path({{12, 2}, {12, 5}}); Path({{12, 14}, {15, 11}});
@@ -7323,7 +7339,8 @@ static void KxComputeExeHash()
         {
                 str_copy(g_InfoExePath, aExePath, sizeof(g_InfoExePath));
                 time_t Created = 0;
-                fs_file_time(aExePath, &Created, &g_InfoExeMtime); // fs_file_time writes BOTH out params (no null check!)
+                if(fs_file_time(aExePath, &Created, &g_InfoExeMtime) != 0)
+                        g_InfoExeMtime = 0;
                 IOHANDLE File = io_open(aExePath, IOFLAG_READ);
                 if(File)
                 {
@@ -7576,8 +7593,9 @@ void CClickGui::UpdateInfoRows()
                 // "exe" / "apk" from the path extension.
                 const char *pDot = strrchr(g_InfoExePath, '.');
                 const char *pKind = (pDot && str_comp_nocase(pDot, ".apk") == 0) ? ".apk" : ".exe";
-                char aTime[64];
-                str_timestamp_ex(g_InfoExeMtime, aTime, sizeof(aTime), "%Y-%m-%d %H:%M");
+                char aTime[64] = "n/a";
+                if(g_InfoExeMtime != 0)
+                        str_timestamp_ex(g_InfoExeMtime, aTime, sizeof(aTime), "%Y-%m-%d %H:%M");
                 str_format(g_InfoDyn_Binary, sizeof(g_InfoDyn_Binary), "%s Created: %s", pKind, aTime);
                 str_copy(g_InfoDyn_Sha, "SHA-256: ...", sizeof(g_InfoDyn_Sha)); // rendered adaptively (see the Label case)
         }
@@ -7599,27 +7617,35 @@ void CClickGui::UpdateInfoRows()
         }
 }
 
-static void KxUpdatePfInfoGraphs(SPfInfoGraphs &Info, const CBotNet::SPfUiStats &Stats, int64_t Now)
+template<size_t N>
+static void UpdatePfInfoLabels(SRow (&aRows)[N], SPfInfoLabels &Info, const CBotNet::SPfUiStats &Stats)
 {
-        const bool NewRun = Info.RunId != Stats.RunId;
-        const bool WasRunning = Info.Running;
-        if(NewRun)
-        {
-                for(KxGraphSeries &Series : Info.aSeries)
-                {
-                        KxClearGraph(Series);
-                        Series.aValue[0] = '\0';
-                }
-                Info.RunId = Stats.RunId;
-                Info.LastSample = 0;
-        }
-        Info.Running = Stats.Running;
-        Info.Finished = Stats.Finished;
-        Info.ShowShots = Stats.ReachedFinish && Stats.VerifiedShots >= 0;
+        const bool ShowShots = Stats.ReachedFinish && Stats.VerifiedShots >= 0;
         const bool ShowRace = (Stats.Running ? Stats.Started : Stats.ReachedFinish) && Stats.RaceTime >= 0.0;
-        Info.aTime[1].pGraph = ShowRace ? &Info.aSeries[SPfInfoGraphs::RACE_TIME] : nullptr;
-        Info.aTime[1].visible = ShowRace;
-        if(!Info.Running && !Info.Finished)
+        // The outline ends at the last visible row, not the number of visible labels.
+        for(size_t i = 0; i < N; ++i)
+        {
+                SRow &Header = aRows[i];
+                if(Header.type != ERowType::Container || str_comp(Header.pName, "Info") != 0)
+                        continue;
+                Header.visible = Stats.Running || Stats.Finished;
+                Header.ContainerRows = 0;
+                for(size_t j = i + 1; j < N && aRows[j].type == ERowType::Label; ++j)
+                {
+                        SRow &Row = aRows[j];
+                        const bool Time = Row.pName == Info.aTime || Row.pName == Info.aGenerationTime;
+                        if(Row.pName == Info.aPhase)
+                                Row.visible = Stats.Running && Stats.RacelinePhase != CBotNet::SPfUiStats::ERacelinePhase::NONE;
+                        else if(Row.pName == Info.aRaceTime)
+                                Row.visible = Header.visible && ShowRace;
+                        else
+                                Row.visible = Stats.Running || (Stats.Finished && (Time || (Row.pName == Info.aEta && ShowShots)));
+                        if(Row.visible)
+                                Header.ContainerRows = (int)(j - i);
+                }
+                break;
+        }
+        if(!Stats.Running && !Stats.Finished)
                 return;
 
         using Phase = CBotNet::SPfUiStats::ERacelinePhase;
@@ -7635,81 +7661,65 @@ static void KxUpdatePfInfoGraphs(SPfInfoGraphs &Info, const CBotNet::SPfUiStats 
         if(Stats.Running && Stats.ReachedFinish && Stats.RacelinePhase != Phase::NONE)
                 pPhase = "Improving full route";
         if(Stats.RetakePass > 0)
-                str_format(Info.aProgressLabel, sizeof(Info.aProgressLabel), "%s #%d", pPhase, Stats.RetakePass);
+                str_format(Info.aPhase, sizeof(Info.aPhase), "%s #%d", pPhase, Stats.RetakePass);
         else
-                str_copy(Info.aProgressLabel, pPhase, sizeof(Info.aProgressLabel));
+                str_copy(Info.aPhase, pPhase, sizeof(Info.aPhase));
 
-        if(Info.ShowShots)
+        str_format(Info.aProgress, sizeof(Info.aProgress), "Progress: %.1f%%", std::clamp(Stats.Percent, 0.0f, 100.0f));
+        if(Stats.TotalTiles > 0)
+                str_format(Info.aTiles, sizeof(Info.aTiles), "Tiles: %d / ~%d", Stats.DoneTiles, Stats.TotalTiles);
+        else
+                str_format(Info.aTiles, sizeof(Info.aTiles), "Tiles: %d", Stats.DoneTiles);
+        str_format(Info.aTime, sizeof(Info.aTime), "Time: %.2fs", Stats.Time);
+        if(ShowRace)
+                str_format(Info.aRaceTime, sizeof(Info.aRaceTime), "RTime: %.2fs", Stats.RaceTime);
+        str_format(Info.aGenerationTime, sizeof(Info.aGenerationTime), "GTime: %.1fs", Stats.GenerationTime);
+        if(ShowShots)
                 str_format(Info.aEta, sizeof(Info.aEta), "Best route: %d shots", Stats.VerifiedShots);
         else if(Stats.Eta > 0.0)
                 str_format(Info.aEta, sizeof(Info.aEta), "ETA: ~%.1fs", Stats.Eta);
         else
                 str_copy(Info.aEta, "ETA: --", sizeof(Info.aEta));
+        str_format(Info.aNodes, sizeof(Info.aNodes), "Nodes: %llu", (unsigned long long)Stats.Nodes);
+        str_format(Info.aExpansions, sizeof(Info.aExpansions), "Expansions: %llu", (unsigned long long)Stats.Expansions);
+        str_format(Info.aMemory, sizeof(Info.aMemory), "Memory: %.1f MB", Stats.RawMemoryBytes / (1024.0 * 1024.0));
+        str_format(Info.aCompressedMemory, sizeof(Info.aCompressedMemory), "CMemory: %.1f MB", Stats.MemoryBytes / (1024.0 * 1024.0));
         str_format(Info.aCompressions, sizeof(Info.aCompressions), "Compressions: %llu", (unsigned long long)Stats.Compressions);
+}
 
-        const float aValues[SPfInfoGraphs::NUM_GRAPHS] = {
-                std::clamp(Stats.Percent, 0.0f, 100.0f),
-                (float)Stats.DoneTiles,
-                (float)Stats.Time,
-                (float)std::max(0.0, Stats.RaceTime),
-                (float)Stats.GenerationTime,
-                (float)Stats.Nodes,
-                (float)Stats.Expansions,
-                (float)((double)Stats.RawMemoryBytes / (1024.0 * 1024.0)),
-                (float)((double)Stats.MemoryBytes / (1024.0 * 1024.0)),
-        };
-        for(int i = 0; i < SPfInfoGraphs::NUM_GRAPHS; ++i)
-        {
-                KxGraphSeries &Series = Info.aSeries[i];
-                if(i == SPfInfoGraphs::TILES && Stats.TotalTiles > 0)
-                        str_format(Series.aValue, sizeof(Series.aValue), "%d / ~%d", Stats.DoneTiles, Stats.TotalTiles);
-                else if(i == SPfInfoGraphs::NODES || i == SPfInfoGraphs::EXPANSIONS)
-                        str_format(Series.aValue, sizeof(Series.aValue), "%llu", (unsigned long long)(i == SPfInfoGraphs::NODES ? Stats.Nodes : Stats.Expansions));
-                else
-                {
-                        const char *pUnit = i == SPfInfoGraphs::PERCENT                                     ? "%" :
-                                            i >= SPfInfoGraphs::MEMORY                                      ? "MB" :
-                                            i >= SPfInfoGraphs::TIME && i <= SPfInfoGraphs::GENERATION_TIME ? "s" :
-                                                                                                              "";
-                        str_format(Series.aValue, sizeof(Series.aValue), "%.*f%s", Series.Decimals, aValues[i], pUnit);
-                }
-        }
+void CClickGui::SetPathfinderMode(int PanelIdx, bool Online)
+{
+	SPanel &Panel = g_Panels[PanelIdx];
+	if((Panel.pRows == g_RtPathfinderRows) == Online)
+		return;
 
-        const bool Empty = Info.aSeries[SPfInfoGraphs::TIME].vVals.empty();
-        if(!NewRun && !Empty && !(WasRunning && !Info.Running) &&
-                (!Info.Running || Now - Info.LastSample < time_freq() / 4))
-                return;
-        Info.LastSample = Now;
-        for(int i = 0; i < SPfInfoGraphs::NUM_GRAPHS; ++i)
-        {
-                if(i == SPfInfoGraphs::RACE_TIME && !ShowRace)
-                        continue;
-                KxGraphSeries &Series = Info.aSeries[i];
-                // A fresh run is visible immediately, including searches that
-                // complete before the ClickGUI is opened.
-                if(Series.vVals.empty())
-                        KxPushGraphSample(Series, aValues[i]);
-                KxPushGraphSample(Series, aValues[i]);
-        }
+	// Close the hidden editor so it cannot capture world clicks. Both searches
+	// and their tiles remain intact when switching views.
+	CBotNet &BN = GameClient()->m_BotNet;
+	if(Online)
+		BN.m_PfEditorMode = 0;
+	else
+		BN.m_RtPfEditorMode = 0;
+	Panel = PathfinderPanel(Online);
+	m_aLayoutCacheDirty[PanelIdx] = true;
+	m_aPanelScroll[PanelIdx] = 0.0f;
+	m_aPanelScrollStored[PanelIdx] = 0.0f;
+	m_aPanelScrollTarget[PanelIdx] = 0.0f;
+	if(m_DragSliderPanel == PanelIdx)
+		m_DragSliderPanel = m_DragSliderRow = m_DragSliderChild = m_DragSliderSubChild = -1;
 }
 
 void CClickGui::UpdatePathfinderLabels()
 {
-        SyncPfMainSettings();
+        if(g_Config.m_KxRtPfMode != 2 && GetEditingInputRowPtr() == &g_RtPathfinderRows[RT_PF_ROW_TARGET_ID])
+                InputStopEditing();
+        SyncPfMainSettings(static_cast<const SRow *>(GetEditingInputRowPtr()));
         CBotNet &BN = GameClient()->m_BotNet;
         CBotNet::SPfUiStats Stats;
-        const int64_t Now = time_get();
         BN.PfGetInfoStats(false, Stats);
-        KxUpdatePfInfoGraphs(g_PfInfoGraphs, Stats, Now);
+        UpdatePfInfoLabels(g_PathfinderRows, g_PfInfoLabels, Stats);
         BN.PfGetInfoStats(true, Stats);
-        KxUpdatePfInfoGraphs(g_RtPfInfoGraphs, Stats, Now);
-        auto UpdateContainer = [](SRow *pRows, int Count, const SPfInfoGraphs &Info) {
-                for(int i = 0; i < Count; ++i)
-                        if(pRows[i].type == ERowType::Container && str_comp(pRows[i].pName, "Info") == 0)
-                                pRows[i].ContainerRows = Info.Running ? 7 : (Info.ShowShots ? 4 : 3);
-        };
-        UpdateContainer(g_PathfinderRows, (int)(sizeof(g_PathfinderRows) / sizeof(g_PathfinderRows[0])), g_PfInfoGraphs);
-        UpdateContainer(g_RtPathfinderRows, (int)(sizeof(g_RtPathfinderRows) / sizeof(g_RtPathfinderRows[0])), g_RtPfInfoGraphs);
+        UpdatePfInfoLabels(g_RtPathfinderRows, g_RtPfInfoLabels, Stats);
 }
 
 void CClickGui::UpdateCodeExecRows()
@@ -8378,6 +8388,7 @@ void CClickGui::UpdateTasRows()
 	else
 		str_format(g_TasDyn_TasVersion, sizeof(g_TasDyn_TasVersion), "TAS Version: v%d.%d",
 			CTas::NATIVE_FILE_VERSION / 10, CTas::NATIVE_FILE_VERSION % 10);
+	Tas.TimelineInfo(g_TasDyn_Timeline, sizeof(g_TasDyn_Timeline));
 	str_format(g_TasDyn_Dummies, sizeof(g_TasDyn_Dummies), "Dummies: %d", Tas.TakeDummyCount());
 	str_format(g_TasDyn_Ticks, sizeof(g_TasDyn_Ticks), "Ticks: %d | %.1fs",
 		TakeTicks, (double)TakeTicks / TickSpeed);
@@ -8498,6 +8509,11 @@ void CClickGui::UpdateTasRows()
 			AddLabel(g_aGitHubTasDesc[i]);
 			AddLabel(g_aGitHubTasAuthor[i]);
 			AddLabel(g_aGitHubTasVersion[i]);
+			if(!Item.m_Timeline.empty())
+			{
+				str_format(g_aGitHubTasTimeline[i], sizeof(g_aGitHubTasTimeline[i]), "Timeline: %s", Item.m_Timeline.c_str());
+				AddLabel(g_aGitHubTasTimeline[i]);
+			}
 			AddLabel(g_aGitHubTasDummies[i]);
 			AddLabel(g_aGitHubTasUsed[i]);
 			AddLabel(g_aGitHubTasTicks[i]);
@@ -8914,6 +8930,11 @@ void CClickGui::UpdateFunRows()
 			Sync(Sync, Row);
 	for(SRow &Row : g_TasFakeAimChildren)
 		Sync(Sync, Row);
+	// A mode change can reveal the other controls without reopening ClickGUI.
+	for(SRow &Row : g_PathfinderRows)
+		Sync(Sync, Row);
+	for(SRow &Row : g_RtPathfinderRows)
+		Sync(Sync, Row);
 	// The layout signature includes the indices of visible children, even when
 	// switching between palettes with the same number of rows.
 	for(SRow &Row : g_VisualsRows)
@@ -9035,8 +9056,6 @@ void CClickGui::OnInit()
 			Row.m_pConfig = &g_Config.m_KxEmoteSpam;
 	}
 	UpdateFunRows();
-        // Direct binding bypasses the TAS and Dummy Manager limit handlers on click and drag.
-        g_PathfinderRows[PF_ROW_DUMMIES].m_pConfig = &g_Config.m_KxPfDummies;
         SyncPfMainSettings();
         // Preload the ClickGUI during the client loading stage so the first
         // open does not hitch:
@@ -9760,86 +9779,6 @@ void CClickGui::OnRender()
                                         row.on = g_Config.m_KxAutoVerify != 0;
                                 else if(str_comp(row.pName, "Discord RPC") == 0)
                                         row.on = g_Config.m_KxDiscordRpc != 0;
-                                // Pathfinder top-level sliders/toggles
-                                else if(str_comp(row.pName, "A* Weight") == 0)
-                                        row.value = g_Config.m_KxPfAStarWeight / 100.0f;
-                                else if(str_comp(row.pName, "Performance") == 0)
-                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfPerf : g_Config.m_KxPfPerf);
-                                else if(str_comp(row.pName, "Effort") == 0)
-                                        row.valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ?
-                                                g_Config.m_KxRtPfEffort : g_Config.m_KxPfEffort;
-                                else if(str_comp(row.pName, "Freeze Support (Beta)") == 0)
-                                        row.on = g_Config.m_KxPfFreezeSupport != 0;
-                                else if(str_comp(row.pName, "Freedom Path") == 0)
-                                {
-                                        const bool RtPanel = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0;
-                                        row.on = RtPanel ? g_Config.m_KxRtPfFreedom != 0 : g_Config.m_KxPfFreedom != 0;
-                                        row.pChildren[0].value = (RtPanel ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) / 10.0f;
-                                }
-                                else if(str_comp(row.pName, "Tunnel size") == 0)
-                                        row.value = (float)(str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize);
-                                // v1.56.280: Real-Time Pathfinder top-level rows.
-                                // v1.56.281: "Reconstruct" expandable header checkbox is the
-                                // master toggle (kx_rt_pf_reconstruct); the trigger slider
-                                // lives inside it. "Future Buffer Limit" is also a master toggle (kx_rt_pf_future_limit).
-                                else if(str_comp(row.pName, "Reconstruct") == 0)
-                                {
-                                        row.on = g_Config.m_KxRtPfReconstruct != 0;
-                                        row.pChildren[0].value = (float)g_Config.m_KxRtPfTrigger;
-                                }
-                                else if(str_comp(row.pName, "Future Buffer Limit") == 0)
-                                {
-                                        row.on = g_Config.m_KxRtPfFutureLimit != 0;
-                                        row.pChildren[0].value = (float)g_Config.m_KxRtPfFutureTicks;
-                                }
-                                else if(str_comp(row.pName, "Mode") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
-                                        row.valueIdx = g_Config.m_KxRtPfMode == 0 ? 0 : g_Config.m_KxRtPfMode == 1 ? 1 : g_Config.m_KxRtPfMode == 3 ? 2 : 3;
-                                else if(str_comp(row.pName, "Stand Radius") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
-                                        row.value = (float)g_Config.m_KxRtPfStandRadius;
-                                else if(str_comp(row.pName, "Fake Aim") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
-                                {
-                                        row.on = g_Config.m_KxRtPfFakeAim != 0;
-                                        row.pChildren[0].valueIdx = str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFakeAimMode : g_Config.m_KxTasFakeAimMode;
-                                }
-                                else if(str_comp(row.pName, "Target ID") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 && (!m_InputEditing || m_InputPanel != p || m_InputRow != r))
-                                {
-                                        str_format(row.m_aInputBuf, sizeof(row.m_aInputBuf), "%d", g_Config.m_KxRtPfTargetId);
-                                        row.m_InputInitialized = true;
-                                }
-                                else if(str_comp(row.pName, "Settings") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0 && row.pChildren == g_RtSettingsChildren)
-                                {
-                                        for(int c = 0; c < row.childCount; ++c)
-                                        {
-                                                SRow &child = row.pChildren[c];
-                                                const bool Dragging = (m_DragSliderPanel == p && m_DragSliderRow == r && m_DragSliderChild == c);
-                                                if(str_comp(child.pName, "Simulate Players") == 0)
-                                                        child.on = g_Config.m_KxRtPfPlayerPrediction != 0;
-                                                else if(child.pChildren == g_RtPerformanceChildren)
-                                                {
-                                                        for(int z = 0; z < child.childCount; ++z)
-                                                        {
-                                                                SRow &Zone = child.pChildren[z];
-                                                                if(!Dragging || m_DragSliderSubChild != z)
-                                                                {
-                                                                        if(int *pCvar = PfPerformanceSliderCvar(&Zone))
-                                                                                Zone.value = (float)*pCvar;
-                                                                }
-                                                        }
-                                                }
-                                        }
-                                }
-                                else if(str_comp(row.pName, "Visuals") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
-                                {
-                                        for(int c = 0; c < row.childCount; ++c)
-                                        {
-                                                SRow &Child = row.pChildren[c];
-                                                if(str_comp(Child.pName, "Show Field") == 0) Child.on = g_Config.m_KxRtPfShowField != 0;
-                                                else if(str_comp(Child.pName, "Show Previous Path") == 0) Child.on = g_Config.m_KxRtPfShowPrevPath != 0;
-                                                else if(str_comp(Child.pName, "Show Path") == 0) Child.on = g_Config.m_KxRtPfShowPath != 0;
-                                                else if(str_comp(Child.pName, "Show Speed") == 0) Child.on = g_Config.m_KxRtPfShowSpeed != 0;
-                                                else if(str_comp(Child.pName, "Show Hooks") == 0) Child.on = g_Config.m_KxRtPfShowHooks != 0;
-                                        }
-                                }
                                 // Settings → IRC/Spoofer top-level expandables are master toggles.
                                 else if(str_comp(row.pName, "IRC") == 0)
                                         row.on = g_Config.m_KxIrcEnabled != 0;
@@ -9933,8 +9872,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                 child.value = (float)g_Config.m_KxDummyHammerLatencyMs;
                                         else if(str_comp(child.pName, "Latency (ms)") == 0 && str_comp(row.pName, "Copy Moves Latency") == 0)
                                                 child.value = (float)g_Config.m_KxCopyMovesLatency;
-                                        else if(str_comp(child.pName, "Ratio") == 0 && str_comp(row.pName, "Freedom Path") == 0)
-                                                child.value = (float)g_Config.m_KxPfFreedomRatio / 10.0f;
                                         else if(str_comp(child.pName, "Filter: Jump") == 0)
                                                 child.on = g_Config.m_KxDummyCopyMovesFilterJump != 0;
                                         else if(str_comp(child.pName, "Filter: Direction") == 0)
@@ -10352,30 +10289,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                         str_copy(child.m_aInputBuf, aBuf, sizeof(child.m_aInputBuf));
                                                         child.m_InputInitialized = true;
                                                 }
-                                        }
-                                        // Pathfinder → Visuals children
-                                        else if(str_comp(child.pName, "Show field") == 0)
-                                                child.on = g_Config.m_KxPfShowField != 0;
-                                        else if(str_comp(child.pName, "Show hooks") == 0)
-                                                child.on = g_Config.m_KxPfShowHooks != 0;
-                                        else if(str_comp(child.pName, "Show speed") == 0)
-                                                child.on = g_Config.m_KxPfShowSpeed != 0;
-                                        // v1.56.280: Real-Time Pathfinder Visuals children
-                                        // (panel-gated: TAS/Pathfinder use overlapping child labels)
-                                        else if(str_comp(row.pName, "Visuals") == 0 && str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0)
-                                        {
-                                                if(str_comp(child.pName, "Previous Path") == 0)
-                                                        child.on = g_Config.m_KxRtPfShowPrevPath != 0;
-                                                else if(str_comp(child.pName, "Path") == 0)
-                                                        child.on = g_Config.m_KxRtPfShowPath != 0;
-                                                else if(str_comp(child.pName, "Speed") == 0)
-                                                        child.on = g_Config.m_KxRtPfShowSpeed != 0;
-                                                else if(str_comp(child.pName, "Hooks") == 0)
-                                                        child.on = g_Config.m_KxRtPfShowHooks != 0;
-                                                else if(str_comp(child.pName, "Field") == 0)
-                                                        child.on = g_Config.m_KxRtPfShowField != 0;
-                                                else if(str_comp(child.pName, "Start/End Pos") == 0)
-                                                        child.on = g_Config.m_KxRtPfDrawStartEndPos != 0;
                                         }
                                 }
                         }
@@ -11611,34 +11524,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                         }
                                 }
                         }
-                        // v1.56.283: Pathfinder "Settings" visual expandable children.
-                        else if(str_comp(row.pName, "Settings") == 0 && row.type == ERowType::Expandable && str_comp(g_Panels[p].pTitle, "Pathfinder") == 0)
-                        {
-                                for(int c = 0; c < row.childCount; ++c)
-                                {
-                                        SRow &child = row.pChildren[c];
-                                        const bool Dragging = (m_DragSliderPanel == p && m_DragSliderRow == r && m_DragSliderChild == c);
-                                        if(str_comp(child.pName, "A* Weight") == 0)
-                                        {
-                                                if(!Dragging)
-                                                        child.value = (float)g_Config.m_KxPfAStarWeight / 100.0f;
-                                        }
-                                        else if(child.pChildren == g_PfPerformanceChildren)
-                                        {
-                                                for(int z = 0; z < child.childCount; ++z)
-                                                {
-                                                        SRow &Zone = child.pChildren[z];
-                                                        if(!Dragging || m_DragSliderSubChild != z)
-                                                        {
-                                                                if(int *pCvar = PfPerformanceSliderCvar(&Zone))
-                                                                        Zone.value = (float)*pCvar;
-                                                        }
-                                                }
-                                        }
-                                        else if(str_comp(child.pName, "Freeze Support (Beta)") == 0)
-                                                child.on = g_Config.m_KxPfFreezeSupport != 0;
-                                }
-                        }
                         // v1.56.260: Drag-To-Sort.
                         else if(str_comp(row.pName, "Drag-To-Sort") == 0 && row.type == ERowType::Toggle)
                                 row.on = g_Config.m_KxDragToSort != 0;
@@ -12216,10 +12101,10 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 UpdateColorPopupDrag();
 
         // If dragging a slider, update its value from mouse X position.
-        if(m_DragSliderPanel >= 0 && g_Panels[m_DragSliderPanel].pRows == g_PathfinderRows &&
-                m_DragSliderRow == PF_ROW_DUMMIES && g_Config.m_KxPfType != 1)
+        if(m_DragSliderPanel >= 0 && m_DragSliderRow >= 0 && IsPathfinderPanel(g_Panels[m_DragSliderPanel]) &&
+                !g_Panels[m_DragSliderPanel].pRows[m_DragSliderRow].visible)
         {
-                // A console bind can switch to Gores during a drag.
+                // A console bind can hide Dummies or Stand Radius during a drag.
                 m_DragSliderPanel = -1;
                 m_DragSliderRow = -1;
         }
@@ -12454,8 +12339,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                         }
                         else if(str_comp(pTarget->pName, "Latency (ms)") == 0 && str_comp(row.pName, "Copy Moves Latency") == 0)
                                 g_Config.m_KxCopyMovesLatency = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Ratio") == 0 && str_comp(row.pName, "Freedom Path") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) = (int)(pTarget->value * 10.0f + 0.5f);
+                        else if(pTarget == g_PfFreedomPathChildren || pTarget == g_RtFreedomPathChildren)
+                                (pTarget == g_RtFreedomPathChildren ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) = round_to_int(pTarget->value * 10.0f);
                         // v6.7: Smart Copy Moves top-N slider.
                         else if(str_comp(pTarget->pName, "Apply Dummies") == 0 && str_comp(row.pName, "Smart Copy Moves") == 0)
                                 g_Config.m_KxSmartCopyCount = (int)pTarget->value;
@@ -12637,23 +12522,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 g_Config.m_KxAutoFireDelay = (int)pTarget->value;
                         else if(str_comp(pTarget->pName, "Radius Filter") == 0)
                                 g_Config.m_KxBalanceBotRadius = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Stand Radius") == 0)
+                        else if(str_comp(pTarget->pName, "Stand Radius") == 0 && str_comp(row.pName, "BalanceBot") == 0)
                                 g_Config.m_KxBalanceBotStandRadius = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "A* Weight") == 0 && str_comp(row.pName, "Settings") == 0)
-                                g_Config.m_KxPfAStarWeight = (int)(pTarget->value * 100.0f + 0.5f);
-                        else if(int *pCvar = PfPerformanceSliderCvar(pTarget))
-                                *pCvar = (int)SnapSliderStep(*pTarget);
-                        else if(str_comp(pTarget->pName, "Tunnel size") == 0)
-                                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize) = (int)pTarget->value;
-                        // v1.56.280: RT Pathfinder sliders (live while dragging)
-                        else if(str_comp(pTarget->pName, "Trigger") == 0 && str_comp(row.pName, "Reconstruct") == 0)
-                                g_Config.m_KxRtPfTrigger = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Ticks") == 0 && str_comp(row.pName, "Future Buffer Limit") == 0)
-                                g_Config.m_KxRtPfFutureTicks = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Stand Radius") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-                                g_Config.m_KxRtPfStandRadius = (int)pTarget->value;
-                        else if(str_comp(pTarget->pName, "Freedom Path") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-                                g_Config.m_KxRtPfFreedom = pTarget->on ? 1 : 0;
                         // v1.56.282: Dummy Manager — live dummy limit while dragging.
                         else if(str_comp(pTarget->pName, "Dummies") == 0)
                         {
@@ -13263,7 +13133,7 @@ bool CClickGui::OnInput(const IInput::CEvent &Event)
                                 continue;
                         int r, c, z;
                         float rx, ry, rw, rh;
-                        if((str_comp(g_Panels[p].pTitle, "Pathfinder") == 0 || str_comp(g_Panels[p].pTitle, "Real-Time Pathfinder") == 0) && !m_aPanelCollapsed[p] &&
+                        if(IsPathfinderPanel(g_Panels[p]) && !m_aPanelCollapsed[p] &&
                                 HitTestRow(m_MousePos, p, r, c, z, rx, ry, rw, rh))
                         {
                                 SRow &Row = g_Panels[p].pRows[r];
@@ -13271,7 +13141,7 @@ bool CClickGui::OnInput(const IInput::CEvent &Event)
                                         (Row.pChildren[c].pChildren == g_PfPerformanceChildren || Row.pChildren[c].pChildren == g_RtPerformanceChildren))
                                 {
                                         SRow &Zone = Row.pChildren[c].pChildren[z];
-                                        if(int *pCvar = PfPerformanceSliderCvar(&Zone))
+                                        if(int *pCvar = Zone.m_pConfig)
                                         {
                                                 Zone.value = PfSliderReset ? (&Zone == &g_PfPerformanceChildren[0] || &Zone == &g_RtPerformanceChildren[0] ? 100.0f : 1.0f) :
                                                         (float)*pCvar + (Event.m_Key == KEY_MOUSE_WHEEL_UP ? Zone.step : -Zone.step);
@@ -14117,7 +13987,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         // own name — Paste / Spectate / the Pathfinding state
                                         // machine below.
                                 if(row.type == ERowType::Custom && outChild >= 0 && pTarget->type == ERowType::Button &&
-                                        str_comp(row.pName, "Pathfinding") == 0 && str_comp(panel.pTitle, "Pathfinder") == 0)
+                                        row.pChildren == g_PfActionChildren)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Paste") == 0)
@@ -14211,7 +14081,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 }
                                         }
                                 }
-                                else if(row.type == ERowType::Custom && outChild >= 0 && str_comp(row.pName, "Editor Forbidden Tiles") == 0 && str_comp(panel.pTitle, "Pathfinder") == 0)
+                                else if(row.type == ERowType::Custom && outChild >= 0 && row.pChildren == g_PfForbiddenChildren)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Clear") == 0)
@@ -14223,7 +14093,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                         BN.LoadMapGrid();
                                         }
                                 }
-                                else if(row.type == ERowType::Custom && outChild >= 0 && str_comp(row.pName, "Editor Finish Tiles") == 0 && str_comp(panel.pTitle, "Pathfinder") == 0)
+                                else if(row.type == ERowType::Custom && outChild >= 0 && row.pChildren == g_PfFinishChildren)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Clear") == 0)
@@ -14237,7 +14107,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 }
                                 else if(str_comp(pTarget->pName, "Generate tunnel") == 0 && pTarget->type == ERowType::Button)
                                 {
-                                        if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                        if(row.pChildren == g_RtTunnelChildren)
                                                 GameClient()->m_BotNet.RtPfGenerateTunnel();
                                         else
                                                 GameClient()->m_BotNet.PfGenerateTunnel();
@@ -14271,7 +14141,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                 }
                                 // v1.56.280: RT Pathfinding button — IDLE <-> RUNNING (no FINISHED state).
                                 else if(row.type == ERowType::Custom && outChild >= 0 && pTarget->type == ERowType::Button &&
-                                        str_comp(row.pName, "Pathfinding") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                        row.pChildren == g_RtActionChildren)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Pathfinding") == 0 && BN.m_RtPfState == 0)
@@ -14280,7 +14150,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                 BN.RtPfStop();
                                 }
                                 // RT tile editors — SEPARATE storage from the Pathfinder editors.
-                                else if(row.type == ERowType::Custom && outChild >= 0 && str_comp(row.pName, "Editor Forbidden Tiles") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                else if(row.type == ERowType::Custom && outChild >= 0 && row.pChildren == g_RtForbiddenChildren)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Clear") == 0)
@@ -14292,7 +14162,7 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                                         BN.LoadMapGrid();
                                         }
                                 }
-                                else if(row.type == ERowType::Custom && outChild >= 0 && str_comp(row.pName, "Editor Finish Tiles") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
+                                else if(row.type == ERowType::Custom && outChild >= 0 && row.pChildren == g_RtFinishChildren)
                                 {
                                         CBotNet &BN = GameClient()->m_BotNet;
                                         if(str_comp(pTarget->pName, "Clear") == 0)
@@ -14866,8 +14736,8 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         g_Config.m_KxDummyHammerLatencyMs = (int)pTarget->value;
                                 else if(str_comp(pTarget->pName, "Latency (ms)") == 0 && str_comp(row.pName, "Copy Moves Latency") == 0)
                                         g_Config.m_KxCopyMovesLatency = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Ratio") == 0 && str_comp(row.pName, "Freedom Path") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) = (int)(pTarget->value * 10.0f + 0.5f);
+                                else if(pTarget == g_PfFreedomPathChildren || pTarget == g_RtFreedomPathChildren)
+                                        (pTarget == g_RtFreedomPathChildren ? g_Config.m_KxRtPfFreedomRatio : g_Config.m_KxPfFreedomRatio) = round_to_int(pTarget->value * 10.0f);
                                 // v6.7: Smart Copy Moves top-N slider.
                                 else if(str_comp(pTarget->pName, "Apply Dummies") == 0 && str_comp(row.pName, "Smart Copy Moves") == 0)
                                         g_Config.m_KxSmartCopyCount = (int)pTarget->value;
@@ -14968,19 +14838,6 @@ void CClickGui::HandleMouseDown(vec2 mousePos)
                                         if(sel >= 0 && sel < CTrajectory::NUM_TRAJ_TYPES)
                                                 traj.m_aTypes[sel].m_PredictionTicks = (int)pTarget->value;
                                 }
-                                else if(str_comp(pTarget->pName, "A* Weight") == 0 && str_comp(row.pName, "Settings") == 0)
-                                        g_Config.m_KxPfAStarWeight = (int)(pTarget->value * 100.0f + 0.5f);
-                                else if(int *pCvar = PfPerformanceSliderCvar(pTarget))
-                                        *pCvar = (int)SnapSliderStep(*pTarget);
-                                else if(str_comp(pTarget->pName, "Tunnel size") == 0)
-                                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfTunnelSize : g_Config.m_KxPfTunnelSize) = (int)pTarget->value;
-                                // v1.56.280: RT Pathfinder sliders (commit on click)
-                                else if(str_comp(pTarget->pName, "Trigger") == 0 && str_comp(row.pName, "Reconstruct") == 0)
-                                        g_Config.m_KxRtPfTrigger = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Ticks") == 0 && str_comp(row.pName, "Future Buffer Limit") == 0)
-                                        g_Config.m_KxRtPfFutureTicks = (int)pTarget->value;
-                                else if(str_comp(pTarget->pName, "Stand Radius") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-                                        g_Config.m_KxRtPfStandRadius = (int)pTarget->value;
                                 return;
                         }
                         if(pTarget->type == ERowType::Dropdown || pTarget->type == ERowType::ToggleDropdown)
@@ -15420,45 +15277,6 @@ bool CClickGui::HandleToggleTail(void *pTargetV, void *pRowV, void *pPanelV)
         // v1.56.257: Hitboxes expandable header = master toggle (like IRC/Spoofer).
         else if(str_comp(pTarget->pName, "Hitboxes") == 0)
                 g_Config.m_KxHitboxes = pTarget->on ? 1 : 0;
-        // Pathfinder → Visuals children
-        else if(str_comp(pTarget->pName, "Show field") == 0)
-                g_Config.m_KxPfShowField = pTarget->on ? 1 : 0;
-        else if(str_comp(pTarget->pName, "Show hooks") == 0)
-                g_Config.m_KxPfShowHooks = pTarget->on ? 1 : 0;
-        else if(str_comp(pTarget->pName, "Show speed") == 0)
-                g_Config.m_KxPfShowSpeed = pTarget->on ? 1 : 0;
-        // Pathfinder top-level
-        else if(str_comp(pTarget->pName, "Freeze Support (Beta)") == 0)
-                g_Config.m_KxPfFreezeSupport = pTarget->on ? 1 : 0;
-        else if(str_comp(pTarget->pName, "Freedom Path") == 0)
-                (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 ? g_Config.m_KxRtPfFreedom : g_Config.m_KxPfFreedom) = pTarget->on ? 1 : 0;
-        // v1.56.280: RT Pathfinder top-level toggle
-        else if(str_comp(pTarget->pName, "Reconstruct") == 0)
-                g_Config.m_KxRtPfReconstruct = pTarget->on ? 1 : 0;
-        else if(str_comp(pTarget->pName, "Future Buffer Limit") == 0)
-                g_Config.m_KxRtPfFutureLimit = pTarget->on ? 1 : 0;
-        // RT Pathfinder Visuals children (panel-gated: TAS/Pathfinder
-        // use overlapping child labels — generic names are safe here).
-        else if(str_comp(row.pName, "Visuals") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-        {
-                if(str_comp(pTarget->pName, "Show Previous Path") == 0)
-                        g_Config.m_KxRtPfShowPrevPath = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Show Path") == 0)
-                        g_Config.m_KxRtPfShowPath = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Show Speed") == 0)
-                        g_Config.m_KxRtPfShowSpeed = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Show Hooks") == 0)
-                        g_Config.m_KxRtPfShowHooks = pTarget->on ? 1 : 0;
-                else if(str_comp(pTarget->pName, "Show Field") == 0)
-                        g_Config.m_KxRtPfShowField = pTarget->on ? 1 : 0;
-        }
-        else if(str_comp(row.pName, "Settings") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-        {
-                if(str_comp(pTarget->pName, "Simulate Players") == 0)
-                        g_Config.m_KxRtPfPlayerPrediction = pTarget->on ? 1 : 0;
-        }
-        else if(str_comp(pTarget->pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-                g_Config.m_KxRtPfFakeAim = pTarget->on ? 1 : 0;
         // Settings → IRC/Spoofer expandables are master toggles.
         else if(str_comp(pTarget->pName, "IRC") == 0)
                 g_Config.m_KxIrcEnabled = pTarget->on ? 1 : 0;
@@ -15746,9 +15564,6 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
 		// Conditional visibility: skip hidden rows in Functions panel.
 		if(str_comp(panel.pTitle, "Functions") == 0 && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
-		if((str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
-			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
-			continue;
 		if(str_comp(panel.pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
 		if((str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r)) || (str_comp(panel.pTitle, "Dummy Manager") == 0 && !DummyManagerRowVisible(panel.pRows, panel.rowCount, r)))
@@ -15780,7 +15595,7 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                 }
                                 pTargetRow = &row.pChildren[m_DropdownChild];
                         }
-                        const CScreenRect Field = DropdownFieldRect(CScreenRect(bodyX + ZoneX, cursorY, ZoneW - PfDropdownRightInset(panel, r), rh));
+                        const CScreenRect Field = TopLevelDropdownField(panel, r, bodyX + ZoneX, cursorY, ZoneW, rh);
                         SRow &target = *pTargetRow;
                         const SDropdownPopup Popup(target, Field.m_TopLeft.x, Field.m_TopLeft.y, VScreenWidth(), VScreenHeight());
                         for(int o = 0; o < target.optionCount; ++o)
@@ -15789,6 +15604,12 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                 const vec2 Item = Popup.Item(o);
                                         if(PointInRect(mousePos, Item.x, Item.y, Popup.m_ColumnWidth, Option.m_Height))
                                         {
+                                                if(target.pOptions == g_PfModeOpts)
+                                                {
+                                                        SetPathfinderMode(m_DropdownPanel, o == 1);
+                                                        m_DropdownOpen = false;
+                                                        return true;
+                                                }
                                                 target.valueIdx = o;
                                                 if(target.m_pConfig)
 							ApplyRowConfig(target);
@@ -15886,17 +15707,11 @@ bool CClickGui::HandleDropdownClick(vec2 mousePos)
                                                 g_Config.m_KxPfType = o;
                                                 SyncPfMainSettings();
                                         }
-                                        else if(str_comp(target.pName, "Effort") == 0)
+                                        else if(&target == &g_RtPathfinderRows[RT_PF_ROW_GOAL])
                                         {
-                                                if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-                                                        g_Config.m_KxRtPfEffort = o;
-                                                else
-                                                        g_Config.m_KxPfEffort = o;
+                                                g_Config.m_KxRtPfMode = RtPfGoalIndex(o);
+                                                SyncPfMainSettings();
                                         }
-                                        else if(str_comp(target.pName, "Mode") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && str_comp(row.pName, "Mode") == 0)
-                                                g_Config.m_KxRtPfMode = o == 2 ? 3 : o == 3 ? 2 : o;
-                                        else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-                                                g_Config.m_KxRtPfFakeAimMode = o;
                                         m_DropdownOpen = false;
                                         return true;
                                 }
@@ -16094,13 +15909,8 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                                                         }
                                                                 }
                                                         }
-							else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0)
-							{
-								if(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0)
-									g_Config.m_KxRtPfFakeAimMode = o;
-								else if(str_comp(panel.pTitle, "Functions") == 0)
-									g_Config.m_KxFakeAimMode = o;
-							}
+							else if(str_comp(target.pName, "Mode") == 0 && str_comp(row.pName, "Fake Aim") == 0 && str_comp(panel.pTitle, "Functions") == 0)
+								g_Config.m_KxFakeAimMode = o;
                                                         // ESP dropdowns
                                                         else if(str_comp(target.pName, "Team") == 0 && str_comp(row.pName, "ESP") == 0)
                                                                 g_Config.m_KxEspTeamFilter = o;
@@ -16894,9 +16704,6 @@ void CClickGui::RenderDropdownPopup(float alpha)
                 // Conditional visibility: skip hidden rows in Functions panel.
                 if(str_comp(panel.pTitle, "Functions") == 0 && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-		if((str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
-			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
-			continue;
 		if(str_comp(panel.pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
 		if((str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r)) || (str_comp(panel.pTitle, "Dummy Manager") == 0 && !DummyManagerRowVisible(panel.pRows, panel.rowCount, r)))
@@ -16925,7 +16732,7 @@ if(!SearchKeepsRow(row))
                                         }
                                 }
                         }
-                        const CScreenRect Field = DropdownFieldRect(CScreenRect(bodyX + ZoneX, cursorY, ZoneW - PfDropdownRightInset(panel, r), rh));
+                        const CScreenRect Field = TopLevelDropdownField(panel, r, bodyX + ZoneX, cursorY, ZoneW, rh);
                         RenderList(row.type == ERowType::Custom && m_DropdownChild >= 0 ? row.pChildren[m_DropdownChild] : row, Field.m_TopLeft.x, Field.m_TopLeft.y);
                         return;
                 }
@@ -17631,9 +17438,6 @@ bool CClickGui::HitTestRow(vec2 mousePos, int panelIdx, int &outRow, int &outChi
                 // Conditional visibility: skip hidden rows in Functions panel.
                 if(str_comp(g_Panels[panelIdx].pTitle, "Functions") == 0 && !FunctionsRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r))
                         continue;
-		if((str_comp(g_Panels[panelIdx].pTitle, "Pathfinder") == 0 && !PfRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)) ||
-			(str_comp(g_Panels[panelIdx].pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)))
-			continue;
 		if(str_comp(g_Panels[panelIdx].pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r))
 			continue;
 		if((str_comp(g_Panels[panelIdx].pTitle, "TAS") == 0 && !TasRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)) || (str_comp(g_Panels[panelIdx].pTitle, "Dummy Manager") == 0 && !DummyManagerRowVisible(g_Panels[panelIdx].pRows, g_Panels[panelIdx].rowCount, r)))
@@ -17807,7 +17611,7 @@ void CClickGui::ApplyInputCommit(void *pRowVoid)
 		*pRow->m_pConfig = std::clamp(str_toint(pRow->m_aInputBuf), (int)pRow->min, (int)pRow->max);
 		return;
 	}
-        if(pRow == &g_RtPathfinderRows[5])
+        if(pRow == &g_RtPathfinderRows[RT_PF_ROW_TARGET_ID])
         {
                 g_Config.m_KxRtPfTargetId = str_toint(pRow->m_aInputBuf);
                 return;
@@ -18621,7 +18425,6 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
         // Previously: YGNodeNew + YGNodeCalculateLayout every frame (240/sec).
         // Now: only on actual layout changes.
         const bool isFunctionsPanel = (str_comp(panel.pTitle, "Functions") == 0);
-        const bool isPathfinderPanel = (str_comp(panel.pTitle, "Pathfinder") == 0);
         const bool isCodeExecPanel = (str_comp(panel.pTitle, "Code Execution (Lua)") == 0);
 
         // Build the layout signature: hash of (row index, child included?) bits.
@@ -18634,9 +18437,6 @@ void CClickGui::RenderPanel(int panelIdx, vec2 pos, float alpha)
                 const SRow &row = panel.pRows[r];
                 if(isFunctionsPanel && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-		if((isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
-			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
-			continue;
 		if(str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
 		if(isCodeExecPanel)
@@ -18740,9 +18540,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                                 SRow &row = panel.pRows[r];
                                 if(isFunctionsPanel && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                                         continue;
-		if((isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
-			(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
-			continue;
 		if(isCodeExecPanel && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 			continue;
 		if(str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r))
@@ -18857,9 +18654,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
         {
                 SRow &row = panel.pRows[r];
                 if(isFunctionsPanel && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
-                        continue;
-                if((isPathfinderPanel && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
-                        (str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
                         continue;
                 if(isCodeExecPanel && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
@@ -19099,9 +18893,6 @@ if((str_comp(row.pName, "Smart Dummy Switch") == 0 && !BindsChildVisible(row.pCh
                 // Conditional visibility: skip hidden rows in Functions panel.
                 if(str_comp(panel.pTitle, "Functions") == 0 && !FunctionsRowVisible(panel.pRows, panel.rowCount, r))
                         continue;
-	if((str_comp(panel.pTitle, "Pathfinder") == 0 && !PfRowVisible(panel.pRows, panel.rowCount, r)) ||
-		(str_comp(panel.pTitle, "Real-Time Pathfinder") == 0 && !RtPfRowVisible(panel.pRows, panel.rowCount, r)))
-		continue;
 	if(str_comp(panel.pTitle, "Code Execution (Lua)") == 0 && !CodeExecRowVisible(panel.pRows, panel.rowCount, r))
 		continue;
 	if(str_comp(panel.pTitle, "TAS") == 0 && !TasRowVisible(panel.pRows, panel.rowCount, r))

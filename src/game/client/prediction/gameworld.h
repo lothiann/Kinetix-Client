@@ -16,6 +16,23 @@ class CEntity;
 class CMapBugs;
 class CRtPfSimulationSnapshot;
 
+// One map-owned beam or mover, never a player's transient weapon laser.
+// Angle is in half degrees; DDNet advances these objects every 0.15s.
+struct SMapMotion
+{
+	int m_Cell = 0, m_Layer = 0, m_Kind = 0, m_Side = 0, m_Number = 0;
+	vec2 m_Pos{}, m_Vel{}, m_End{};
+	int m_Angle = 0, m_Turn = 0, m_Length = 0, m_MaxLength = 0, m_Speed = 0, m_Remainder = 0;
+	int m_Target = -1, m_LastFire = 0;
+	bool m_Enabled = true, m_Observed = false;
+
+	bool SameSource(const SMapMotion &Other) const;
+	bool IsLight() const;
+	bool Moving() const;
+	void Advance(const CCollision &Collision, int Steps);
+	void Clip(const CCollision &Collision);
+};
+
 class CGameWorld
 {
 public:
@@ -50,6 +67,8 @@ public:
 		int m_ClAntiPingPlayers = 0;
 		int m_ClPredictEvents = 0;
 		int m_SndEnable = 0;
+		int m_PlasmaRange = 0;
+		int m_PlasmaPerSec = 0;
 
 		bool operator==(const SPredictionConfig &) const = default;
 	};
@@ -128,6 +147,12 @@ public:
 	void NetCharAdd(int ObjId, CNetObj_Character *pChar, CNetObj_DDNetCharacter *pExtended, int GameTeam, bool IsLocal);
 	void NetObjAdd(int ObjId, int ObjType, const void *pObjData, const CNetObj_EntityEx *pDataEx);
 	void ResetDoorCollision();
+	// Only private simulation worlds opt in. Live prediction supplies observations.
+	void PrepareMapTimeline();
+	void AdvanceMapPhase(int Steps);
+	void RestoreMapTimeline(const std::vector<SMapMotion> &vObjects);
+	const std::vector<SMapMotion> &MapTimeline() const { return m_vMapTimeline; }
+	int NextMapPhase(const std::vector<SMapMotion> &vRecorded, int RecordedTick, int Earliest) const;
 	void NetObjEnd();
 	void CopyWorld(CGameWorld *pFrom);
 	void CopyWorldIsolated(const CGameWorld *pFrom);
@@ -190,6 +215,15 @@ public:
 
 private:
 	friend class CRtPfSimulationSnapshot;
+	struct SLightSample
+	{
+		vec2 m_Pos, m_End;
+		int m_Tick;
+	};
+	std::vector<SLightSample> m_vLightSamples;
+	std::vector<SMapMotion> m_vMapTimeline;
+	void TickMapTimeline();
+	void UpdateMapTargets();
 	// Snapshot worlds are private to CRtPfSimulationSnapshot and never ticked:
 	// their immutable tuning can be shared with the epoch's other checkpoints.
 	bool CopyWorldForSimulation(const CGameWorld &From, bool ForSnapshot);

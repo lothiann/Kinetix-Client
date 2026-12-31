@@ -38,11 +38,12 @@ namespace
 			Net core{};
 			int jumps = 0;
 			vec2 prev{};
-			vec2 exactVel{}, exactHookPos{}, exactHookDir{};
+			vec2 exactVel{}, exactHookPos{}, exactHookDir{}, hookBase{};
 			int start = -1, finish = -1, pending = 0, raceFinish = -1;
 			int freeze = 0, freezeStart = 0, jumpLimit = 2, checkpoint = 0, shots = 0;
 			int airAge = -1;
-			bool onIce = false, jetpack = false, endless = false, live = false, deep = false;
+			bool rifle = false;
+			bool onIce = false, jetpack = false, endless = false, live = false, deep = false, teleHook = false;
 			bool immobilized() const { return freeze || deep; }
 			bool spareJump() const { return !endless && !immobilized() && !live && jumpLimit > 0 && !(core.m_Jumped & 2); }
 			vec2 pos() const { return vec2(core.m_X, core.m_Y); }
@@ -258,7 +259,7 @@ namespace
 			std::vector<std::vector<Pad>> rows;
 
 			explicit Surfaces(int w, int h) : columns(w), rows(h) {}
-			bool build(const CCollision &map, const std::vector<uint8_t> &open, int w, int h, const Run &run)
+			bool build(const CCollision &map, const std::vector<uint8_t> &open, int w, int h, const Run &run, vec2 origin)
 			{
 				for(int y = 3; y < h; ++y)
 				{
@@ -268,7 +269,7 @@ namespace
 					for(int x = 0; x <= w; ++x)
 					{
 						const int k = x + w * y;
-						const bool solid = x < w && map.CheckPoint(vec2(32 * x + 16, 32 * y + 16)) && open[k - w] && open[k - 2 * w];
+						const bool solid = x < w && map.CheckPoint(origin + vec2(32 * x + 16, 32 * y + 16)) && open[k - w] && open[k - 2 * w];
 						const bool usable = solid && open[k - 3 * w];
 						if(solid)
 							columns[x].push_back({y, usable ? 1.f : .55f});
@@ -276,7 +277,7 @@ namespace
 							begin = x;
 						if(!usable && begin >= 0)
 						{
-							rows[y].push_back({float(32 * begin - 10), float(32 * x + 10), float(y * 32 - 17)});
+							rows[y].push_back({origin.x + 32 * begin - 10, origin.x + 32 * x + 10, origin.y + y * 32 - 17});
 							begin = -1;
 						}
 					}
@@ -298,6 +299,7 @@ namespace
 		{
 			Run &run;
 			const CCollision &map;
+			const SPfSearchGrid grid;
 			const int w, h;
 			std::vector<float> dist;
 			std::vector<int> aim;
@@ -311,19 +313,26 @@ namespace
 				if(!surfaceIndex)
 				{
 					auto index = std::make_unique<Surfaces>(w, h);
-					if(!index->build(map, open, w, h, run))
+					if(!index->build(map, open, w, h, run, grid.m_Origin))
 						return nullptr;
 					surfaceIndex = std::move(index);
 				}
 				return surfaceIndex.get();
 			}
-			bool crossings = false;
-			std::vector<uint8_t> blocked;
+			bool crossings = false, trialIce = false;
+			const bool hookPortals = map.HasHookTeleIns();
+			std::vector<uint8_t> blocked, paintedFinish;
 			std::array<bool, 256> valid{};
-			vec2 center(int i) const { return vec2((i % w) * 32 + 16, (i / w) * 32 + 16); }
-			int cell(vec2 p) const { return std::clamp((int)(p.x / 32), 0, w - 1) + w * std::clamp((int)(p.y / 32), 0, h - 1); }
+			vec2 center(int i) const { return grid.Center(i); }
+			int cell(vec2 p) const { return grid.Cell(p); }
+			int physical(int i) const { return grid.Physical(map, i); }
+			bool touches(const std::vector<uint8_t> &mask, vec2 a, vec2 b) const
+			{
+				return !mask.empty() && PfLineTouchesForbidden(mask.data(), w, h, a - grid.m_Origin, b - grid.m_Origin);
+			}
 			static bool wall(int t) { return t == TILE_SOLID || t == TILE_NOHOOK || t == TILE_DEATH; }
 			static bool ice(int t) { return t == TILE_FREEZE || t == TILE_DFREEZE || t == TILE_LFREEZE; }
+			bool unfreeze(int k) const { return map.GetTileIndex(physical(k)) == TILE_UNFREEZE || map.GetFrontTileIndex(physical(k)) == TILE_UNFREEZE; }
 
 			// Static stoppers constrain directed movement, not tile occupancy.
 			// Switch-dependent restrictions still belong to each native world.
@@ -333,7 +342,7 @@ namespace
 				for(int i = 0; i < w * h; ++i)
 				{
 					const auto stop = [](int t) { return t == TILE_STOP || t == TILE_STOPS || t == TILE_STOPA; };
-					if(!stop(map.GetTileIndex(i)) && !stop(map.GetFrontTileIndex(i)))
+					if(!stop(map.GetTileIndex(physical(i))) && !stop(map.GetFrontTileIndex(physical(i))))
 						continue;
 					if(stopperNear.empty())
 						stopperNear.resize(w * h);
@@ -374,7 +383,7 @@ namespace
 			{
 				return (open[a] && open[b]) || (frozen[a] && frozen[b]);
 			}
-			Field(Run &exec, World &root) : run(exec), map(*root.Collision()), w(map.GetWidth()), h(map.GetHeight()), dist(w * h, INF), open(w * h), enter(w * h), frozen(w * h)
+			Field(Run &exec, World &root) : run(exec), map(*root.Collision()), grid(map, run.context), w(grid.m_Width), h(grid.m_Height), dist(w * h, INF), open(w * h), enter(w * h), frozen(w * h)
 			{
 				findStoppers();
 				build(root);
@@ -382,8 +391,10 @@ namespace
 			void build(World &root)
 			{
 				const auto &ctx = run.context;
-				if(ctx.pForbiddenGrid && std::any_of(ctx.pForbiddenGrid, ctx.pForbiddenGrid + w * h, [](unsigned char v) { return v != 0; }))
-					blocked.assign(ctx.pForbiddenGrid, ctx.pForbiddenGrid + w * h);
+				if(!ctx.vOutsideForbidden.empty() || (ctx.pForbiddenGrid && std::any_of(ctx.pForbiddenGrid, ctx.pForbiddenGrid + map.GetWidth() * map.GetHeight(), [](unsigned char v) { return v != 0; })))
+					blocked = grid.Mask(ctx.pForbiddenGrid, ctx.vOutsideForbidden);
+				if(!ctx.TargetValid && ctx.pCustomFinishGrid)
+					paintedFinish = grid.Mask(ctx.pCustomFinishGrid, ctx.vOutsideFinish);
 				std::array<std::vector<int>, 256> arrivals;
 				std::vector<uint8_t> leave(w * h);
 				const bool hasRandom = root.m_Core.m_pPrng != nullptr;
@@ -414,7 +425,7 @@ namespace
 						q.emplace(d, i);
 					}
 				};
-				std::vector<int> rim;
+				std::vector<int> rim, releases, deepReleases;
 				std::vector<uint8_t> seen(w * h);
 				auto expose = [&](int i) {
 					if(!seen[i])
@@ -427,21 +438,26 @@ namespace
 				{
 					if((i & 4095) == 0 && run.cancelled())
 						return;
-					int g = map.GetTileIndex(i), f = map.GetFrontTileIndex(i);
-					if(wall(g) || wall(f) || (!blocked.empty() && blocked[i]) || map.IsCheckTeleport(i) || map.IsCheckEvilTeleport(i))
+					const int tile = physical(i);
+					int g = map.GetTileIndex(tile), f = map.GetFrontTileIndex(tile);
+					if(wall(g) || wall(f) || (!blocked.empty() && blocked[i]) || map.IsCheckTeleport(tile) || map.IsCheckEvilTeleport(tile))
 						continue;
-					int num = map.IsTeleport(i) + map.IsEvilTeleport(i);
+					int num = map.IsTeleport(tile) + map.IsEvilTeleport(tile);
 					if(num && !valid[num])
 						continue;
 					frozen[i] = ice(g) || ice(f);
 					open[i] = !frozen[i];
+					if(open[i] && (g == TILE_UNFREEZE || f == TILE_UNFREEZE))
+						releases.push_back(i);
+					if(open[i] && (g == TILE_DUNFREEZE || f == TILE_DUNFREEZE))
+						deepReleases.push_back(i);
 					if(num)
 					{
 						arrivals[num].push_back(i);
 						enter[i] = num;
 					}
 					if(ctx.TargetValid            ? i == cell(ctx.TargetPoint) || distance(center(i), ctx.TargetPoint) <= ctx.GoalRadius :
-						ctx.pCustomFinishGrid ? ctx.pCustomFinishGrid[i] != 0 :
+						ctx.pCustomFinishGrid ? paintedFinish[i] != 0 :
 									g == TILE_FINISH || f == TILE_FINISH)
 					{
 						if(frozen[i])
@@ -501,38 +517,162 @@ namespace
 						for(size_t i = 0; i < dist.size(); ++i)
 							if(dist[i] < INF / 2)
 								depth[i] = 0;
-
-						// A gravity shaft may have a side entry above deep freeze.
-						// Start at a real deep-unfreeze tile and find dry approaches
-						// to that column. Only cross() can confirm the actual fall.
-						for(int exit = 0; exit < w * h; ++exit)
+					}
+					auto approach = [&](int from, int iceCell) {
+						if(!open[from] || depth[from] != INT_MAX || enter[from] || !movement(from, iceCell))
+							return;
+						depth[from] = wave + 1;
+						shore[from] = iceCell;
+						dist[from] = 0;
+						q.emplace(0, from);
+					};
+					// A shaft can be capped: look for side entrances above its throat.
+					// Air between two frozen sections need not restore control. Only
+					// cross() can confirm the flight from the actual approach world.
+					auto shafts = [&](const std::vector<int> &exits, bool deep) {
+						for(int exit : exits)
 						{
-							if((exit & 4095) == 0 && !run.active())
+							if(!run.active())
 								return;
-							if(depth[exit] != 0 || (map.GetTileIndex(exit) != TILE_DUNFREEZE && map.GetFrontTileIndex(exit) != TILE_DUNFREEZE))
+							if(depth[exit] != wave || enter[exit])
 								continue;
 							bool through = false;
 							for(int j = exit - w; j >= 0 && (open[j] || frozen[j]) && !enter[j] && movement(j, j + w); j -= w)
 							{
-								through |= map.GetTileIndex(j) == TILE_DFREEZE || map.GetFrontTileIndex(j) == TILE_DFREEZE;
-								if(!through || !frozen[j])
-									continue;
-								for(int k : {j - w, j - 1, j + 1})
+								if(!frozen[j])
 								{
-									if(k < 0 || k >= w * h || std::abs(j % w - k % w) + std::abs(j / w - k / w) != 1 || !open[k] || enter[k] || depth[k] != INT_MAX || !movement(k, j))
-										continue;
-									shore[k] = j;
-									depth[k] = 1;
-									dist[k] = 0;
-									q.emplace(0, k);
+									if(!deep && depth[j] != wave && !(through && depth[j] < wave))
+										break;
+									continue;
+								}
+								const bool deepTile = map.GetTileIndex(physical(j)) == TILE_DFREEZE || map.GetFrontTileIndex(physical(j)) == TILE_DFREEZE;
+								if(deepTile && !deep)
+									break;
+								if(deep)
+									through |= deepTile;
+								else if(j % w > 0 && j % w + 1 < w)
+									through |= map.CheckPoint(center(j - 1)) && map.CheckPoint(center(j + 1));
+								if(!through)
+									continue;
+								if(j >= w)
+									approach(j - w, j);
+								// A capped shaft can have a horizontal frozen run between
+								// its throat and the dry takeoff. Only cross() can verify it.
+								for(int step : {-1, 1})
+								{
+									int k = j;
+									while(k % w + step >= 0 && k % w + step < w)
+									{
+										const int next = k + step;
+										if(!frozen[next] || deep)
+										{
+											approach(next, k);
+											break;
+										}
+										if(enter[next] || !movement(next, k) || map.GetTileIndex(physical(next)) == TILE_DFREEZE || map.GetFrontTileIndex(physical(next)) == TILE_DFREEZE)
+											break;
+										k = next;
+									}
 								}
 							}
 						}
-						if(!q.empty())
+					};
+					// A frozen evil outlet can feed a vertical drop without a dry
+					// landing at its mouth. Only nominate the approach; cross() must
+					// still carry the tee through the teleport to a real thaw.
+					if(map.TeleLayer())
+					{
+						for(int exit : releases)
 						{
-							++wave;
-							continue;
+							if(depth[exit] != wave || enter[exit])
+								continue;
+							for(int k = exit - w; k >= 0 && !enter[k] && (frozen[k] || open[k]) && movement(k, k + w); k -= w)
+							{
+								if(!run.active())
+									return;
+								const int n = leave[k];
+								if(!n || !frozen[k] || root.Collision()->TeleOuts(n - 1).size() != 1)
+									continue;
+								for(int inlet : arrivals[n])
+								{
+									if(!frozen[inlet] || !map.IsEvilTeleport(physical(inlet)))
+										continue;
+									int top = inlet;
+									while(top >= w && frozen[top - w] && !enter[top - w] && movement(top - w, top))
+										top -= w;
+									if(top >= w)
+										approach(top - w, top);
+								}
+							}
 						}
+					}
+					shafts(deepReleases, true);
+					shafts(releases, false);
+					if(!q.empty())
+					{
+						++wave;
+						continue;
+					}
+					// A thin wall can lead to a dead end while a wider passage
+					// opens above an unfreeze tile. Find dry approaches to those
+					// landing columns before expanding the generic shoreline.
+					// No cost or trajectory is assigned to the frozen span.
+					for(int exit : releases)
+					{
+						if(!run.active())
+							return;
+						for(int to = exit; to >= 0 && open[to] && !enter[to] && depth[to] == wave && (to == exit || movement(to, to + w)); to -= w)
+						{
+							for(int step : {-w, -1, 1})
+							{
+								int k = to;
+								auto inside = [&]() { return step == -w ? k >= w : k % w + step >= 0 && k % w + step < w; };
+								while(inside() && frozen[k + step] && !enter[k + step] && movement(k + step, k))
+									k += step;
+								if(k == to || !inside())
+									continue;
+								approach(k + step, k);
+							}
+						}
+					}
+					if(!q.empty())
+					{
+						++wave;
+						continue;
+					}
+					// Look back from a release for upward entries and horizontal
+					// flights across multiple ice strips in the same exit room.
+					for(int exit : releases)
+					{
+						if(!run.active())
+							return;
+						if(depth[exit] != wave || enter[exit])
+							continue;
+						for(int step : {-1, 1, w})
+						{
+							int bands = 0;
+							for(int k = exit; step == w ? k < w * (h - 1) : k % w + step >= 0 && k % w + step < w; k += step)
+							{
+								const int j = k + step;
+								if(enter[j] || !movement(j, k))
+									break;
+								if(frozen[j])
+								{
+									bands += !frozen[k];
+									continue;
+								}
+								if(depth[j] == wave)
+									continue;
+								if((bands > 1 || step == w) && frozen[k])
+									approach(j, k);
+								break;
+							}
+						}
+					}
+					if(!q.empty())
+					{
+						++wave;
+						continue;
 					}
 					if(cursor == rim.size())
 						break;
@@ -627,7 +767,10 @@ namespace
 				if(!c || c->m_FreezeTime < 0)
 					return false;
 				const auto &a = *c->Core();
-				if(a.m_NewHook || (!crossings && (c->m_FreezeTime || a.m_IsInFreeze || a.m_LiveFrozen || a.m_DeepFrozen)))
+				if(!crossings && !trialIce && (c->m_FreezeTime || a.m_IsInFreeze || a.m_LiveFrozen || a.m_DeepFrozen))
+					return false;
+				if(a.m_NewHook && (!std::isfinite(a.m_HookTeleBase.x) || !std::isfinite(a.m_HookTeleBase.y) ||
+							  std::abs(a.m_HookTeleBase.x) >= 1.e7f || std::abs(a.m_HookTeleBase.y) >= 1.e7f))
 					return false;
 				if(!std::isfinite(a.m_Pos.x) || !std::isfinite(a.m_Pos.y) || std::abs(a.m_Pos.x) >= 1.e7f || std::abs(a.m_Pos.y) >= 1.e7f ||
 					c->m_Pos != a.m_Pos || c->GameLayerClipped(a.m_Pos) || !std::isfinite(a.m_Vel.x) || !std::isfinite(a.m_Vel.y) ||
@@ -638,9 +781,15 @@ namespace
 					std::abs(a.m_HookDir.x) > 100000.f || std::abs(a.m_HookDir.y) > 100000.f ||
 					!std::isfinite(c->m_PrevPos.x) || !std::isfinite(c->m_PrevPos.y) || distance(c->m_PrevPos, a.m_Pos) > 1.e6f)
 					return false;
+				// HandleNinja moves the core before TickDeferred sets the final
+				// position. Include that extra sweep in the forbidden-zone check.
+				if(!blocked.empty() && a.m_ActiveWeapon == WEAPON_NINJA && a.m_Ninja.m_CurrentMoveTime > 0 &&
+					world.GameTick() > run.context.SimStartTick && touches(blocked, s.pos(), c->m_PrevPos))
+					return false;
 				a.Write(&s.core);
 				s.jumps = a.m_JumpedTotal;
 				s.jumpLimit = a.m_Jumps;
+				s.rifle = run.context.UseWeapons && c->GetWeaponGot(WEAPON_LASER);
 				s.jetpack = a.m_Jetpack;
 				s.endless = a.m_EndlessJump;
 				s.live = a.m_LiveFrozen;
@@ -663,6 +812,10 @@ namespace
 				s.exactVel = a.m_Vel;
 				s.exactHookPos = a.m_HookPos;
 				s.exactHookDir = a.m_HookDir;
+				// After a portal the hook range is measured from the exit, not the tee.
+				// These two fields are not part of CNetObj_CharacterCore.
+				s.teleHook = a.m_NewHook;
+				s.hookBase = a.m_NewHook ? a.m_HookTeleBase : vec2(0, 0);
 				s.pending = 0;
 				const vec2 pos = s.pos();
 				if(a.m_Pos != pos || pos != c->m_Pos)
@@ -674,7 +827,7 @@ namespace
 					validTile = true;
 					for(int t : {map.GetTileIndex(i), map.GetFrontTileIndex(i)})
 					{
-						if(t == TILE_DEATH || (!crossings && ice(t)))
+						if(t == TILE_DEATH || (!crossings && !trialIce && ice(t)))
 							return false;
 						s.onIce |= ice(t);
 						start |= t == TILE_START;
@@ -684,9 +837,9 @@ namespace
 						return false;
 					if(int n = map.IsTeleport(i) + map.IsEvilTeleport(i))
 					{
-						if(!valid[n] || (!blocked.empty() && blocked[i]))
+						if(!valid[n])
 							return false;
-						s.pending = i + 1;
+						s.pending = (grid.Extended() ? cell(map.GetPos(i)) : i) + 1;
 					}
 					return true;
 				};
@@ -707,7 +860,7 @@ namespace
 					for(int j = 0; j < count; ++j)
 						if(!check(ids[j]))
 							return false;
-				if(!blocked.empty() && PfLineTouchesForbidden(blocked.data(), w, h, s.prev, pos))
+				if(touches(blocked, s.prev, pos))
 					return false;
 				constexpr float d = CCharacterCore::PhysicalSize() / 3.f;
 				for(float x : {-d, d})
@@ -731,7 +884,7 @@ namespace
 				if(ctx.TargetValid)
 					end = distance(pos, ctx.TargetPoint) <= ctx.GoalRadius;
 				else if(ctx.pCustomFinishGrid)
-					end = PfLineTouchesForbidden(ctx.pCustomFinishGrid, w, h, s.prev, pos);
+					end = touches(paintedFinish, s.prev, pos);
 				if(start)
 					s.start = tick;
 				if(end && (ctx.TargetValid || ctx.pCustomFinishGrid || !start))
@@ -776,7 +929,7 @@ namespace
 
 		struct Key
 		{
-			std::array<int, 19> v;
+			std::array<int, 21> v;
 			bool operator==(const Key &other) const { return v == other.v; }
 		};
 		struct Hash
@@ -797,7 +950,8 @@ namespace
 			return {{q(c.m_X, 6), q(c.m_Y, 6), q(c.m_VelX, 768), q(c.m_VelY, 768), c.m_Jumped, s.jumps, c.m_HookState,
 				shot ? q(c.m_HookX - c.m_X, 8) : 0, shot ? q(c.m_HookY - c.m_Y, 8) : 0,
 				flying ? q(c.m_HookDx, 32) : 0, flying ? q(c.m_HookDy, 32) : 0, flying ? c.m_HookTick / 4 : 0, s.start >= 0, s.pending,
-				s.freeze, s.freezeStart, s.jumpLimit, s.checkpoint, int(s.onIce) | (s.jetpack << 1) | (s.endless << 2) | (s.live << 3) | (s.deep << 4)}};
+				s.freeze, s.freezeStart, s.jumpLimit, s.checkpoint, int(s.onIce) | (s.jetpack << 1) | (s.endless << 2) | (s.live << 3) | (s.deep << 4) | (s.teleHook << 5),
+				std::bit_cast<int>(s.hookBase.x), std::bit_cast<int>(s.hookBase.y)}};
 		}
 		// Search on the spawn side of a real gate. A runway is a free horizontal
 		// stretch feeding the gate, with a vertical drop somewhere along its length.
@@ -816,7 +970,7 @@ namespace
 			}
 			bool start(int i) const
 			{
-				return f.map.GetTileIndex(i) == TILE_START || f.map.GetFrontTileIndex(i) == TILE_START;
+				return f.map.GetTileIndex(f.physical(i)) == TILE_START || f.map.GetFrontTileIndex(f.physical(i)) == TILE_START;
 			}
 			std::vector<float> walk(int source, bool crossStart = false, bool reverse = false) const
 			{
@@ -900,7 +1054,7 @@ namespace
 							int support = y;
 							for(int a = std::max(x - 12, 0); a <= std::min(f.w - 1, x + 12); ++a)
 								for(int b = std::max(1, top); b < support; ++b)
-									if(f.map.GetTileIndex(a + b * f.w) == TILE_SOLID || f.map.GetFrontTileIndex(a + b * f.w) == TILE_SOLID)
+									if(f.map.GetTileIndex(f.physical(a + b * f.w)) == TILE_SOLID || f.map.GetFrontTileIndex(f.physical(a + b * f.w)) == TILE_SOLID)
 									{
 										support = b;
 										break;
@@ -963,18 +1117,21 @@ namespace
 		{
 			std::vector<Input> inputs;
 			std::vector<Trace> path;
+			int phase = 0; // whole map updates from the captured root, never input ticks
 			static bool same(const Trace &a, const Trace &b)
 			{
 				return a.start == b.start && a.finish == b.finish && a.prev == b.prev && a.pending == b.pending && a.jumps == b.jumps &&
 				       a.freeze == b.freeze && a.freezeStart == b.freezeStart && a.jumpLimit == b.jumpLimit && a.onIce == b.onIce && a.shots == b.shots &&
-				       a.jetpack == b.jetpack && a.endless == b.endless && a.live == b.live && a.deep == b.deep && a.checkpoint == b.checkpoint && a.airAge == b.airAge &&
+				       a.rifle == b.rifle && a.jetpack == b.jetpack && a.endless == b.endless && a.live == b.live && a.deep == b.deep && a.checkpoint == b.checkpoint && a.airAge == b.airAge &&
 				       a.exactVel == b.exactVel && a.exactHookPos == b.exactHookPos && a.exactHookDir == b.exactHookDir &&
+				       a.teleHook == b.teleHook && a.hookBase == b.hookBase &&
 				       a.raceFinish == b.raceFinish && !std::memcmp(&a.core, &b.core, sizeof(a.core));
 			}
 			bool replay(World &w, const Field &f) const
 			{
 				if(inputs.size() + 1 != path.size())
 					return false;
+				w.AdvanceMapPhase(phase);
 				Trace s;
 				for(size_t i = 0; i < path.size(); ++i)
 				{
@@ -1051,6 +1208,135 @@ namespace
 		}
 		namespace Window
 		{
+			// Look for a shorter crossing within the same dry component, without
+			// replacing any dry edges. Rank trials by the arc they could skip;
+			// only the actual race clock can replace the incumbent.
+			struct Bypass
+			{
+				int entry = -1, exit = -1, begin = -1;
+				float gain = 0.f;
+
+				static void find(const Field &f, const Plan &path, int keep, std::vector<Bypass> &choices)
+				{
+					const int n = int(path.inputs.size());
+					const int start = std::max(keep, path.path.back().start);
+					if(start >= n)
+						return;
+					std::vector<float> arc(n + 1);
+					std::vector<int> near(f.dist.size(), -1);
+					bool armed = false;
+					for(int t = start; t <= n; ++t)
+					{
+						const auto &s = path.path[t];
+						if(t > start)
+							arc[t] = arc[t - 1] + distance(s.pos(), path.path[t - 1].pos());
+						if(s.onIce || s.immobilized() || s.pending)
+							continue;
+						armed |= s.rifle;
+						near[f.cell(s.pos())] = t;
+					}
+					auto nearest = [&](int cell) {
+						int best = -1;
+						float range = 320.f;
+						for(int y = std::max(0, cell / f.w - 10); y <= std::min(f.h - 1, cell / f.w + 10); ++y)
+							for(int x = std::max(0, cell % f.w - 10); x <= std::min(f.w - 1, cell % f.w + 10); ++x)
+							{
+								const int i = y * f.w + x, t = near[i];
+								if(t < 0 || f.level(i) != f.level(cell))
+									continue;
+								const float d = distance(path.path[t].pos(), f.center(cell));
+								if(d < range)
+								{
+									range = d;
+									best = t;
+								}
+							}
+						return best;
+					};
+					for(int target = 0; target < f.w * f.h; ++target)
+					{
+						if((target & 4095) == 0 && !f.run.active())
+							return;
+						if(!f.open[target] || f.enter[target] || f.dist[target] >= INF / 2)
+							continue;
+						const bool pad = f.unfreeze(target);
+						if(!pad && !armed)
+							continue;
+						for(int step : {-f.w, f.w, -1, 1})
+						{
+							int i = target;
+							bool ice = false;
+							for(;;)
+							{
+								if((step == 1 && i % f.w == f.w - 1) || (step == -1 && i % f.w == 0) ||
+									(step == f.w && i >= f.w * (f.h - 1)) || (step == -f.w && i < f.w))
+									break;
+								const int k = i + step;
+								if(f.enter[k] || (!ice && !pad && !f.frozen[k]) || !f.movement(k, i))
+									break;
+								if(f.frozen[k])
+								{
+									if(f.map.GetTileIndex(f.physical(k)) != TILE_FREEZE && f.map.GetFrontTileIndex(f.physical(k)) != TILE_FREEZE)
+										break;
+									ice = true;
+									i = k;
+									continue;
+								}
+								if(!f.open[k] || f.level(k) != f.level(target) || f.dist[k] >= INF / 2)
+									break;
+								if(!ice)
+								{
+									i = k;
+									continue;
+								}
+								const float span = distance(f.center(k), f.center(target));
+								if(f.dist[k] <= f.dist[target] + span)
+									break;
+								const int a = nearest(k), b = nearest(target);
+								if(a < start || b <= a || (!pad && !path.path[a].rifle))
+									break;
+								const float saving = arc[b] - arc[a] - distance(path.path[a].pos(), f.center(k)) - span - distance(f.center(target), path.path[b].pos());
+								if(saving <= 0)
+									break;
+								int from = a;
+								while(from > start && arc[a] - arc[from] < 512.f && !path.path[from - 1].immobilized() && !path.path[from - 1].pending && !path.path[from - 1].onIce && (pad || path.path[from - 1].rifle))
+									--from;
+								if(f.level(f.cell(path.path[from].pos())) == f.level(k))
+									choices.push_back({k, target, from, saving});
+								break;
+							}
+						}
+					}
+				}
+
+				bool overlaps(const Field &f, const Bypass &other) const
+				{
+					return distance(f.center(entry), f.center(other.entry)) < 192.f && distance(f.center(exit), f.center(other.exit)) < 192.f;
+				}
+
+				// Group parallel openings before ordering them along the race. Arc
+				// savings select trials, never the winner of a race.
+				static std::vector<Bypass> openings(const Field &f, const Plan &path, int keep)
+				{
+					std::vector<Bypass> choices, groups;
+					find(f, path, keep, choices);
+					auto value = [&](const Bypass &cut) { return cut.gain / distance(f.center(cut.entry), f.center(cut.exit)); };
+					std::stable_sort(choices.begin(), choices.end(), [&](const auto &a, const auto &b) { return value(a) > value(b); });
+					for(const auto &cut : choices)
+					{
+						if(!f.run.active())
+							return {};
+						auto same = std::find_if(groups.begin(), groups.end(), [&](const auto &other) { return cut.overlaps(f, other); });
+						if(same == groups.end())
+							groups.push_back(cut);
+						else if(f.unfreeze(cut.exit) && !f.unfreeze(same->exit))
+							*same = cut;
+					}
+					std::stable_sort(groups.begin(), groups.end(), [](const auto &a, const auto &b) { return a.begin < b.begin; });
+					return groups;
+				}
+			};
+
 			// Compare the cost of reaching each supply with the length of the
 			// race left to exploit it. A detour entirely before Start costs no
 			// race ticks. This decision needs no previous run or recorded inputs.
@@ -1068,8 +1354,9 @@ namespace
 					for(auto *e = w.FindFirst(World::ENTTYPE_PICKUP); e; e = e->TypeNext())
 					{
 						const auto *p = static_cast<CPickup *>(e);
-						const int id = p->Subtype();
-						if(p->Type() != POWERUP_WEAPON || p->InDDNetTile() || (id != WEAPON_SHOTGUN && id != WEAPON_GRENADE) ||
+						const bool ninja = p->Type() == POWERUP_NINJA;
+						const int id = ninja ? WEAPON_NINJA : p->Subtype();
+						if((!ninja && (p->Type() != POWERUP_WEAPON || (id != WEAPON_SHOTGUN && id != WEAPON_GRENADE && id != WEAPON_LASER))) || p->InDDNetTile() ||
 							local(w)->GetWeaponGot(id) || local(w)->GetWeaponGot(WEAPON_GRENADE))
 							continue;
 						const int k = f.cell(p->GetPos());
@@ -1084,9 +1371,69 @@ namespace
 						const bool before = !spawn.empty() && spawn[k] < INF / 2;
 						const float detour = before ? .015f * spawn[k] : std::max(0.f, open[k] + f.dist[k] - f.dist[from]);
 						const float saving = (id == WEAPON_GRENADE ? .18f : .09f) * f.dist[k] - detour;
-						if(saving > value)
+						if(saving > value && (id != WEAPON_LASER || f.crossings))
 							*this = {id, k, before, saving};
 					}
+				}
+
+				// A dry walk from spawn cannot see through a forced flight. Search
+				// backwards from each pickup to a controllable point on a later bank.
+				// Field distances reset at each crossing; the verified suffix, not
+				// the distance to the next bank, tells us how much race is left.
+				int downstream(const Geometry &geometry, const Plan &plan, int first, const std::vector<int> &tried, int only = -1)
+				{
+					const auto &f = geometry.f;
+					const int last = int(plan.inputs.size());
+					int begin = last;
+					for(auto *e = f.run.context.pBaseWorld->FindFirst(World::ENTTYPE_PICKUP); e && f.run.active(); e = e->TypeNext())
+					{
+						const auto *p = static_cast<CPickup *>(e);
+						const int id = p->Subtype();
+						if(p->Type() != POWERUP_WEAPON || (id != WEAPON_SHOTGUN && id != WEAPON_GRENADE) || p->InDDNetTile() || (only >= 0 && id != only))
+							continue;
+						const int k = f.cell(p->GetPos());
+						if(!f.open[k] || f.enter[k] || f.dist[k] >= INF / 2 || std::find(tried.begin(), tried.end(), k) != tried.end())
+							continue;
+						const auto access = geometry.walk(k, true, true);
+						if(access[f.cell(plan.path.front().pos())] < INF / 2)
+							continue;
+						int closest = -1;
+						float best = INF;
+						for(int i = first; i < last; ++i)
+						{
+							const auto &s = plan.path[i];
+							const int j = f.cell(s.pos());
+							if(s.pending || s.onIce || s.immobilized() || f.level(j) != f.level(k) || access[j] >= INF / 2)
+								continue;
+							const float d = access[j] + distance(s.pos(), f.center(j));
+							if(d < best)
+							{
+								best = d;
+								closest = i;
+							}
+						}
+						if(closest < 0)
+							continue;
+						const float detour = std::max(0.f, best + f.dist[k] - f.dist[f.cell(plan.path[closest].pos())]);
+						const float saving = (id == WEAPON_GRENADE ? .18f : .09f) * float(last - closest) * 15.f - detour;
+						if(saving <= 0.f)
+							continue;
+						float lead = 0.f;
+						while(closest > first && lead < 512.f)
+						{
+							const auto &s = plan.path[closest - 1];
+							if(s.pending || s.onIce || s.immobilized() || access[f.cell(s.pos())] >= INF / 2)
+								break;
+							lead += distance(s.pos(), plan.path[closest].pos());
+							--closest;
+						}
+						if(closest < begin || (closest == begin && saving > value))
+						{
+							begin = closest;
+							*this = {id, k, false, saving};
+						}
+					}
+					return begin;
 				}
 			};
 
@@ -1096,7 +1443,15 @@ namespace
 				int wanted = 0, bounce = -1;
 				vec2 origin{}, dir{};
 				vec2 wall{}, beam{};
+				int ninjaStart = 0, dashTicks = 0, oldSpeed = 0, previous = -1;
+				vec2 dashDir{};
+				int bounces = 0;
+				float energy = 0;
 				bool has(int weapon) const { return (owned & (1 << weapon)) != 0; }
+				bool dualBoost(const Run &run) const
+				{
+					return has(WEAPON_SHOTGUN) && has(WEAPON_GRENADE) && !run.context.LivePrefix && !run.context.TargetValid && !run.context.pCustomFinishGrid;
+				}
 				bool operator==(const Load &) const = default;
 				static Load read(World &w)
 				{
@@ -1104,10 +1459,22 @@ namespace
 					if(!tee)
 						return {};
 					Load a;
-					for(int id : {WEAPON_GRENADE, WEAPON_SHOTGUN})
+					for(int id : {WEAPON_GRENADE, WEAPON_SHOTGUN, WEAPON_LASER, WEAPON_NINJA})
 						if(tee->GetWeaponGot(id))
 							a.owned |= 1 << id;
 					a.active = tee->GetActiveWeapon();
+					if(a.active == WEAPON_NINJA && a.has(WEAPON_NINJA))
+					{
+						const auto &ninja = tee->Core()->m_Ninja;
+						a.ninjaStart = ninja.m_ActivationTick;
+						a.previous = tee->GetLastWeapon();
+						if(ninja.m_CurrentMoveTime > 0)
+						{
+							a.dashTicks = ninja.m_CurrentMoveTime;
+							a.oldSpeed = ninja.m_OldVelAmount;
+							a.dashDir = ninja.m_ActivationDir;
+						}
+					}
 					a.reload = tee->GetReloadTimer();
 					a.attack = tee->GetAttackTick();
 					a.fire = tee->GetLatestInput().m_Fire & 63;
@@ -1129,6 +1496,8 @@ namespace
 						a.bounce = p->GetEvalTick();
 						a.wall = p->GetPos();
 						a.beam = p->GetDir();
+						a.bounces = p->GetBounces();
+						a.energy = p->GetEnergy();
 					}
 					return a;
 				}
@@ -1151,7 +1520,9 @@ namespace
 				// reflected target. The cast is only a prefilter; it cannot give velocity.
 				static bool reflect(const CCollision &map, vec2 a, vec2 b, vec2 wish, float reach, Ray &winner)
 				{
-					float best = .55f;
+					// A rifle needs a hit, not a shotgun impulse in a particular direction.
+					const bool rifle = wish == vec2(0, 0);
+					float best = rifle ? -1.f : .55f;
 					for(vec2 axis : {vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1)})
 					{
 						float d = dot(b - a, axis);
@@ -1182,6 +1553,11 @@ namespace
 							float f = std::clamp(dot(b - point, line) / std::max(1.f, dot(line, line)), 0.f, 1.f);
 							if(distance(point + line * f, b) > 20.f)
 								continue;
+							if(rifle)
+							{
+								winner = ray;
+								return true;
+							}
 							float alignment = dot(normalize(point - b), wish);
 							if(alignment > best)
 							{
@@ -1206,9 +1582,9 @@ namespace
 				{
 					size_t h = Hash{}(entry.motion);
 					auto &a = entry.gun;
-					for(int x : {a.owned, a.active, a.reload, a.attack, a.fire, a.since, a.wanted, a.bounce})
+					for(int x : {a.owned, a.active, a.reload, a.attack, a.fire, a.since, a.wanted, a.bounce, a.ninjaStart, a.dashTicks, a.oldSpeed, a.previous, a.bounces})
 						h = (h ^ uint32_t(x)) * 1099511628211ULL;
-					for(float x : {a.origin.x, a.origin.y, a.dir.x, a.dir.y, a.wall.x, a.wall.y, a.beam.x, a.beam.y})
+					for(float x : {a.origin.x, a.origin.y, a.dir.x, a.dir.y, a.wall.x, a.wall.y, a.beam.x, a.beam.y, a.dashDir.x, a.dashDir.y, a.energy})
 						h = (h ^ (x == 0 ? 0u : std::bit_cast<unsigned>(x))) * 1099511628211ULL;
 					return h;
 				}
@@ -1290,6 +1666,9 @@ namespace
 				int finish = 0;
 				std::vector<vec2> points;
 				bool frontier = false;
+				int bypass = -1;
+				int via = -1;
+				bool approach = false;
 
 				Course(const Field &field, const Plan &path, const std::vector<float> &distance) : f(field), ref(path), cost(distance) {}
 
@@ -1349,6 +1728,43 @@ namespace
 					}
 					return true;
 				}
+				// Keep the pickup inside the beam until it clears the bend. The
+				// continuation follows the race field, not the cost to the pickup.
+				void extendPickup(int supply)
+				{
+					const int atPickup = int(points.size()) - 1;
+					int k = supply;
+					for(int i = 0; i < 10; ++i)
+					{
+						int next = k;
+						float best = INF;
+						for(int y = -1; y <= 1; ++y)
+							for(int x = -1; x <= 1; ++x)
+							{
+								if(k % f.w + x < 0 || k % f.w + x >= f.w || k / f.w + y < 0 || k / f.w + y >= f.h)
+									continue;
+								const int j = k + x + y * f.w;
+								if(f.enter[j] || !f.connects(k, j) || f.dist[j] >= f.dist[k] || !f.movement(k, j) || (x && y && !f.diagonal(k + x, k + y * f.w)))
+									continue;
+								const float d = f.dist[j] + (x && y ? 45.254834f : 32.f);
+								if(d < best)
+								{
+									best = d;
+									next = j;
+								}
+							}
+						if(next == k)
+							break;
+						points.push_back(mix(points.back(), f.center(next), .5f));
+						points.push_back(f.center(next));
+						k = next;
+					}
+					if(int(points.size()) - atPickup > 9 && distance(f.center(supply), f.center(k)) > 128.f)
+						via = atPickup;
+					else
+						points.resize(atPickup + 1);
+				}
+
 				bool trace(std::vector<vec2> *steering = nullptr)
 				{
 					const auto &s = ref.path.back();
@@ -1398,6 +1814,8 @@ namespace
 						points.push_back(p);
 					}
 					portal = f.enter[k] != 0;
+					if(pickup == WEAPON_LASER && !portal && f.dist[k] < INF / 2)
+						extendPickup(k);
 					if(points.size() == 1)
 						points.push_back(f.center(k));
 					frontier = &cost == &f.dist && f.crossings && f.shore[k] >= 0;
@@ -1452,6 +1870,7 @@ namespace
 					Load gun;
 					int coast = 0;
 					Thaw thaw{};
+					bool splitFlight = false;
 				};
 				struct Edge
 				{
@@ -1493,6 +1912,17 @@ namespace
 				const bool weapons;
 				int width;
 				int retry = 0;
+				int launchDir = 0;
+				int phase = c.ref.phase;
+				enum class Variation
+				{
+					Standard,
+					Flight,
+					Angle,
+					Pace,
+					Combined,
+				};
+				Variation variation = Variation::Standard;
 				Proposal crossing{};
 				int crossingParent = -1, closeAt = INT_MAX;
 				float crossingScore = INF;
@@ -1591,7 +2021,7 @@ namespace
 							if((c.pos(j).x - end) * d > 0)
 								end = c.pos(j).x;
 						}
-						for(int y = std::max(3, int(base.y) / 32 - 5); y < c.f.h && y * 32 - 17 <= base.y + 305; ++y)
+						for(int y = std::max(3, int(base.y - c.f.grid.m_Origin.y) / 32 - 5); y < c.f.h && c.f.grid.m_Origin.y + y * 32 - 17 <= base.y + 305; ++y)
 							for(const auto &pad : rows[y])
 							{
 								if(pad.y < base.y - 164 || pad.x0 > std::max(end, base.x) + 120 || pad.x1 < std::min(end, base.x) - 120)
@@ -1629,31 +2059,44 @@ namespace
 					const vec2 pos = s.pos(), vel = s.vel();
 					const int steer = pass ? c.ref.inputs[std::min(c.finish - 1, t)].m_Direction : (c.pos(t + 5).x > pos.x ? 1 : -1);
 					const int d = std::abs(vel.x) >= 4 ? (vel.x > 0 ? 1 : -1) : (c.velocity(t + 4).x > 0 ? 1 : -1);
+					// A portal takes its exit direction from the input on the transfer
+					// tick, which can be in the next action after a split flight.
+					const bool flying = c.f.hookPortals && s.core.m_HookState == HOOK_FLYING;
+					const auto &previous = local(*p.world)->GetLatestInput();
+					const int x = flying ? previous.m_TargetX : 0;
+					const int y = flying ? previous.m_TargetY : -1000;
 					for(int k : {d, 0, -d})
 					{
 						add(p, {0, -1000, k, 0, 0});
 						if(!idle)
-							add(p, {0, -1000, k, 0, 1});
+							add(p, {x, y, k, 0, 1});
 						if(jump)
 						{
 							add(p, {0, -1000, k, 1, 0});
 							if(!idle)
-								add(p, {0, -1000, k, 1, 1});
+								add(p, {x, y, k, 1, 1});
 						}
 					}
 					if(!idle)
 						return;
 					const auto &tu = local(*p.world)->Core()->m_Tuning;
+					auto hookTarget = [&](vec2 from, vec2 direction, vec2 &point) {
+						int number = 0;
+						const int tile = c.f.map.IntersectLineTeleHookFast(from + direction * 42.f, from + direction * float(tu.m_HookLength), &point, nullptr, c.f.hookPortals ? &number : nullptr);
+						return tile && tile != TILE_NOHOOK && (tile != TILE_TELEINHOOK || c.f.valid[number]);
+					};
 					auto aim = [&](Ray r, int move) {
 						vec2 point;
-						int tile = c.f.map.IntersectLineTeleHookFast(pos + r.dir * 42.f, pos + r.dir * float(tu.m_HookLength), &point, nullptr);
-						if(tile && tile != TILE_NOHOOK && tile != TILE_TELEINHOOK)
+						if(hookTarget(pos, r.dir, point))
 							add(p, {r.x, r.y, move, 0, 1});
 					};
 					const int step = c.climb || retry || (!pass && c.launch && s.start < 0) ? 2 : FanPhases;
 					for(int j = int((int64_t(p.id) + 1 + pass + retry) % step); j < 36; j += step)
 					{
-						aim(fan[j], d);
+						if(variation == Variation::Angle || variation == Variation::Combined)
+							aim(Fan::aim(Fan::turn(fan[j].dir, variation == Variation::Angle ? .08726646f : -.04363323f)), d);
+						else
+							aim(fan[j], d);
 						if(step == 2 && (d != steer || c.climb || retry))
 							aim(fan[j], -d);
 					}
@@ -1704,8 +2147,7 @@ namespace
 									h = normalize(lo + hi);
 								}
 								vec2 pt;
-								int tile = c.f.map.IntersectLineTeleHookFast(q + hi * 42.f, q + hi * float(tu.m_HookLength), &pt, nullptr);
-								if(!tile || tile == TILE_NOHOOK || tile == TILE_TELEINHOOK)
+								if(!hookTarget(q, hi, pt))
 									continue;
 								float flight = (distance(pt, pos) - 42.f) / std::max(1.f, float(tu.m_HookFireSpeed));
 								if(flight < delay - .05f || flight > delay + 1.05f)
@@ -1724,12 +2166,13 @@ namespace
 					if(t >= c.finish)
 						return;
 					const bool idle = p.s.core.m_HookState == HOOK_IDLE;
+					const bool aimMatters = idle || (c.f.hookPortals && p.s.core.m_HookState == HOOK_FLYING);
 					auto offer = [&](int x, int y, const Input &u) {
 						for(size_t i = begin; i < jobs.size(); ++i)
 						{
 							auto &a = jobs[i].input;
 							if(a.m_Direction == u.m_Direction && a.m_Jump == u.m_Jump && a.m_Hook == u.m_Hook &&
-								(!u.m_Hook || !idle || (a.m_TargetX == x && a.m_TargetY == y)))
+								(!u.m_Hook || !aimMatters || (a.m_TargetX == x && a.m_TargetY == y)))
 								return;
 						}
 						add(p, {x, y, u.m_Direction, u.m_Jump, u.m_Hook});
@@ -1747,10 +2190,20 @@ namespace
 						if(!u.m_Hook)
 							continue;
 						int end = i + 1;
+						bool transferred = false;
 						while(end < c.finish && c.at(end).core.m_HookState == HOOK_FLYING)
+						{
+							transferred |= c.at(end).teleHook;
 							++end;
+						}
 						if(c.at(end).core.m_HookState != HOOK_GRABBED)
 							continue;
+						// The remote anchor is not the direction to the entrance.
+						if(transferred)
+						{
+							offer(u.m_TargetX, u.m_TargetY, u);
+							break;
+						}
 						auto dir = c.at(end).exactHookPos - p.s.pos();
 						if(length(dir) < 12.f)
 							continue;
@@ -1758,9 +2211,89 @@ namespace
 						float shift = std::clamp(9.f / length(dir), .003f, .12f) / std::clamp(pass, 1, FineAimPass);
 						for(const auto &r : {ray, Fan::aim(Fan::turn(ray.dir, shift)), Fan::aim(Fan::turn(ray.dir, -shift))})
 							offer(r.x, r.y, u);
+						if(variation == Variation::Flight || variation == Variation::Combined)
+						{
+							// Decide again after launch, before the hook reaches the wall.
+							for(int direction : {-1, 0, 1})
+							{
+								add(p, {ray.x, ray.y, direction, 0, 1});
+								jobs.back().splitFlight = true;
+							}
+							if(p.s.spareJump())
+								add(p, {ray.x, ray.y, u.m_Direction, 1, 1});
+						}
 						break;
 					}
 				}
+				void dash(const State &p, int fire)
+				{
+					const vec2 wish = c.pos(p.hint + 12) - p.s.pos();
+					const auto forward = Fan::aim(length(wish) > 1.f ? wish : stations[p.hint].f);
+					auto offer = [&](const Ray &ray) {
+						const int drive = (ray.x > 0) - (ray.x < 0);
+						add(p, {ray.x, ray.y, drive}, fire);
+						if(p.s.core.m_HookState == HOOK_GRABBED)
+							add(p, {ray.x, ray.y, drive, 0, 1}, fire);
+					};
+					offer(forward);
+					for(float sine : {-.22f, .22f})
+						offer(Fan::aim(Fan::turn(forward.dir, sine)));
+					for(int i = int((int64_t(p.id) + 1 + pass) % FanPhases); i < int(fan.size()); i += FanPhases)
+						if(dot(forward.dir, fan[i].dir) > 0.f)
+							offer(fan[i]);
+				}
+
+				// A dry reference may skirt a freeze corner. Let neighbouring
+				// branches try cutting it even if the reference never freezes.
+				bool nearIce(const State &p) const
+				{
+					if(p.s.onIce)
+						return true;
+					const auto &tu = local(*p.world)->Core()->m_Tuning;
+					const vec2 v = p.s.vel();
+					const float ramp = VelocityRamp(length(v) * 50.f, tu.m_VelrampStart, tu.m_VelrampRange, tu.m_VelrampCurvature);
+					for(int t = 1; t <= 5; ++t)
+					{
+						const vec2 drift(v.x * ramp * t, v.y * t + float(tu.m_Gravity) * t * (t + 1) * .5f);
+						if(c.f.frozen[c.f.cell(p.s.pos() + drift)])
+							return true;
+					}
+					return false;
+				}
+
+				// Ordinary actions only: the world owns all bounces and hits.
+				void rifle(const State &p, int fire)
+				{
+					const auto &tu = local(*p.world)->Core()->m_Tuning;
+					if(tu.m_LaserBounceNum < 1 || p.world->m_WorldConfig.m_OldLaser || !p.world->m_WorldConfig.m_IsDDRace)
+						return;
+					const vec2 pos = p.s.pos(), velocity = p.s.vel();
+					const float delay = std::floor(p.world->GameTickSpeed() * float(tu.m_LaserBounceDelay) / 1000.f);
+					if(delay < 1.f || delay > p.world->GameTickSpeed())
+						return;
+					const float ramp = VelocityRamp(length(velocity) * 50.f, tu.m_VelrampStart, tu.m_VelrampRange, tu.m_VelrampCurvature);
+					const vec2 travel(velocity.x * ramp, velocity.y);
+					auto ahead = [&](float t) { return pos + travel * t + vec2(0, float(tu.m_Gravity) * t * (t + 1.f) * .5f); };
+					if(!p.s.onIce && !c.f.frozen[c.f.cell(ahead(1))] && !c.f.frozen[c.f.cell(ahead(2))] && !c.f.frozen[c.f.cell(ahead(3))])
+						return;
+					const int drive = (velocity.x > 0) - (velocity.x < 0);
+					const auto &ray = fan[(int64_t(p.id) + 1 + pass) % fan.size()];
+					add(p, {ray.x, ray.y, drive}, fire);
+					Ray reflected;
+					if(Fan::reflect(c.f.map, pos, ahead(delay), vec2(0, 0), tu.m_LaserReach, reflected))
+						add(p, {reflected.x, reflected.y, drive}, fire);
+					// A thick wall of freeze may need a second bounce. Spread the
+					// fan only on an actual crossing attempt, not on the whole map.
+					if(c.bypass >= 0 && tu.m_LaserBounceNum >= 2 && c.f.frozen[c.f.cell(ahead(delay))])
+					{
+						for(int offset : {9, 18, 27})
+						{
+							const auto &other = fan[(int64_t(p.id) + 1 + pass + offset) % fan.size()];
+							add(p, {other.x, other.y, drive}, fire);
+						}
+					}
+				}
+
 				void actions(const State &p)
 				{
 					if(p.s.immobilized() && !local(*p.world)->m_CanMoveInFreeze)
@@ -1785,6 +2318,12 @@ namespace
 					if(!weapons)
 						return;
 					const Load gun = Load::read(*p.world);
+					if(gun.active == WEAPON_NINJA)
+					{
+						if(gun.has(WEAPON_NINJA) && !gun.reload && !(gun.fire & 1) && !gun.dashTicks && !p.s.freeze)
+							dash(p, (gun.fire + 1) & 63);
+						return;
+					}
 					// HandleJetpack applies thrust every held tick, independently of
 					// the reload timer. Holding does not advance the fire counter.
 					const bool jet = p.s.jetpack && local(*p.world)->GetWeaponGot(WEAPON_GUN);
@@ -1813,16 +2352,53 @@ namespace
 						return;
 					// HandleWeaponSwitch reads both the direct and the previous predicted
 					// input. Keep asking until the world actually selects the weapon.
-					const int weapon = gun.has(WEAPON_GRENADE) ? WEAPON_GRENADE : WEAPON_SHOTGUN;
+					const bool crossing = pass && gun.has(WEAPON_LASER) && (c.at(p.hint + 4).freeze || nearIce(p));
+					const bool canBeam = gun.has(WEAPON_LASER) && (c.frontier || crossing);
+					const bool useBeam = canBeam && (p.s.onIce || p.hint + 16 >= c.finish || crossing);
+					int weapon = WEAPON_LASER;
+					if(!useBeam && gun.has(WEAPON_GRENADE))
+						weapon = WEAPON_GRENADE;
+					else if(!useBeam && gun.has(WEAPON_SHOTGUN))
+						weapon = WEAPON_SHOTGUN;
+					if(weapon == WEAPON_LASER && !canBeam)
+						return;
+					if(!useBeam && gun.dualBoost(run))
+					{
+						// Preserve an uninterrupted shotgun history for a return beam,
+						// but let basic steering branches switch to the other booster.
+						const int requested = gun.wanted - 1;
+						if((requested == WEAPON_SHOTGUN || requested == WEAPON_GRENADE) && requested != gun.active)
+							weapon = requested;
+						else
+						{
+							if(gun.active == WEAPON_SHOTGUN)
+								weapon = WEAPON_SHOTGUN;
+							const int other = weapon == WEAPON_GRENADE ? WEAPON_SHOTGUN : WEAPON_GRENADE;
+							for(size_t i = begin; i < movementEnd && i < begin + 3; ++i)
+							{
+								Proposal select = jobs[i];
+								select.input.m_WantedWeapon = other + 1;
+								jobs.push_back(select);
+							}
+						}
+					}
 					if(gun.active != weapon)
 					{
 						for(size_t i = begin; i < movementEnd; ++i)
 							jobs[i].input.m_WantedWeapon = weapon + 1;
 						return;
 					}
-					if(weapon != WEAPON_GRENADE || p.hint + 7 >= c.finish)
+					if(weapon == WEAPON_LASER)
+					{
+						rifle(p, (gun.fire + 1) & 63);
 						return;
-					vec2 wish = c.pos(p.hint + 8) - p.s.pos();
+					}
+					// A newly acquired grenade can brake the incoming motion in a
+					// pocket. The pickup is an intermediate goal, not the finish.
+					const bool leaving = c.pickup == weapon;
+					if(weapon != WEAPON_GRENADE || (!leaving && p.hint + 7 >= c.finish))
+						return;
+					vec2 wish = c.pos(leaving ? c.finish - 8 : p.hint + 8) - p.s.pos();
 					if(length(wish) < 1)
 						return;
 					const int fire = (gun.fire + 1) & 63;
@@ -1858,10 +2434,10 @@ namespace
 					float best = 0;
 					for(int n = 1; n <= 14; ++n)
 					{
-						float x = s.pos().x + dx * n;
+						float x = s.pos().x + dx * n - c.f.grid.m_Origin.x;
 						if(x < 16 || x >= c.f.w * 32 - 16)
 							break;
-						float y = s.pos().y + n * vy + .5f * g * n * (n + 1);
+						float y = s.pos().y + n * vy + .5f * g * n * (n + 1) - c.f.grid.m_Origin.y;
 						float sink = vy + g * n;
 						if(sink < -3 || sink > 14)
 							continue;
@@ -2043,6 +2619,12 @@ namespace
 					if(pass)
 					{
 						o.guard = match(o.end, t, tick);
+						if(variation == Variation::Pace || variation == Variation::Combined)
+						{
+							const int lo = std::max(0, t - 5), hi = std::min(c.finish, t + 5);
+							const float pace = std::max(4.f, (stations[hi].arc - stations[lo].arc) / std::max(1, hi - lo));
+							o.score += progress / 15.f - t - dot(rel, mark.f) / pace;
+						}
 						if(o.end.start >= 0 && c.at(t).start >= 0)
 							o.score += std::clamp(float(c.at(t).start - o.end.start), -12.f, 12.f);
 						return;
@@ -2216,8 +2798,21 @@ namespace
 						const int k = c.f.cell(s.pos());
 						// Never promote an estimated landing. An entry must actually
 						// restore control on a reachable bank, or hit the real goal.
-						if(s.finish < 0 && (s.onIce || s.live || s.immobilized() || !c.f.open[k] || c.f.level(k) >= source))
-							return;
+						if(s.finish < 0)
+						{
+							if(s.onIce || s.live || s.immobilized() || !c.f.open[k])
+								return;
+							if(c.bypass >= 0)
+							{
+								// Same-bank shortcuts must regain control at the proposed
+								// exit, not simply wait out the timer on the entrance side.
+								if(c.f.level(k) != source || distance(s.pos(), c.f.center(c.bypass)) > 64.f ||
+									o.coast >= w.PredictionConfig().m_SvFreezeDelay * w.GameTickSpeed() - 1)
+									return;
+							}
+							else if(c.f.level(k) >= source)
+								return;
+						}
 						o.end = s;
 						if(weapons)
 							o.gun = Load::read(w);
@@ -2318,13 +2913,15 @@ namespace
 							// Inventory, portal and weapon transitions are decision points.
 							const bool pickup = c.pickup >= 0 && o.gun.has(c.pickup);
 							const bool event = c.upgraded(s) || s.pending || o.parent->s.pending || s.onIce || s.immobilized() || o.input.m_WantedWeapon || pickup || retry >= 2;
-							if(!event && s.finish < 0 && s.core.m_HookState == HOOK_FLYING && !contact && o.input.m_Fire < 0 && n < Reach)
+							if(!event && !o.splitFlight && s.finish < 0 && s.core.m_HookState == HOOK_FLYING && !contact && o.input.m_Fire < 0 && n < Reach)
 								continue;
 							if(!event && s.finish < 0 && o.input.m_Hook && s.core.m_HookState != HOOK_GRABBED && s.core.m_HookState != HOOK_FLYING)
 								return;
 							o.end = s;
 							o.count = n;
 							rank(o, tick + n, local(w)->Core()->m_Tuning, contact);
+							if(!c.approach && c.via >= 0 && !pickup && o.hint > c.via + 3 && s.finish < 0)
+								o.count = 0;
 							if(pass && c.f.crossings && s.freeze)
 								rankThaw(o, tick + n, w);
 							break;
@@ -2349,7 +2946,7 @@ namespace
 							continue;
 						calendar[(tick + o.count) % calendar.size()].pending.push_back(o);
 					}
-					if(c.f.crossings && !pass && !c.climb && (c.frontier || c.ref.path.back().immobilized() || c.ref.path.back().pending || c.ref.path.back().onIce))
+					if((c.f.crossings || c.bypass >= 0) && !pass && !c.climb && (c.frontier || c.ref.path.back().immobilized() || c.ref.path.back().pending || c.ref.path.back().onIce))
 						cross(tick);
 					auto &next = calendar[(tick + 1) % calendar.size()];
 					seed(next, tick + 1);
@@ -2413,6 +3010,10 @@ namespace
 								bin.v[5] = o.gun.since >= 0;
 								bin.v[6] = (o.gun.reload + 5) / 6;
 								bin.v[7] = o.gun.owned;
+								bin.v[9] = o.gun.dashTicks;
+								bin.v[10] = o.gun.active == WEAPON_LASER && o.gun.bounce >= 0;
+								if(o.gun.dualBoost(run))
+									bin.v[11] = o.gun.wanted ? o.gun.wanted : o.gun.active + 1;
 							}
 							if(++coarse[bin] > (k ? 3 : 1))
 								overflow.push_back(i);
@@ -2423,6 +3024,40 @@ namespace
 									--room[slot];
 							}
 						};
+						// A horizontal crossing may need momentum from a much earlier
+						// swing. On the second approach keep fast native states alongside
+						// the ordinary beam instead of braking every branch at the bank.
+						if(!k && launchDir)
+						{
+							auto fast = order;
+							std::stable_sort(fast.begin(), fast.end(), [&](int a, int b) {
+								return launchDir * v[a].end.vel().x > launchDir * v[b].end.vel().x;
+							});
+							for(int i : fast)
+							{
+								if(v[i].end.onIce || launchDir * v[i].end.vel().x <= 0)
+									continue;
+								take(i);
+								if(int(best.size()) >= width / 2)
+									break;
+							}
+						}
+						// A dash temporarily zeros core velocity and a returning
+						// beam has not hit yet. Keep some of both until they resolve.
+						if(k && weapons && !c.climb)
+						{
+							int available = width / 8;
+							for(int i : order)
+							{
+								const auto &gun = v[i].gun;
+								if(!gun.dashTicks && !(gun.active == WEAPON_LASER && gun.bounce >= 0))
+									continue;
+								const size_t before = best.size();
+								take(i);
+								if(best.size() > before && --available <= 0)
+									break;
+							}
+						}
 						if(k && !c.climb)
 							for(int i : order)
 							{
@@ -2576,6 +3211,7 @@ namespace
 						chain.push_back(id);
 					Finished result;
 					auto &plan = result.path;
+					plan.phase = phase;
 					plan.inputs.assign(c.ref.inputs.begin(), c.ref.inputs.begin() + begin);
 					for(auto it = chain.rbegin(); it != chain.rend(); ++it)
 					{
@@ -2588,6 +3224,7 @@ namespace
 						plan.inputs.insert(plan.inputs.end(), last->coast, Control{}.input());
 					}
 					auto w = copy(root);
+					w->AdvanceMapPhase(phase);
 					Trace s;
 					if(run.failed || !c.f.capture(*w, s))
 						return {};
@@ -2751,6 +3388,26 @@ namespace
 						rank(o, tick, local(w)->Core()->m_Tuning, support(s));
 					}
 				}
+				// Don't collapse the beam onto the first pickup if its momentum
+				// immediately carries it into freeze. Keep steering and firing on
+				// the original branches until one has a real, controllable exit.
+				bool canLeavePickup(const Proposal &o) const
+				{
+					auto &w = *run.scratch[0];
+					if(!run.active() || !run.restore(w, *o.parent->world))
+						return false;
+					Trace s = o.parent->s;
+					const auto idle = Control{}.input();
+					for(int i = 0; i < o.count + Reach; ++i)
+					{
+						if(!run.step(w, i < o.count ? o.input : idle) || !c.f.capture(w, s) || s.onIce || s.immobilized() || s.live)
+							return false;
+						if(s.finish >= 0)
+							break;
+					}
+					return true;
+				}
+
 				bool rewind(int &tick, int stalled)
 				{
 					if(backups.empty())
@@ -2781,6 +3438,7 @@ namespace
 					if(begin < 0 || begin >= INT_MAX - 2 || size_t(begin) >= c.ref.path.size() || !prepare())
 						return {};
 					auto w = copy(root);
+					w->AdvanceMapPhase(phase);
 					Trace s;
 					if(run.failed || !c.f.capture(*w, s))
 						return {};
@@ -2803,7 +3461,7 @@ namespace
 					calendar[from % calendar.size()].beam.push_back({-1, from, s, std::move(w)});
 					int closest = -1, tick = from, last = from, empty = 0;
 					const int normalWidth = width;
-					float best = INF, retryUntil = INF;
+					float best = INF, retryBest = INF;
 					Trace nearest = s;
 					bool restored = true;
 					while(run.active() && tick < INT_MAX - 128 && history.size() < INT_MAX - 65536)
@@ -2815,10 +3473,16 @@ namespace
 							for(const auto &o : l.pending)
 							{
 								const bool exit = o.parent->s.pending && !o.end.pending;
-								if(o.end.finish < 0 && !c.upgraded(o.end) && !(c.pickup >= 0 && o.gun.has(c.pickup)) && !(exit && !pass))
+								if(c.approach && o.end.finish < 0 && (!o.end.rifle || o.end.start < 0 || distance(o.end.pos(), c.pos(c.finish)) > 24.f || dot(o.end.vel(), c.at(c.finish).vel()) <= 0.f))
 									continue;
-								if(!winner || o.end.start > winner->end.start || (o.end.start == winner->end.start && o.score < winner->score))
-									winner = &o;
+								const bool collected = c.pickup >= 0 && o.gun.has(c.pickup) && (c.via < 0 || o.hint + 2 >= c.finish);
+								if(o.end.finish < 0 && !c.upgraded(o.end) && !collected && !(exit && !pass))
+									continue;
+								if(winner && (o.end.start < winner->end.start || (o.end.start == winner->end.start && o.score >= winner->score)))
+									continue;
+								if(c.pickup >= 0 && o.gun.has(c.pickup) && o.end.finish < 0 && !canLeavePickup(o))
+									continue;
+								winner = &o;
 							}
 							if(winner)
 								return extract(root, begin, winner->parent->id, winner->end, winner);
@@ -2839,7 +3503,9 @@ namespace
 								const auto x = p.s.pos();
 								const int k = c.f.cell(x);
 								float remaining = c.cost[k] + distance(x, c.f.center(k));
-								if(c.f.crossings && (p.s.immobilized() || p.s.onIce || p.s.pending || p.s.live))
+								if(c.via >= 0)
+									remaining = stations.back().arc - stations[p.hint].arc + distance(x, c.pos(p.hint));
+								if((c.f.crossings || c.bypass >= 0) && (p.s.immobilized() || p.s.onIce || p.s.pending || p.s.live))
 									continue;
 								if(c.climb)
 								{
@@ -2858,7 +3524,7 @@ namespace
 							}
 							if(c.climb && closest >= 0 && best < c.launch->peak.y + 6)
 								break;
-							if(retry && best < retryUntil)
+							if(retry && best < retryBest - 128)
 							{
 								retry = 0;
 								width = normalWidth;
@@ -2873,7 +3539,7 @@ namespace
 								if(pass || c.climb || !rewind(tick, last))
 									break;
 								width = std::max(normalWidth, 64 + 16 * retry);
-								retryUntil = best - 128;
+								retryBest = best;
 								empty = 0;
 								restored = true;
 								continue;
@@ -2882,20 +3548,24 @@ namespace
 							continue;
 						}
 						empty = 0;
-						if(!pass && !c.climb && tick % 12 == 0)
+						constexpr int SaveInterval = 12, RecoveryWindow = 5;
+						if(!pass && !c.climb && tick % SaveInterval == 0)
 						{
-							// A non-empty beam can orbit a corner forever. Revisit a
-							// real approach before repeated frames evict all backups.
-							if(backups.size() >= 5 && backups[backups.size() - 5].best <= best && crossingScore >= INF)
+							// Replaying an exhausted approach must consume checkpoints,
+							// not recreate them. Only new progress reopens the window.
+							const bool replaying = retry && best >= retryBest;
+							const bool stalled = replaying ? tick - last >= RecoveryWindow * SaveInterval :
+											 backups.size() >= RecoveryWindow && backups[backups.size() - RecoveryWindow].best <= best;
+							if(stalled && crossingScore >= INF)
 							{
 								if(!rewind(tick, last))
 									break;
 								width = std::max(normalWidth, 64 + 16 * retry);
-								retryUntil = best - 128;
+								retryBest = best;
 								restored = true;
 								continue;
 							}
-							if(backups.empty() || tick > backups.back().tick)
+							if(!replaying && (backups.empty() || tick > backups.back().tick))
 								save(l, tick, best);
 						}
 						const auto now = Time::now();
@@ -2947,7 +3617,10 @@ namespace
 			auto world = std::make_unique<World>();
 			if(!world->CopyWorldForSimulation(root))
 				return false;
+			world->AdvanceMapPhase(plan.phase);
 			PfChunkResult replay;
+			if(!ctx.LivePrefix && !world->MapTimeline().empty())
+				replay.pMapTimeline = std::make_shared<const std::vector<SMapMotion>>(world->MapTimeline());
 			replay.traj.reserve(plan.path.size());
 			replay.inputs.reserve(plan.inputs.size());
 			const size_t journal = burst ? burst->journal.size() : 0;
@@ -2973,9 +3646,9 @@ namespace
 				const bool shot = press && !tee->GetReloadTimer();
 				const int counter = press ? previous | 1 : (previous + (previous & 1)) & 63;
 				if(input.m_PlayerFlags != PLAYERFLAG_PLAYING || input.m_Fire != counter ||
-					(wanted != -1 && (!ctx.UseWeapons || !((wanted == WEAPON_GUN && s.jetpack) || wanted == WEAPON_SHOTGUN || wanted == WEAPON_GRENADE) || !tee->GetWeaponGot(wanted))) ||
+					(wanted != -1 && (!ctx.UseWeapons || !((wanted == WEAPON_GUN && s.jetpack) || wanted == WEAPON_SHOTGUN || wanted == WEAPON_GRENADE || wanted == WEAPON_LASER) || !tee->GetWeaponGot(wanted))) ||
 					(press && (!ctx.UseWeapons || !tee->GetWeaponGot(weapon) || s.freeze ||
-							  (!jet && ((previous & 1) || !shot || (weapon != WEAPON_GRENADE && weapon != WEAPON_SHOTGUN))))))
+							  (!jet && ((previous & 1) || !shot || (weapon != WEAPON_GRENADE && weapon != WEAPON_SHOTGUN && weapon != WEAPON_LASER && weapon != WEAPON_NINJA))))))
 					return false;
 				if(!run.step(*world, input) || world->GameTick() != int64_t(ctx.SimStartTick) + int64_t(i) + 1 ||
 					!field.capture(*world, s) || !Plan::same(s, plan.path[i + 1]))
@@ -3035,7 +3708,7 @@ namespace
 				return false;
 			if(ctx.TargetValid && (!std::isfinite(ctx.TargetPoint.x) || !std::isfinite(ctx.TargetPoint.y) ||
 						      std::abs(ctx.TargetPoint.x) >= 1.e7f || std::abs(ctx.TargetPoint.y) >= 1.e7f ||
-						      !std::isfinite(ctx.GoalRadius) || ctx.GoalRadius < 0 || ctx.GoalRadius >= 1.e7f))
+						      tee->GameLayerClipped(ctx.TargetPoint) || !std::isfinite(ctx.GoalRadius) || ctx.GoalRadius < 0 || ctx.GoalRadius >= 1.e7f))
 				return false;
 			const auto &core = *tee->Core();
 			const auto &state = ctx.RootCore;
@@ -3074,7 +3747,7 @@ namespace
 			bool initialized = false, ready = false;
 			std::vector<Input> required;
 
-			bool sync()
+			bool sync(Plan *pSeed = nullptr)
 			{
 				const auto &ctx = run.context;
 				if(!ctx.LivePrefix || !ctx.pOwner)
@@ -3098,6 +3771,11 @@ namespace
 						(!owner.m_RtPfReady && std::memcmp(&inputs[i], &owner.m_RtPfStartupInputs[i], sizeof(Input))))
 						return false;
 				required.assign(inputs.begin(), inputs.begin() + keep);
+				// A new live beam must catch up with playback. Continue from the
+				// verified buffer, not just the few protected ticks ahead of the tee.
+				// The optional tail is a seed only; it never extends the commit fence.
+				if(pSeed)
+					pSeed->inputs.assign(inputs.begin(), ready ? inputs.end() : inputs.begin() + keep);
 				return true;
 			}
 			bool matches(const PfChunkResult &result) const
@@ -3107,19 +3785,18 @@ namespace
 			}
 			bool seed(const World &root, const Field &field, Plan &plan) const
 			{
-				if(required.empty())
+				if(plan.inputs.empty())
 					return true;
 				auto w = std::make_unique<World>();
 				if(!w->CopyWorldForSimulation(root))
 					return false;
 				Trace s = plan.path.back();
-				for(const auto &input : required)
+				for(const auto &input : plan.inputs)
 				{
 					const auto packet = Run::command(*local(*w), input);
 					if(run.cancelled() || s.finish >= 0 || std::memcmp(&packet, &input, sizeof(Input)) ||
 						!run.step(*w, input) || !field.capture(*w, s))
 						return false;
-					plan.inputs.push_back(input);
 					plan.path.push_back(s);
 				}
 				return true;
@@ -3128,10 +3805,10 @@ namespace
 
 		struct Policy
 		{
-			const bool natural, live;
+			const bool natural, live, persistent;
 			const int effort, initialWidth;
 			explicit Policy(const CBotNet::PfAStarRunContext &context) :
-				natural(!context.TargetValid && !context.pCustomFinishGrid), live(context.LivePrefix), effort(std::clamp(context.Effort, 0, 5)), initialWidth(live ? 24 + effort * 4 : 32 + effort * 8) {}
+				natural(!context.TargetValid && !context.pCustomFinishGrid), live(context.LivePrefix), persistent(natural && !live && context.Effort == 6), effort(std::clamp(context.Effort, 0, 5)), initialWidth(live ? 24 + effort * 4 : 32 + effort * 8) {}
 			bool alternateSeed(bool supplies) const { return !live && !supplies && effort > 0 && initialWidth > 32; }
 			bool alternateSupplies(bool supplies) const { return !live && supplies && effort > 0; }
 		};
@@ -3211,7 +3888,7 @@ namespace
 					stats.Percent = 100.f;
 				stats.MemoryBytes = m_Run.storage + m_Root.SimulationMemoryUsageComparedTo(*ctx.pBaseWorld) +
 						    m_Field.dist.capacity() * sizeof(float) + m_Field.aim.capacity() * sizeof(int) + m_Field.open.capacity() +
-						    m_Field.enter.capacity() + m_Field.frozen.capacity() + (m_Field.depth.capacity() + m_Field.shore.capacity()) * sizeof(int) + m_Field.blocked.capacity() +
+						    m_Field.enter.capacity() + m_Field.frozen.capacity() + (m_Field.depth.capacity() + m_Field.shore.capacity()) * sizeof(int) + m_Field.blocked.capacity() + m_Field.paintedFinish.capacity() +
 						    m_Field.stopperNear.capacity() + (m_Field.surfaceIndex ? m_Field.surfaceIndex->bytes() : 0);
 				for(int i = 0; i < m_Run.lanes; ++i)
 					stats.MemoryBytes += m_Run.scratch[i]->SimulationMemoryUsageComparedTo(*ctx.pBaseWorld);
@@ -3262,6 +3939,41 @@ namespace
 			Plan &path() { return m_Candidate.path; }
 			bool active() const { return run().active(); }
 
+			// Geometry only schedules a trial. The same full-world solver tests
+			// contacts, including the entire prefix, under one global phase.
+			int phaseStride(const Window::Course &course) const
+			{
+				if(m_Policy.live)
+					return 0;
+				for(auto object : m_Root.MapTimeline())
+				{
+					if(!object.Moving())
+						continue;
+					const auto config = m_Root.PredictionConfig();
+					int reach = object.m_Kind >= ENTITY_DRAGGER_WEAK ? config.m_SvDraggerRange : config.m_PlasmaRange;
+					if(object.IsLight())
+						reach = object.m_MaxLength;
+					else if(object.m_Kind < 0)
+						reach = 20;
+					const float radius = reach + CCharacterCore::PhysicalSize() + 16.f;
+					const bool movingBase = object.m_Vel != vec2(0, 0);
+					constexpr int interval = int(SERVER_TICK_SPEED * .15f);
+					if(movingBase)
+					{
+						object.Advance(m_Field.map, course.ref.phase);
+						object.Advance(m_Field.map, int((course.ref.inputs.size() + m_Root.GameTick() % interval) / interval));
+					}
+					for(int i = 0; i <= course.finish; ++i)
+					{
+						if(movingBase && i && i % interval == 0)
+							object.Advance(m_Field.map, 1);
+						if(distance(object.m_Pos, course.pos(i)) <= radius)
+							return object.m_Turn ? std::max(1, 45 / std::abs(object.m_Turn)) : 1;
+					}
+				}
+				return 0;
+			}
+
 			bool leg(const std::vector<float> &cost, bool climb = false, int pickup = -1, bool freeSteering = false)
 			{
 				Window::Course course(m_Field, path(), cost);
@@ -3271,6 +3983,13 @@ namespace
 				std::vector<vec2> steering;
 				if(!course.trace(freeSteering ? &steering : nullptr))
 					return false;
+				const int stride = phaseStride(course);
+				if(stride && pickup == WEAPON_SHOTGUN && !course.portal && m_Field.cell(course.points.back()) == m_Supply.cell)
+				{
+					// Don't accept a pickup between the arms without planning an exit.
+					course.extendPickup(m_Supply.cell);
+					course.finish = int(course.points.size()) - 1;
+				}
 				Window::Finished next;
 				if(!steering.empty())
 				{
@@ -3281,27 +4000,93 @@ namespace
 					Window::Retake trial(std::move(aim), 0, m_Width);
 					next = trial.solve(m_Root, int(path().inputs.size()));
 				}
+				auto crossed = [](const Plan &plan) {
+					if(plan.path.size() < 2)
+						return false;
+					const auto &before = plan.path[plan.path.size() - 2];
+					const auto &after = plan.path.back();
+					return (before.pending && !after.pending) || (before.immobilized() && !after.immobilized());
+				};
 				// Stop must keep the verified prefix from the current attempt.
-				if(!race(next.path) && active())
+				if((!race(next.path) || stride) && active())
 				{
-					Window::Retake solver(std::move(course), 0, m_Width);
-					next = solver.solve(m_Root, int(path().inputs.size()));
+					const int gate = m_Field.cell(course.pos(course.finish));
+					const int step = course.frontier && m_Field.shore[gate] >= 0 ? m_Field.shore[gate] - gate : 0;
+					const int begin = int(path().inputs.size());
+					auto completed = [&](const Window::Finished &trial) {
+						if(trial.path.path.empty())
+							return false;
+						if(trial.path.path.back().finish >= 0)
+							return true;
+						if(pickup < 0)
+							return crossed(trial.path);
+						return !trial.journal.empty() && trial.journal.back().has(pickup);
+					};
+					const int trials = stride ? 2 + m_Policy.effort : 1;
+					for(int i = 0; i < trials && active(); ++i)
+					{
+						const int offset = i * stride;
+						if(path().phase > INT_MAX - offset)
+							break;
+						Window::Retake solver(i + 1 == trials ? std::move(course) : course, 0, m_Width);
+						solver.phase = path().phase + offset;
+						auto trial = solver.solve(m_Root, begin);
+						if(std::abs(step) == 1 && active() && !trial.path.path.empty() && trial.path.path.back().finish < 0 && !crossed(trial.path))
+						{
+							Window::Retake fast(std::move(solver.c), 0, m_Width);
+							fast.phase = solver.phase;
+							fast.launchDir = step;
+							auto attempt = fast.solve(m_Root, begin);
+							if(completed(attempt))
+								trial = std::move(attempt);
+						}
+						if(!stride || next.path.path.empty())
+							next = std::move(trial);
+						else if(completed(trial))
+						{
+							const auto elapsed = [](const Plan &p) { return int(p.inputs.size()) - std::max(0, p.path.back().start); };
+							if(!completed(next) || (race(trial.path) != race(next.path) ? race(trial.path) : elapsed(trial.path) < elapsed(next.path)))
+								next = std::move(trial);
+						}
+					}
 				}
 				if(next.path.inputs.size() <= path().inputs.size())
 					return false;
 				const bool acquired = pickup < 0 || (!next.journal.empty() && next.journal.back().has(pickup));
-				const auto &trace = next.path.path;
-				const bool crossed = (trace[trace.size() - 2].pending && !trace.back().pending) ||
-						     (trace[trace.size() - 2].immobilized() && !trace.back().immobilized());
-				if(pickup < 0 || acquired || trace.back().finish >= 0 || !active())
+				const bool advanced = crossed(next.path);
+				if(pickup < 0 || acquired || next.path.path.back().finish >= 0 || !active())
 					m_Candidate = std::move(next);
-				return pickup >= 0 ? acquired : crossed;
+				return pickup >= 0 ? acquired : advanced;
 			}
 
 			void collect()
 			{
-				m_Progress.phase = m_Supply.weapon == WEAPON_GRENADE ? Progress::Phase::GRENADE : Progress::Phase::SHOTGUN;
-				leg(m_Geometry->walk(m_Supply.cell, !m_Supply.beforeStart, true), false, m_Supply.weapon);
+				m_Progress.phase = Progress::Phase::RETAKE;
+				if(m_Supply.weapon == WEAPON_GRENADE)
+					m_Progress.phase = Progress::Phase::GRENADE;
+				else if(m_Supply.weapon == WEAPON_SHOTGUN)
+					m_Progress.phase = Progress::Phase::SHOTGUN;
+				const bool acquired = leg(m_Geometry->walk(m_Supply.cell, !m_Supply.beforeStart, true), false, m_Supply.weapon);
+				if(!acquired || m_Supply.weapon != WEAPON_LASER || m_Policy.live || path().path.back().start < 0 || path().path.back().finish >= 0)
+					return;
+				// Improve the approach before committing to a particular ricochet.
+				// The rest of the race is built from the resulting native world.
+				const vec2 exit = path().path.back().pos();
+				for(int pass = 1; pass <= m_Policy.effort && active(); ++pass)
+				{
+					Window::Course aim(m_Field, path(), m_Field.dist);
+					aim.approach = true;
+					aim.finish = aim.via = int(path().inputs.size());
+					aim.pickup = WEAPON_LASER;
+					Window::Retake solver(std::move(aim), pass, 104);
+					auto branch = solver.solve(m_Root, 0);
+					if(branch.path.path.empty())
+						continue;
+					const auto &end = branch.path.path.back();
+					if(end.rifle && end.start >= 0 && end.finish < 0 && distance(end.pos(), exit) <= 32.f &&
+						int(branch.path.inputs.size()) - end.start < int(path().inputs.size()) - path().path.back().start)
+						m_Candidate = std::move(branch);
+				}
 			}
 
 			void capability()
@@ -3312,9 +4097,9 @@ namespace
 				std::vector<std::pair<int, int>> options;
 				for(int i = 0; i < m_Field.w * m_Field.h; ++i)
 				{
-					if(!m_Field.open[i] || m_Field.enter[i] || m_Field.frozen[i] || m_Field.map.GetSwitchType(i) != TILE_JUMP)
+					if(!m_Field.open[i] || m_Field.enter[i] || m_Field.frozen[i] || m_Field.map.GetSwitchType(m_Field.physical(i)) != TILE_JUMP)
 						continue;
-					const int n = m_Field.map.GetSwitchDelay(i);
+					const int n = m_Field.map.GetSwitchDelay(m_Field.physical(i));
 					if(n >= 2 && n != 255 && m_Field.dist[i] < INF / 2)
 						options.emplace_back(i, n);
 				}
@@ -3376,6 +4161,57 @@ namespace
 				Window::Finished candidate;
 				bool supplies = false;
 			};
+
+			Window::Finished resupply(const Plan &reference, int begin, const Window::Opportunity &supply, bool afterShotgun = false)
+			{
+				path().phase = reference.phase;
+				path().inputs.assign(reference.inputs.begin(), reference.inputs.begin() + begin);
+				path().path.assign(reference.path.begin(), reference.path.begin() + begin + 1);
+				auto world = std::make_unique<World>();
+				if(!world->CopyWorldForSimulation(m_Root) || !path().replay(*world, m_Field) || !active())
+					return {};
+				const auto load = Window::Load::read(*world);
+				if(load.has(supply.weapon) || (afterShotgun && !load.has(WEAPON_SHOTGUN)))
+					return {};
+				m_Supply = supply;
+				collect();
+				if(m_Candidate.journal.empty() || !m_Candidate.journal.back().has(supply.weapon) ||
+					(afterShotgun && !m_Candidate.journal.back().has(WEAPON_SHOTGUN)))
+					return {};
+				finish();
+				return std::move(m_Candidate);
+			}
+
+			Window::Finished bypass(const Plan &reference, const Window::Bypass &cut)
+			{
+				if(!m_Geometry || cut.begin < 0 || !active())
+					return {};
+				// Replay our own prefix from the original root, never transplant
+				// a character from a different tick or splice the old suffix.
+				path().phase = reference.phase;
+				path().inputs.assign(reference.inputs.begin(), reference.inputs.begin() + cut.begin);
+				path().path.assign(reference.path.begin(), reference.path.begin() + cut.begin + 1);
+				auto cost = m_Geometry->walk(cut.entry, true, true);
+				Window::Course course(m_Field, path(), cost);
+				if(!course.trace() || course.portal || m_Field.cell(course.pos(course.finish)) != cut.entry)
+					return {};
+				course.frontier = true;
+				course.bypass = cut.exit;
+				const auto direction = normalize(m_Field.center(cut.exit) - m_Field.center(cut.entry));
+				course.points.push_back(m_Field.center(cut.entry) + direction * 15.f);
+				++course.finish;
+				{
+					Window::Retake solver(std::move(course), 0, m_Width);
+					m_Candidate = solver.solve(m_Root, cut.begin);
+				}
+				if(!race(path()))
+				{
+					if(path().path.size() < 2 || !path().path[path().path.size() - 2].immobilized() || path().path.back().immobilized())
+						return {};
+					finish();
+				}
+				return std::move(m_Candidate);
+			}
 
 			Outcome build(Plan prefix, bool supplies)
 			{
@@ -3527,7 +4363,7 @@ namespace
 			{
 				plan = {};
 				plan.path.push_back(origin);
-				return journal.sync() && journal.seed(root, field, plan);
+				return journal.sync(&plan) && journal.seed(root, field, plan);
 			}
 
 		public:
@@ -3542,6 +4378,9 @@ namespace
 					return false;
 				root->m_WorldConfig.m_PredictEvents = false;
 				root->m_PredictedEvents.clear();
+				const SPfSearchGrid bounds(*root->Collision(), m_Context);
+				if(bounds.m_Width > INT_MAX / bounds.m_Height)
+					return false;
 				Field field(run, *root);
 				Trace origin;
 				if(run.cancelled() || !field.capture(*root, origin))
@@ -3579,6 +4418,20 @@ namespace
 					auto first = builder.build(std::move(working), m_Context.UseWeapons);
 					if(run.restart)
 						continue;
+					// A pickup can leave the tee in a pocket with no continuation.
+					// Retry without the detour from the same root and protected inputs.
+					if(policy.natural && first.supplies && (first.candidate.path.path.empty() || first.candidate.path.path.back().finish < 0) && run.active())
+					{
+						Plan prefix;
+						if(!seed(*root, field, journal, origin, prefix))
+							return false;
+						Construction direct(field, *root, journal, progress, geometry, policy, policy.initialWidth);
+						auto retry = direct.build(std::move(prefix), false);
+						if(run.restart)
+							continue;
+						if(!retry.candidate.path.path.empty() && (retry.candidate.path.path.back().finish >= 0 || first.candidate.path.inputs.empty() || run.cancelled()))
+							first = std::move(retry);
+					}
 					if(!solutions.submit(first.candidate, Solutions::Role::Initial))
 					{
 						if(run.restart)
@@ -3597,7 +4450,8 @@ namespace
 					run.visual = {};
 					run.service = [&]() { solutions.refresh(); };
 					const bool alternateSeed = policy.alternateSeed(supplies);
-					const bool converge = alternateSeed && policy.effort == 5;
+					const bool laser = !policy.live && policy.effort && geometry && std::any_of(working.path.begin(), working.path.end(), [](const auto &s) { return s.rifle; });
+					const bool converge = (alternateSeed || laser) && policy.effort == 5;
 					if(alternateSeed && run.active())
 					{
 						Plan prefix;
@@ -3610,28 +4464,121 @@ namespace
 								working = std::move(alternate.candidate.path);
 						}
 					}
+					if(!policy.live && policy.effort && geometry && m_Context.UseWeapons && (field.crossings || field.map.TeleLayer()))
+					{
+						// Both single-weapon trials start from the same direct route.
+						Plan improved;
+						std::vector<int> tried;
+						while(run.active())
+						{
+							Window::Opportunity supply;
+							const int begin = supply.downstream(*geometry, working, working.path.back().start, tried);
+							if(supply.cell < 0 || !run.active())
+								break;
+							tried.push_back(supply.cell);
+							++progress.pass;
+							Construction builder(field, *root, journal, progress, geometry, policy, policy.initialWidth);
+							auto candidate = builder.resupply(working, begin, supply);
+							const bool won = solutions.submit(candidate, Solutions::Role::Alternative);
+							if(supply.weapon == WEAPON_SHOTGUN && race(candidate.path) && run.active() &&
+								!candidate.journal.empty() && !candidate.journal.back().has(WEAPON_GRENADE))
+							{
+								// A slower shotgun route is still a useful private seed. Keep
+								// its pickup when choosing the start of the grenade detour.
+								int first = begin;
+								while(first < int(candidate.journal.size()) && !candidate.journal[first].has(WEAPON_SHOTGUN))
+									++first;
+								Window::Opportunity grenade;
+								const int next = grenade.downstream(*geometry, candidate.path, first + 1, {}, WEAPON_GRENADE);
+								if(grenade.cell >= 0 && run.active() && (won || solutions.submit(candidate, Solutions::Role::Seed)))
+								{
+									++progress.pass;
+									Construction chain(field, *root, journal, progress, geometry, policy, policy.initialWidth);
+									auto both = chain.resupply(candidate.path, next, grenade, true);
+									if(solutions.submit(both, Solutions::Role::Alternative))
+									{
+										improved = std::move(both.path);
+										continue;
+									}
+								}
+							}
+							if(won)
+								improved = std::move(candidate.path);
+						}
+						if(race(improved))
+							working = std::move(improved);
+					}
+					if(laser)
+					{
+						// A successful cut changes every later approach. Recompute the
+						// openings from that verified race, past the new thaw.
+						std::vector<Window::Bypass> tried;
+						int keep = int(journal.required.size());
+						while(run.active() && solutions.compatible())
+						{
+							bool improved = false;
+							for(const auto &cut : Window::Bypass::openings(field, working, keep))
+							{
+								if(!run.active())
+									break;
+								if(std::any_of(tried.begin(), tried.end(), [&](const auto &other) { return cut.overlaps(field, other); }))
+									continue;
+								tried.push_back(cut);
+								++progress.pass;
+								field.trialIce = true;
+								Construction builder(field, *root, journal, progress, geometry, policy, policy.initialWidth);
+								auto candidate = builder.bypass(working, cut);
+								if(!solutions.submit(candidate, Solutions::Role::Alternative))
+									continue;
+								working = std::move(candidate.path);
+								keep = cut.begin;
+								while(keep < int(working.inputs.size()) && !working.path[keep].immobilized())
+									++keep;
+								while(keep < int(working.inputs.size()) && working.path[keep].immobilized())
+									++keep;
+								improved = true;
+								break;
+							}
+							if(!improved)
+								break;
+						}
+					}
 					// Once aim spacing is fixed, only the fan phase changes between
 					// passes. Try each phase on the same line before declaring convergence.
+					using Variation = Window::Retake::Variation;
+					Variation variation = Variation::Standard;
 					int triedPhases = 0;
-					for(int pass = 1; pass <= policy.effort || (converge && triedPhases < Window::Retake::FanPhases); ++pass)
+					for(int pass = 1; policy.persistent ? triedPhases < 5 : pass <= policy.effort || (converge && triedPhases < Window::Retake::FanPhases); ++pass)
 					{
 						if(!run.active() || pass >= INT_MAX - 1 || !solutions.compatible() || journal.required.size() >= working.inputs.size())
 							break;
-						progress.pass = pass + 1;
+						++progress.pass;
 						const bool launcher = std::any_of(working.inputs.begin(), working.inputs.end(), [](const Input &input) { return input.m_WantedWeapon == WEAPON_GRENADE + 1; });
 						progress.phase = launcher ? Progress::Phase::RETAKE_GRENADE : Progress::Phase::RETAKE;
 						solutions.show();
 						Window::Course course(field, working, field.dist);
 						course.finish = int(working.inputs.size());
 						Window::Retake solver(std::move(course), pass, 104);
+						solver.variation = variation;
 						auto next = solver.solve(*root, int(journal.required.size()));
 						if(solutions.submit(next, Solutions::Role::Refinement, &working))
 						{
 							working = std::move(next.path);
 							triedPhases = 0;
+							variation = Variation::Standard;
 						}
-						else if(pass >= Window::Retake::FineAimPass)
+						else if(policy.persistent || pass >= Window::Retake::FineAimPass)
+						{
 							++triedPhases;
+							// Max gets one trial per variation after the regular fan converges.
+							// Persistent still stops after five consecutive misses.
+							if(!policy.live && policy.effort == 5 && triedPhases >= Window::Retake::FanPhases && variation != Variation::Combined)
+							{
+								variation = static_cast<Variation>(int(variation) + 1);
+								if(!policy.persistent)
+									--triedPhases;
+							}
+						}
 					}
 					if(policy.alternateSupplies(supplies) && run.active())
 					{
@@ -3640,7 +4587,22 @@ namespace
 						++progress.pass;
 						Construction builder(field, *root, journal, progress, geometry, policy, policy.initialWidth);
 						auto other = builder.build(std::move(prefix), false);
-						solutions.submit(other.candidate, Solutions::Role::Alternative);
+						if(solutions.submit(other.candidate, Solutions::Role::Alternative))
+							working = std::move(other.candidate.path);
+					}
+					if(!laser && policy.effort && geometry && run.active() && journal.sync())
+					{
+						std::vector<Window::Bypass> choices;
+						Window::Bypass::find(field, working, int(journal.required.size()), choices);
+						if(!choices.empty() && run.active())
+						{
+							const auto &cut = *std::max_element(choices.begin(), choices.end(), [](const auto &a, const auto &b) { return a.gain < b.gain; });
+							++progress.pass;
+							field.trialIce = true;
+							Construction builder(field, *root, journal, progress, geometry, policy, policy.initialWidth);
+							auto candidate = builder.bypass(working, cut);
+							solutions.submit(candidate, Solutions::Role::Alternative);
+						}
 					}
 				}
 				run.preview = {};

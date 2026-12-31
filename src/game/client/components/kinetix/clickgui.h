@@ -63,7 +63,7 @@ public:
         void RecordRenderUsage(const char *pCategory, int64_t DurationNs);
         void RecordRenderFrame(float FrameTime);
 
-        static constexpr int NUM_PANELS = 11; // v1.56.286: + Search (last panel)
+        static constexpr int NUM_PANELS = 10; // Dummy Manager and Search occupy the last two slots.
 
         // v6.15: state of one ArrayList editor button (Editor / Game Editor /
         // ClickGUI Editor) for the given section row ("ArrayList", "ArrayInfo",
@@ -128,7 +128,7 @@ private:
         // that slot. Default identity {0,1,2,3,4,5}. Dragging a panel over another
         // panel's slot swaps them in this array; the swapped-out panel glides to
         // the dragged panel's old slot. Slot positions come from SlotHomePos().
-        int m_aPanelOrder[NUM_PANELS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        int m_aPanelOrder[NUM_PANELS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
 
         // v1.56.176: per-panel current rendered height (HEADER_HEIGHT + visible body).
         // Updated each frame in RenderPanel. Used by SlotHomePos to stack the Info
@@ -311,7 +311,7 @@ private:
                 unsigned signature = 0;
         };
         SLayoutCache m_aLayoutCache[NUM_PANELS];
-        bool m_aLayoutCacheDirty[NUM_PANELS] = {true, true, true, true, true, true, true, true, true, true, true}; // v1.56.176: 10 panels (v1.56.282: + Dummy Manager, v1.56.286: + Search)
+        bool m_aLayoutCacheDirty[NUM_PANELS] = {true, true, true, true, true, true, true, true, true, true};
         // v6.1: set during CClickGui::OnInit() to prebuild the Yoga layout
         // caches at client startup, so the first ClickGUI open does not hitch.
         bool m_bPreloadLayout = false;
@@ -472,6 +472,7 @@ private:
         // (client name/version/hash + AVG FPS) based on the "Show spoofed"
         // toggle and live config. Called from OnRender each frame.
         void UpdateInfoRows();
+        void SetPathfinderMode(int PanelIdx, bool Online);
         void UpdatePathfinderLabels();
         void UpdateCodeExecRows();
         void UpdateTasRows();

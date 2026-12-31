@@ -337,18 +337,13 @@ static int PfEffortIndex()
 
 int PfEffortAStarWeight()
 {
-	if(g_Config.m_KxPfEffort == 6)
-	{
-		int v = g_Config.m_KxPfAStarWeight;
-		return v < 100 ? 100 : (v > 2000 ? 2000 : v);
-	}
 	static const int s_aWeights[] = {200, 150, 130, 120, 110, 100};
 	return s_aWeights[PfEffortIndex()];
 }
 
 bool PfEffortScoreDist() { return true; }
 bool PfEffortScoreFlow() { return true; }
-bool PfEffortFreezeSupport() { return g_Config.m_KxPfEffort == 6 ? g_Config.m_KxPfFreezeSupport != 0 : false; }
+bool PfEffortFreezeSupport() { return false; }
 bool PfEffortFineDeath() { return true; }
 
 static vec2 PfNearestFinishPos(const std::vector<vec2> &vFinishes, const vec2 &pos)
@@ -661,12 +656,14 @@ CBotNet::PfAStarRunContext CBotNet::PfMakeAStarRunContext()
 	Context.pCustomFinishGrid = PfCustomFinishSimGrid();
 	Context.MapWidth = m_MapWidth;
 	Context.MapHeight = m_MapHeight;
+	PfCaptureOutsideTiles(Context, m_PfForbiddenTiles, m_PfCustomFinishTiles);
 	Context.ExactGoal = m_PfUseExactGoal;
 	Context.ExactGoalPos = m_PfExactGoal;
 	Context.Algorithm = 0;
 	Context.Raceline = !Context.ExactGoal && g_Config.m_KxPfType == 0 && g_Config.m_KxPfAlgorithm == 0;
 	Context.UseWeapons = Context.Raceline && g_Config.m_KxPfUseWeapons != 0;
-	Context.Effort = g_Config.m_KxPfEffort;
+	// Only Raceline understands Persistent. Legacy A* uses index 6 for Custom.
+	Context.Effort = Context.Raceline ? g_Config.m_KxPfEffort : PfEffortIndex();
 	Context.Weight = g_Config.m_KxPfAStarWeight;
 	Context.NodeBudget = g_Config.m_KxPfAStarNodeBudget;
 	Context.HookAngles = PfEffortHookAngles();
@@ -2114,6 +2111,7 @@ namespace PfOrdinary
 		const CCollision &m_Collision;
 		const unsigned char *m_pForbidden;
 		const unsigned char *m_pFinish;
+		const CBotNet::PfAStarRunContext &m_Context;
 		const bool m_TargetValid;
 		const vec2 m_TargetPoint;
 		const float m_GoalRadius;
@@ -2126,7 +2124,7 @@ namespace PfOrdinary
 
 	public:
 		CPhase(const CCollision &Collision, const CBotNet::PfAStarRunContext &Context) :
-			m_Collision(Collision), m_pForbidden(Context.pForbiddenGrid), m_pFinish(Context.TargetValid ? nullptr : Context.pCustomFinishGrid), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint), m_GoalRadius(Context.GoalRadius)
+			m_Collision(Collision), m_pForbidden(Context.pForbiddenGrid), m_pFinish(Context.TargetValid ? nullptr : Context.pCustomFinishGrid), m_Context(Context), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint), m_GoalRadius(Context.GoalRadius)
 		{
 		}
 
@@ -2149,8 +2147,8 @@ namespace PfOrdinary
 				return false;
 			const vec2 Pos = Position(State);
 			const int Width = m_Collision.GetWidth(), Height = m_Collision.GetHeight();
-			if(Pos.x < -200 * 32.0f || Pos.y < -200 * 32.0f ||
-				Pos.x > (Width + 200.0f) * 32 || Pos.y > (Height + 200.0f) * 32)
+			if(round_to_int(Pos.x) / 32 < -200 || round_to_int(Pos.y) / 32 < -200 ||
+				round_to_int(Pos.x) / 32 > Width + 200 || round_to_int(Pos.y) / 32 > Height + 200)
 				return false;
 			std::array<int, 256> aIndices;
 			int Count = m_Collision.GetMapIndicesBuf(State.m_Prev, Pos, aIndices.data(), (int)aIndices.size());
@@ -2191,7 +2189,7 @@ namespace PfOrdinary
 				State.m_RaceFinish = State.m_Tick + 1;
 			// Painted masks also apply in plain air, where GetMapIndex returns -1.
 			if(m_pFinish)
-				Finish = PfLineTouchesForbidden(m_pFinish, Width, Height, State.m_Prev, Pos);
+				Finish = PfLineTouchesForbidden(m_pFinish, Width, Height, State.m_Prev, Pos, &m_Context.vOutsideFinish);
 			if(m_TargetValid)
 				Finish = distance(Pos, m_TargetPoint) <= m_GoalRadius;
 			if(Start)
@@ -2200,7 +2198,7 @@ namespace PfOrdinary
 				State.m_Finish = State.m_Tick + 1;
 			return !Hazard && !Corners(Pos, TILE_DEATH) &&
 			       !Unsupported(m_Collision.GetPureMapIndex(Pos)) &&
-			       !PfLineTouchesForbidden(m_pForbidden, Width, Height, State.m_Prev, Pos);
+			       !PfLineTouchesForbidden(m_pForbidden, Width, Height, State.m_Prev, Pos, &m_Context.vOutsideForbidden);
 		}
 	};
 
@@ -2331,10 +2329,8 @@ namespace PfOrdinary
 
 	// Eight-neighbour distance map and local interpolation from the supplied
 	// prototype. This guide is independent of the legacy tab/RT flow fields.
-	class CGuide
+	class CGuide : private SPfSearchGrid
 	{
-		int m_Width;
-		int m_Height;
 		bool m_HasGoal = false;
 		std::vector<float> m_vDistance;
 		std::vector<uint8_t> m_vOpen;
@@ -2352,8 +2348,19 @@ namespace PfOrdinary
 
 	public:
 		CGuide(const CCollision &Collision, const CBotNet::PfAStarRunContext &Context, bool TraverseFreeze = false) :
-			m_Width(Collision.GetWidth()), m_Height(Collision.GetHeight()), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint), m_GoalRadius(Context.GoalRadius)
+			SPfSearchGrid(Collision, Context), m_TargetValid(Context.TargetValid), m_TargetPoint(Context.TargetPoint - m_Origin), m_GoalRadius(Context.GoalRadius)
 		{
+			if(m_Width > std::numeric_limits<int>::max() / m_Height)
+				return;
+			std::vector<unsigned char> vForbidden, vFinish;
+			if(Extended())
+			{
+				vForbidden = Mask(Context.pForbiddenGrid, Context.vOutsideForbidden);
+				if(!m_TargetValid && Context.pCustomFinishGrid)
+					vFinish = Mask(Context.pCustomFinishGrid, Context.vOutsideFinish);
+			}
+			const auto *pForbidden = vForbidden.empty() ? Context.pForbiddenGrid : vForbidden.data();
+			const auto *pFinish = vFinish.empty() ? Context.pCustomFinishGrid : vFinish.data();
 			m_vDistance.assign((size_t)m_Width * m_Height, 1e20f);
 			m_vOpen.assign(m_vDistance.size(), 0);
 			using TItem = std::pair<float, int>;
@@ -2362,16 +2369,17 @@ namespace PfOrdinary
 				for(int x = 0; x < m_Width; ++x)
 				{
 					const int Index = y * m_Width + x;
-					const int Game = Collision.GetTileIndex(Index), Front = Collision.GetFrontTileIndex(Index);
+					const int TileIndex = Physical(Collision, Index);
+					const int Game = Collision.GetTileIndex(TileIndex), Front = Collision.GetFrontTileIndex(TileIndex);
 					const auto Block = [TraverseFreeze](int Tile) {
 						return Tile == TILE_SOLID || Tile == TILE_NOHOOK || Tile == TILE_DEATH ||
 						       (!TraverseFreeze && (Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE));
 					};
 					m_vOpen[Index] = !Block(Game) && !Block(Front) &&
-							 (!Context.pForbiddenGrid || !Context.pForbiddenGrid[Index]);
-					const bool Goal = m_TargetValid             ? TargetCell(x, y) :
-							  Context.pCustomFinishGrid ? Context.pCustomFinishGrid[Index] != 0 :
-										      Game == TILE_FINISH || Front == TILE_FINISH;
+							 (!pForbidden || !pForbidden[Index]);
+					const bool Goal = m_TargetValid ? TargetCell(x, y) :
+							  pFinish       ? pFinish[Index] != 0 :
+									  Game == TILE_FINISH || Front == TILE_FINISH;
 					if(m_vOpen[Index] && Goal)
 					{
 						m_HasGoal = true;
@@ -2415,6 +2423,7 @@ namespace PfOrdinary
 
 		float Distance(vec2 Pos) const
 		{
+			Pos -= m_Origin;
 			const int x = std::clamp((int)(Pos.x / CELL), 0, m_Width - 1);
 			const int y = std::clamp((int)(Pos.y / CELL), 0, m_Height - 1);
 			if(m_TargetValid && m_vOpen[y * m_Width + x] && TargetCell(x, y))
@@ -2438,6 +2447,7 @@ namespace PfOrdinary
 
 		vec2 Flow(vec2 Pos) const
 		{
+			Pos -= m_Origin;
 			const int x = std::clamp((int)(Pos.x / CELL), 0, m_Width - 1);
 			const int y = std::clamp((int)(Pos.y / CELL), 0, m_Height - 1);
 			if(m_TargetValid && m_vOpen[y * m_Width + x] && TargetCell(x, y))
@@ -2937,7 +2947,7 @@ bool CBotNet::PfRunOrdinarySearch(PfAStarRunContext &Context, PfChunkResult &Ref
 	const auto Finite = [](vec2 Value) {
 		return std::isfinite(Value.x) && std::isfinite(Value.y) && std::abs(Value.x) < 1e7f && std::abs(Value.y) < 1e7f;
 	};
-	if(Context.TargetValid && (!Finite(Context.TargetPoint) || !std::isfinite(Context.GoalRadius) ||
+	if(Context.TargetValid && (!Finite(Context.TargetPoint) || pRootCharacter->GameLayerClipped(Context.TargetPoint) || !std::isfinite(Context.GoalRadius) ||
 					  Context.GoalRadius < 0.0f || Context.GoalRadius >= 1e7f))
 		return false;
 	if(!Finite(Core.m_Pos) || !Finite(Core.m_Vel) || !Finite(Core.m_HookPos) || !Finite(Core.m_HookDir) ||
@@ -4425,6 +4435,10 @@ void CBotNet::PfThreadWorker(PfAStarRunContext Context)
 		Context.Raceline ? PfRunRacelineSearch(Context, Refined) : PfRunOrdinarySearch(Context, Refined);
 	m_PfAGoalIdx = Context.GoalIdx;
 	m_PfSimStartTick = Context.SimStartTick;
+	{
+		std::lock_guard<std::mutex> Lock(m_PfDataMutex);
+		m_pPfMapTimeline = std::move(Refined.pMapTimeline);
+	}
 	m_PfAChunkCur = Context.ChunkSize;
 	m_PfARefined = Ordinary ? !Refined.traj.empty() && Refined.traj.size() == Refined.inputs.size() + 1 :
 				  Found && !Refined.inputs.empty();

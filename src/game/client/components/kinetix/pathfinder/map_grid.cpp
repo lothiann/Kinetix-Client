@@ -68,6 +68,8 @@ void CBotNet::LoadMapGrid()
 	m_PfFinishTiles.clear();
 	m_PfForbiddenTiles.clear();
 	m_PfCustomFinishTiles.clear();
+	for(auto &Dummy : m_aDummies)
+		Dummy.m_PathFound = false;
 
 	m_MapWidth = Width;
 	m_MapHeight = Height;
@@ -143,12 +145,27 @@ void CBotNet::LoadMapGrid()
 	dbg_msg("botnet_pf", "Map grid loaded: %dx%d", Width, Height);
 }
 
+// Collision repeats the edge tiles up to the game layer clipping boundary.
+// Only the physical layers use this index; editor marks stay in world space.
+static int PhysicalTileIndex(int tx, int ty, int Width, int Height)
+{
+	if(Width <= 0 || Height <= 0 || tx < -201 || ty < -201 || tx > Width + 200 || ty > Height + 200)
+		return -1;
+	return pf_clamp(ty, 0, Height - 1) * Width + pf_clamp(tx, 0, Width - 1);
+}
+
 bool CBotNet::IsTileWalkable(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
+	const int idx = PhysicalTileIndex(tx, ty, m_MapWidth, m_MapHeight);
+	if(idx < 0)
 		return false;
-	int idx = ty * m_MapWidth + tx;
-	if(m_pForbiddenGrid && m_pForbiddenGrid[idx])
+	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
+	{
+		const vec2 Center(tx * 32.0f + 16.0f, ty * 32.0f + 16.0f);
+		if(std::find(m_PfForbiddenTiles.begin(), m_PfForbiddenTiles.end(), Center) != m_PfForbiddenTiles.end())
+			return false;
+	}
+	else if(m_pForbiddenGrid && m_pForbiddenGrid[idx])
 		return false;
 	unsigned char tile = m_pMapGrid[idx];
 	if(tile == TILE_SOLID || tile == TILE_DEATH || tile == TILE_NOHOOK)
@@ -161,9 +178,9 @@ bool CBotNet::IsTileWalkable(int tx, int ty)
 
 bool CBotNet::IsTileFreeze(int tx, int ty)
 {
-	if(tx < 0 || ty < 0 || tx >= m_MapWidth || ty >= m_MapHeight)
+	const int idx = PhysicalTileIndex(tx, ty, m_MapWidth, m_MapHeight);
+	if(idx < 0)
 		return false;
-	int idx = ty * m_MapWidth + tx;
 	unsigned char tile = m_pMapGrid[idx];
 	if(tile == TILE_FREEZE || tile == TILE_DFREEZE || tile == TILE_LFREEZE)
 		return true;

@@ -2,13 +2,16 @@
 #include <game/client/components/kinetix/kinetix_internal.h>
 
 #include <cmath>
+#include <cstdint>
+#include <queue>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 // =========================================================
 // PATHFINDER GO — flow guidance and debug previews
 // =========================================================
-// ComputePathfinder fills the target distance field with PfBfsFill.
+// ComputePathfinder fills the base map distance field with PfBfsFill.
 // ComputeFlowForTile extracts a direction for PathfinderGo, and
 // GetMovementFromFlow converts it to left/right/jump input.
 //
@@ -17,25 +20,96 @@
 // in rt_pathfinder/.
 // =========================================================
 
+// When either endpoint is outside, use sparse A* in world tiles. Keep the
+// first step only, without resizing or indexing the shared base field.
+static vec2 OutsideFlow(CBotNet &Bot, int X, int Y, int TargetX, int TargetY)
+{
+	struct SNode
+	{
+		int x, y;
+		int64_t Cost, Estimate;
+		vec2 First;
+		bool operator<(const SNode &Other) const
+		{
+			return Estimate == Other.Estimate ? Cost < Other.Cost : Estimate > Other.Estimate;
+		}
+	};
+	if(!Bot.IsTileWalkable(X, Y) || !Bot.IsTileWalkable(TargetX, TargetY) || Bot.IsTileFreeze(X, Y) || Bot.IsTileFreeze(TargetX, TargetY))
+		return vec2(0, 0);
+
+	// Beyond the outermost mark one unpainted copy of each edge suffices:
+	// travelling farther cannot open a passage through a repeated wall.
+	int Left = std::min({-1, X, TargetX}), Right = std::max({Bot.m_MapWidth, X, TargetX});
+	int Top = std::min({-1, Y, TargetY}), Bottom = std::max({Bot.m_MapHeight, Y, TargetY});
+	for(vec2 Center : Bot.m_PfForbiddenTiles)
+	{
+		const int x = (int)floorf(Center.x / 32), y = (int)floorf(Center.y / 32);
+		Left = pf_min(Left, x - 1);
+		Right = pf_max(Right, x + 1);
+		Top = pf_min(Top, y - 1);
+		Bottom = pf_max(Bottom, y + 1);
+	}
+	const auto Key = [](int x, int y) { return (uint64_t(uint32_t(y)) << 32) | uint32_t(x); };
+	const auto Open = [&](int x, int y) {
+		return x >= Left && x <= Right && y >= Top && y <= Bottom && Bot.IsTileWalkable(x, y) && !Bot.IsTileFreeze(x, y);
+	};
+
+	std::priority_queue<SNode> Queue;
+	std::unordered_map<uint64_t, int64_t> Best;
+	Best.emplace(Key(X, Y), 0);
+	Queue.push({X, Y, 0, 0, vec2(0, 0)});
+	while(!Queue.empty())
+	{
+		const SNode Node = Queue.top();
+		Queue.pop();
+		if(Node.Cost != Best.at(Key(Node.x, Node.y)))
+			continue;
+		if(Node.x == TargetX && Node.y == TargetY)
+			return Node.First;
+		for(int dy = -1; dy <= 1; ++dy)
+			for(int dx = -1; dx <= 1; ++dx)
+			{
+				const int x = Node.x + dx, y = Node.y + dy;
+				if((!dx && !dy) || !Open(x, y) || (dx && dy && (!Open(x, Node.y) || !Open(Node.x, y))))
+					continue;
+				const int64_t Cost = Node.Cost + (dx && dy ? 14 : 10);
+				auto [It, Added] = Best.try_emplace(Key(x, y), Cost);
+				if(!Added && It->second <= Cost)
+					continue;
+				It->second = Cost;
+				const int rx = abs(TargetX - x), ry = abs(TargetY - y);
+				const int Estimate = 10 * pf_max(rx, ry) + 4 * pf_min(rx, ry);
+				Queue.push({x, y, Cost, Cost + Estimate, Node.Cost ? Node.First : normalize(vec2(dx, dy))});
+			}
+	}
+	return vec2(0, 0);
+}
+
 void CBotNet::ComputePathfinder(int botTX, int botTY, int targetTX, int targetTY, CBotNetDummy &State)
 {
 	if(!m_MapGridLoaded || m_MapWidth <= 0 || m_MapHeight <= 0)
 		return;
 
-	targetTX = pf_clamp(targetTX, 0, m_MapWidth - 1);
-	targetTY = pf_clamp(targetTY, 0, m_MapHeight - 1);
-	botTX = pf_clamp(botTX, 0, m_MapWidth - 1);
-	botTY = pf_clamp(botTY, 0, m_MapHeight - 1);
+	State.m_LastTargetTX = targetTX;
+	State.m_LastTargetTY = targetTY;
+	State.m_LastBotTX = botTX;
+	State.m_LastBotTY = botTY;
+	State.m_RescueField = false;
+	State.m_FlowThroughFreeze = false;
+	State.m_PfHookTile = vec2(0, 0);
+	State.m_FlowDir = vec2(0, 0);
+	State.m_PathFound = false;
 
-	if(!IsTileWalkable(targetTX, targetTY) || !IsTileWalkable(botTX, botTY))
+	if(botTX < 0 || botTY < 0 || botTX >= m_MapWidth || botTY >= m_MapHeight ||
+		targetTX < 0 || targetTY < 0 || targetTX >= m_MapWidth || targetTY >= m_MapHeight)
 	{
-		State.m_PathFound = false;
-		State.m_RescueField = false;
-		State.m_FlowThroughFreeze = false;
-		State.m_FlowDir = vec2(0, 0);
-		State.m_PfHookTile = vec2(0, 0);
+		State.m_FlowDir = OutsideFlow(*this, botTX, botTY, targetTX, targetTY);
+		State.m_PathFound = State.m_FlowDir != vec2(0, 0);
 		return;
 	}
+
+	if(!IsTileWalkable(targetTX, targetTY) || !IsTileWalkable(botTX, botTY))
+		return;
 
 	// Single source = the target tile; freeze tiles are WALLS — the
 	// physics plan must never touch freeze.  Solver = the tab's FMM
@@ -48,23 +122,9 @@ void CBotNet::ComputePathfinder(int botTX, int botTY, int targetTX, int targetTY
 	};
 	std::vector<std::pair<int, int>> sources{{targetTX, targetTY}};
 	PfBfsFill(m_pfDist, m_MapWidth, m_MapHeight, sources, fnTileWalk, fnTileFreeze, false);
-	bool reached = m_pfDist[botTY * m_MapWidth + botTX] < 1e17f;
-
-	State.m_PathFound = reached;
-	State.m_RescueField = false; // targeting field — not the rescue FMM
-	State.m_FlowThroughFreeze = false; // targeting never crosses freeze
-	State.m_LastTargetTX = targetTX;
-	State.m_LastTargetTY = targetTY;
-	State.m_LastBotTX = botTX;
-	State.m_LastBotTY = botTY;
-
-	if(reached)
+	State.m_PathFound = m_pfDist[botTY * m_MapWidth + botTX] < 1e17f;
+	if(State.m_PathFound)
 		ComputeFlowForTile(botTY, botTX, State);
-	else
-	{
-		State.m_FlowDir = vec2(0, 0);
-		State.m_PfHookTile = vec2(0, 0);
-	}
 }
 
 bool CBotNet::HasLineOfSightTiles(int r1, int c1, int r2, int c2)
@@ -73,19 +133,19 @@ bool CBotNet::HasLineOfSightTiles(int r1, int c1, int r2, int c2)
 	float x2 = c2 + 0.5f, y2 = r2 + 0.5f;
 	float d = sqrtf((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
 	int steps = pf_max((int)(d * 3.0f), 1);
-	int prevR = -1, prevC = -1;
+	int prevR = r1, prevC = c1;
 
 	for(int i = 0; i <= steps; i++)
 	{
 		float t = (float)i / steps;
 		float x = x1 + (x2 - x1) * t;
 		float y = y1 + (y2 - y1) * t;
-		int r = (int)y, c = (int)x;
-		if(r == prevR && c == prevC)
+		int r = (int)floorf(y), c = (int)floorf(x);
+		if(i > 0 && r == prevR && c == prevC)
 			continue;
 		if(!IsTileWalkable(c, r))
 			return false;
-		if(prevR >= 0 && abs(r - prevR) + abs(c - prevC) == 2)
+		if(i > 0 && abs(r - prevR) + abs(c - prevC) == 2)
 		{
 			if(!IsTileWalkable(c, prevR) && !IsTileWalkable(prevC, r))
 				return false;

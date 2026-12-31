@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <typeinfo>
 #include <utility>
 
@@ -93,6 +95,8 @@ CGameWorld::~CGameWorld()
 
 void CGameWorld::Init(CCollision *pCollision, CTuningParams *pTuningList, const CMapBugs *pMapBugs)
 {
+	m_vMapTimeline.clear();
+	m_vLightSamples.clear();
 	m_pCollision = pCollision;
 	m_pTuningList = pTuningList;
 	m_pMapBugs = pMapBugs;
@@ -107,7 +111,9 @@ CGameWorld::SPredictionConfig CGameWorld::CapturePredictionConfig()
 		g_Config.m_SvDraggerRange,
 		g_Config.m_ClAntiPingPlayers,
 		g_Config.m_ClPredictEvents,
-		g_Config.m_SndEnable};
+		g_Config.m_SndEnable,
+		g_Config.m_SvPlasmaRange,
+		g_Config.m_SvPlasmaPerSec};
 }
 
 CGameWorld::SPredictionConfig CGameWorld::PredictionConfig() const
@@ -281,6 +287,396 @@ void CGameWorld::RemoveEntities()
 		}
 }
 
+namespace
+{
+	constexpr int MAP_INTERVAL = int(SERVER_TICK_SPEED * 0.15f);
+	constexpr int MAP_PICKUP = -1;
+
+	bool IsDragger(int Kind)
+	{
+		return Kind >= ENTITY_DRAGGER_WEAK && Kind <= ENTITY_DRAGGER_STRONG_NW;
+	}
+
+	bool IsTurret(int Kind)
+	{
+		return Kind >= ENTITY_PLASMAE && Kind <= ENTITY_PLASMAU;
+	}
+
+	// Skip complete mover cycles when joining a server already hours into a map.
+	template<typename T, typename F>
+	void AdvanceCycle(T &State, int Steps, F Step)
+	{
+		T Anchor = State;
+		int Period = 0, Window = 1;
+		while(Steps > 0)
+		{
+			Step(State);
+			--Steps;
+			++Period;
+			if(State == Anchor)
+				Steps %= Period;
+			if(Period == Window)
+			{
+				Anchor = State;
+				Period = 0;
+				Window *= 2;
+			}
+		}
+	}
+
+	bool Enabled(CGameWorld &World, int Number, int Team)
+	{
+		return !Number || (Number > 0 && Number < (int)World.Switchers().size() && in_range(Team, NUM_DDRACE_TEAMS - 1) && World.Switchers()[Number].m_aStatus[Team]);
+	}
+}
+
+bool SMapMotion::SameSource(const SMapMotion &Other) const
+{
+	return m_Cell == Other.m_Cell && m_Layer == Other.m_Layer && m_Kind == Other.m_Kind && m_Side == Other.m_Side &&
+	       m_Number == Other.m_Number && m_MaxLength == Other.m_MaxLength && m_Turn == Other.m_Turn && std::abs(m_Speed) == std::abs(Other.m_Speed);
+}
+
+bool SMapMotion::IsLight() const
+{
+	return m_Kind >= ENTITY_LASER_FAST_CCW && m_Kind <= ENTITY_LASER_FAST_CW;
+}
+
+bool SMapMotion::Moving() const
+{
+	return m_Turn || m_Speed || m_Vel != vec2(0, 0);
+}
+
+void SMapMotion::Advance(const CCollision &Collision, int Steps)
+{
+	if(Steps <= 0)
+		return;
+	m_Angle = (m_Angle + m_Turn * (Steps % 720) + 720 * 32) % 720;
+	if(m_Speed)
+	{
+		std::array<int, 3> State{m_Length, m_Speed, m_Remainder};
+		AdvanceCycle(State, Steps, [&](auto &Values) {
+			auto &[Length, Speed, Remainder] = Values;
+			if((Length >= m_MaxLength && Speed > 0) || (Length <= 0 && Speed < 0))
+				Speed = -Speed;
+			const int Next = Length + Speed * MAP_INTERVAL + Remainder;
+			Length = std::clamp(Next, 0, m_MaxLength);
+			Remainder = Next - Length;
+		});
+		m_Length = State[0];
+		m_Speed = State[1];
+		m_Remainder = State[2];
+	}
+	if(m_Vel != vec2(0, 0))
+	{
+		std::pair<vec2, vec2> State{m_Pos, m_Vel};
+		AdvanceCycle(State, Steps, [&](auto &Values) {
+			auto &[Pos, Vel] = Values;
+			if(std::abs(Pos.x) > 1.e7f || std::abs(Pos.y) > 1.e7f)
+				return;
+			Collision.MoverSpeed(int(Pos.x), int(Pos.y), &Vel);
+			Pos += Vel;
+		});
+		m_Pos = State.first;
+		m_Vel = State.second;
+	}
+}
+
+void SMapMotion::Clip(const CCollision &Collision)
+{
+	const float Angle = m_Angle * (pi / 360.f);
+	const vec2 Dir(std::sin(Angle), std::cos(Angle));
+	Collision.IntersectNoLaser(m_Pos, m_Pos + normalize(Dir) * m_Length, &m_End, nullptr);
+}
+
+void CGameWorld::PrepareMapTimeline()
+{
+	if(!Collision() || !m_pSimulationData)
+		return;
+	const auto &Map = *Collision();
+	const int Width = Map.GetWidth(), Height = Map.GetHeight();
+	if(Width <= 0 || Height <= 0 || Width > std::numeric_limits<int>::max() / Height)
+		return;
+	m_vMapTimeline.clear();
+	for(int Type : {ENTTYPE_DOOR, ENTTYPE_DRAGGER})
+		while(auto *pEnt = FindFirst(Type))
+			delete pEnt;
+	const int Steps = std::max(0, GameTick()) / MAP_INTERVAL;
+	constexpr int aDx[] = {0, 1, 1, 1, 0, -1, -1, -1};
+	constexpr int aDy[] = {1, 1, 0, -1, -1, -1, 0, 1};
+	for(int Cell = 0; Cell < Width * Height; ++Cell)
+	{
+		const int X = Cell % Width, Y = Cell / Width;
+		for(int Layer : {LAYER_GAME, LAYER_FRONT, LAYER_SWITCH})
+		{
+			if((Layer == LAYER_FRONT && !Map.FrontLayer()) || (Layer == LAYER_SWITCH && !Map.SwitchLayer()))
+				continue;
+			const int Kind = Map.Entity(X, Y, Layer);
+			SMapMotion Base;
+			Base.m_Kind = Kind;
+			if(!Base.IsLight() && Kind != ENTITY_DOOR && !IsDragger(Kind) && !IsTurret(Kind))
+				continue;
+			Base.m_Pos = vec2(X * 32 + 16, Y * 32 + 16);
+			Base.m_Cell = Cell;
+			Base.m_Layer = Layer;
+			Base.m_Number = Layer == LAYER_SWITCH ? Map.GetSwitchNumber(Cell) : 0;
+			if(Kind != ENTITY_DOOR)
+				Map.MoverSpeed(int(Base.m_Pos.x), int(Base.m_Pos.y), &Base.m_Vel);
+			if(IsDragger(Kind) || IsTurret(Kind))
+			{
+				Base.Advance(Map, Steps);
+				Base.m_End = Base.m_Pos;
+				if(IsDragger(Kind))
+				{
+					CLaserData Data{};
+					Data.m_From = Base.m_Pos;
+					Data.m_Owner = -1;
+					Data.m_SwitchNumber = Base.m_Number;
+					Data.m_Subtype = 2 * ((Kind - ENTITY_DRAGGER_WEAK) % 3) + (Kind >= ENTITY_DRAGGER_WEAK_NW);
+					auto *pDragger = new CDragger(this, -2 - (int)m_vMapTimeline.size(), &Data);
+					pDragger->RestoreMover(Base.m_Pos, Base.m_Vel, -1);
+					InsertEntity(pDragger);
+				}
+				m_vMapTimeline.push_back(Base);
+				continue;
+			}
+			for(int Side = 0; Side < 8; ++Side)
+			{
+				const int Marker = Map.Entity(X + aDx[Side], Y + aDy[Side], Layer);
+				if(Marker < ENTITY_LASER_SHORT || Marker > ENTITY_LASER_LONG)
+					continue;
+				SMapMotion Beam = Base;
+				Beam.m_Side = Side;
+				Beam.m_Angle = 90 * Side;
+				Beam.m_Length = Beam.m_MaxLength = 96 * (Marker - ENTITY_LASER_SHORT + 1);
+				if(Beam.IsLight())
+				{
+					constexpr int aTurn[] = {4, 2, 1, 0, -1, -2, -4};
+					Beam.m_Turn = aTurn[Kind - ENTITY_LASER_FAST_CCW] * MAP_INTERVAL;
+					const int Mod = Map.Entity(X + 2 * aDx[Side], Y + 2 * aDy[Side], Layer);
+					if(Mod >= ENTITY_LASER_C_SLOW && Mod <= ENTITY_LASER_O_FAST)
+					{
+						Beam.m_Speed = 1 + 2 * ((Mod - ENTITY_LASER_C_SLOW) % 3);
+						if(Mod >= ENTITY_LASER_O_SLOW)
+							Beam.m_Length = 0;
+					}
+					Beam.Advance(Map, Steps);
+					// A snap contains the clipped end, not the configured length.
+					// Match by pivot and nearest arm, then extrapolate to prediction.
+					int Best = 45;
+					for(const auto &Sample : m_vLightSamples)
+					{
+						if(Sample.m_Pos != Beam.m_Pos || distance(Sample.m_End, Sample.m_Pos) < 32.f)
+							continue;
+						const vec2 Dir = Sample.m_End - Sample.m_Pos;
+						const int Seen = round_to_int(std::atan2(Dir.x, Dir.y) * (360.f / pi));
+						const int Phase = Seen + ((Steps - Sample.m_Tick / MAP_INTERVAL) % 720) * Beam.m_Turn;
+						const int Delta = (Phase - Beam.m_Angle + 720 * 32 + 360) % 720 - 360;
+						if(std::abs(Delta) < std::abs(Best))
+							Best = Delta;
+					}
+					if(Best != 45)
+					{
+						Beam.m_Observed = true;
+						if(std::abs(Best) > 1)
+							Beam.m_Angle = (Beam.m_Angle + Best + 720) % 720;
+					}
+				}
+				Beam.Clip(Map);
+				if(Kind == ENTITY_DOOR)
+				{
+					CLaserData Data{};
+					Data.m_From = Beam.m_End;
+					Data.m_To = Beam.m_Pos;
+					Data.m_SwitchNumber = Beam.m_Number;
+					InsertEntity(new CDoor(this, -2 - (int)m_vMapTimeline.size(), &Data));
+				}
+				m_vMapTimeline.push_back(Beam);
+			}
+		}
+	}
+	for(auto *pEnt = FindFirst(ENTTYPE_PICKUP); pEnt; pEnt = pEnt->TypeNext())
+	{
+		SMapMotion Pickup;
+		if(!Map.MoverSpeed(int(pEnt->m_Pos.x), int(pEnt->m_Pos.y), &Pickup.m_Vel))
+			continue;
+		Pickup.m_Kind = MAP_PICKUP;
+		Pickup.m_Side = pEnt->GetId();
+		Pickup.m_Number = pEnt->m_Number;
+		Pickup.m_Pos = pEnt->m_Pos;
+		Pickup.m_Cell = Map.GetPureMapIndex(Pickup.m_Pos);
+		Pickup.Advance(Map, Steps);
+		pEnt->m_Pos = Pickup.m_Pos;
+		static_cast<CPickup *>(pEnt)->RestoreMover(Pickup.m_Vel, true);
+		m_vMapTimeline.push_back(Pickup);
+	}
+	ResetDoorCollision();
+	UpdateMapTargets();
+}
+
+void CGameWorld::AdvanceMapPhase(int Steps)
+{
+	if(Steps <= 0 || !m_pSimulationData || m_vMapTimeline.empty())
+		return;
+	// One global phase shift, in whole mover updates. Keep the sub-tick,
+	// character, weapon clocks and race clock at the captured input boundary.
+	auto vPhase = m_vMapTimeline;
+	for(auto &Object : vPhase)
+	{
+		if(!Object.Moving())
+			continue;
+		Object.Advance(*Collision(), Steps);
+		if(Object.IsLight())
+			Object.Clip(*Collision());
+	}
+	RestoreMapTimeline(vPhase);
+	UpdateMapTargets();
+}
+
+void CGameWorld::RestoreMapTimeline(const std::vector<SMapMotion> &vObjects)
+{
+	if(vObjects.size() != m_vMapTimeline.size())
+		return;
+	for(size_t i = 0; i < vObjects.size(); ++i)
+		if(!m_vMapTimeline[i].SameSource(vObjects[i]))
+			return;
+	m_vMapTimeline = vObjects;
+	for(size_t i = 0; i < vObjects.size(); ++i)
+	{
+		const auto &Object = vObjects[i];
+		if(IsDragger(Object.m_Kind))
+		{
+			if(auto *p = static_cast<CDragger *>(GetEntity(-2 - (int)i, ENTTYPE_DRAGGER)))
+				p->RestoreMover(Object.m_Pos, Object.m_Vel, Object.m_Target);
+		}
+		else if(Object.m_Kind == MAP_PICKUP)
+		{
+			if(auto *p = static_cast<CPickup *>(GetEntity(Object.m_Side, ENTTYPE_PICKUP)))
+			{
+				p->m_Pos = Object.m_Pos;
+				p->RestoreMover(Object.m_Vel, true);
+			}
+		}
+	}
+}
+
+void CGameWorld::TickMapTimeline()
+{
+	const bool Step = GameTick() % MAP_INTERVAL == 0;
+	for(auto &Object : m_vMapTimeline)
+	{
+		if(!Object.IsLight() && !IsTurret(Object.m_Kind))
+			continue;
+		if(Step && Object.Moving())
+		{
+			Object.Advance(*Collision(), 1);
+			if(Object.IsLight())
+				Object.Clip(*Collision());
+		}
+		if(Object.IsLight())
+		{
+			for(auto *p = FindFirst(ENTTYPE_CHARACTER); p; p = p->TypeNext())
+			{
+				auto *pTee = static_cast<CCharacter *>(p);
+				vec2 Hit;
+				if(Enabled(*this, Object.m_Number, pTee->Team()) && closest_point_on_line(Object.m_Pos, Object.m_End, p->m_Pos, Hit) && distance(Hit, p->m_Pos) < p->GetProximityRadius())
+					pTee->Freeze();
+			}
+			continue;
+		}
+		const auto Config = PredictionConfig();
+		if(Config.m_PlasmaPerSec <= 0 || GameTick() - Object.m_LastFire < GameTickSpeed() / Config.m_PlasmaPerSec)
+			continue;
+		float Range = float(Config.m_PlasmaRange) + CCharacterCore::PhysicalSize();
+		CCharacter *pTarget = nullptr;
+		for(auto *p = FindFirst(ENTTYPE_CHARACTER); p; p = p->TypeNext())
+		{
+			auto *pTee = static_cast<CCharacter *>(p);
+			const float Dist = distance(Object.m_Pos, p->m_Pos);
+			if(Dist >= Range || pTee->IsSuper() || !Enabled(*this, Object.m_Number, pTee->Team()) || Collision()->IntersectLine(Object.m_Pos, p->m_Pos, nullptr, nullptr))
+				continue;
+			Range = Dist;
+			pTarget = pTee;
+		}
+		if(pTarget)
+		{
+			CLaserData Data{};
+			Data.m_From = Object.m_Pos;
+			Data.m_StartTick = GameTick();
+			Data.m_Owner = pTarget->GetCid();
+			Data.m_Subtype = (Object.m_Kind == ENTITY_PLASMA || Object.m_Kind == ENTITY_PLASMAE ? 1 : 0) | (Object.m_Kind == ENTITY_PLASMA || Object.m_Kind == ENTITY_PLASMAF ? 2 : 0);
+			InsertEntity(new CPlasma(this, -1, &Data));
+			Object.m_LastFire = GameTick();
+		}
+	}
+}
+
+void CGameWorld::UpdateMapTargets()
+{
+	const auto *pLocal = GetCharacterById(m_LocalClientId);
+	const int Team = pLocal ? m_Teams.Team(m_LocalClientId) : 0;
+	for(size_t i = 0; i < m_vMapTimeline.size(); ++i)
+	{
+		auto &Object = m_vMapTimeline[i];
+		Object.m_Enabled = Enabled(*this, Object.m_Number, Team);
+		if(IsDragger(Object.m_Kind))
+		{
+			auto *p = static_cast<CDragger *>(GetEntity(-2 - (int)i, ENTTYPE_DRAGGER));
+			if(!p)
+				continue;
+			Object.m_Pos = p->m_Pos;
+			Object.m_Vel = p->MoverVelocity();
+			Object.m_Target = p->TargetId();
+			auto *pTee = GetCharacterById(Object.m_Target);
+			Object.m_End = pTee ? pTee->m_Pos : Object.m_Pos;
+		}
+		else if(Object.m_Kind == MAP_PICKUP)
+		{
+			if(auto *p = static_cast<CPickup *>(GetEntity(Object.m_Side, ENTTYPE_PICKUP)))
+			{
+				Object.m_Pos = p->m_Pos;
+				Object.m_Vel = p->MoverVelocity();
+			}
+		}
+	}
+}
+
+int CGameWorld::NextMapPhase(const std::vector<SMapMotion> &vRecorded, int RecordedTick, int Earliest) const
+{
+	if(vRecorded.empty())
+		return Earliest;
+	if(!Collision() || vRecorded.size() != m_vMapTimeline.size() || RecordedTick < 0 || Earliest < GameTick())
+		return -1;
+	auto vNow = m_vMapTimeline;
+	bool Moving = false;
+	for(size_t i = 0; i < vNow.size(); ++i)
+	{
+		if(!vNow[i].SameSource(vRecorded[i]) || vNow[i].m_Enabled != vRecorded[i].m_Enabled)
+			return -1;
+		Moving |= vRecorded[i].Moving();
+	}
+	if(!Moving)
+		return Earliest;
+	// Align the state BEFORE the first input, including the sub-step tick.
+	int64_t Start = int64_t(Earliest) + (RecordedTick % MAP_INTERVAL - Earliest % MAP_INTERVAL + MAP_INTERVAL) % MAP_INTERVAL;
+	int Previous = GameTick() / MAP_INTERVAL;
+	const size_t Budget = std::min<size_t>(50000, 2000000 / vNow.size());
+	for(size_t Step = 0; Step < Budget && Start < std::numeric_limits<int>::max(); ++Step, Start += MAP_INTERVAL)
+	{
+		bool Match = true;
+		for(size_t i = 0; i < vNow.size(); ++i)
+		{
+			auto &Now = vNow[i];
+			const auto &Saved = vRecorded[i];
+			Now.Advance(*Collision(), int(Start / MAP_INTERVAL) - Previous);
+			Match &= Now.m_Pos == Saved.m_Pos && Now.m_Vel == Saved.m_Vel && Now.m_Angle == Saved.m_Angle && Now.m_Length == Saved.m_Length && Now.m_Speed == Saved.m_Speed && Now.m_Remainder == Saved.m_Remainder;
+		}
+		if(Match)
+			return int(Start);
+		Previous = int(Start / MAP_INTERVAL);
+	}
+	return -1;
+}
+
 void CGameWorld::Tick()
 {
 	// update all objects
@@ -306,6 +702,9 @@ void CGameWorld::Tick()
 			pEnt->Tick();
 			pEnt = m_pNextTraverseEntity;
 		}
+		// Newly emitted plasma first moves on the following tick.
+		if(i == ENTTYPE_PLASMA && !m_vMapTimeline.empty())
+			TickMapTimeline();
 	}
 
 	for(auto *pEnt : m_apFirstEntityTypes)
@@ -339,6 +738,8 @@ void CGameWorld::Tick()
 		}
 	}
 
+	if(!m_vMapTimeline.empty())
+		UpdateMapTargets();
 	OnModified();
 }
 
@@ -488,6 +889,7 @@ bool CGameWorld::IsLocalTeam(int OwnerId) const
 
 void CGameWorld::NetObjBegin(CTeamsCore Teams, int LocalClientId)
 {
+	m_vLightSamples.clear();
 	m_Teams = Teams;
 	m_LocalClientId = LocalClientId;
 
@@ -605,6 +1007,14 @@ void CGameWorld::NetObjAdd(int ObjId, int ObjType, const void *pObjData, const C
 	else if(ObjType == NETOBJTYPE_LASER || ObjType == NETOBJTYPE_DDNETLASER)
 	{
 		CLaserData Data = ExtractLaserInfo(ObjType, pObjData, this, pDataEx);
+		if(Data.m_Type == LASERTYPE_FREEZE)
+		{
+			// DDNet sends -1 for permanent beams. Both endpoints belong to
+			// this snapshot, not to the creation tick of the installation.
+			if(Data.m_From != Data.m_To)
+				m_vLightSamples.push_back({Data.m_To, Data.m_From, GameTick()});
+			return;
+		}
 		if(!IsLocalTeam(Data.m_Owner) || !Data.m_Predict)
 		{
 			return;
@@ -787,6 +1197,8 @@ void CGameWorld::CopyWorld(CGameWorld *pFrom)
 	m_PredictedEvents = pFrom->m_PredictedEvents;
 	// delete the previous entities
 	Clear();
+	m_vMapTimeline = pFrom->m_vMapTimeline;
+	m_vLightSamples = pFrom->m_vLightSamples;
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
 		m_apCharacters[i] = nullptr;
@@ -858,6 +1270,8 @@ void CGameWorld::CopyWorldIsolated(const CGameWorld *pFrom)
 
 	// delete the previous entities
 	Clear();
+	m_vMapTimeline = pSource->m_vMapTimeline;
+	m_vLightSamples = pSource->m_vLightSamples;
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
 		m_apCharacters[i] = nullptr;
@@ -970,6 +1384,8 @@ bool CGameWorld::RestoreWorldForSimulation(const CGameWorld &From)
 	m_Core.m_pPrng = From.m_Core.m_pPrng ? &Data.m_Prng : nullptr;
 	m_GameTick = From.m_GameTick;
 	m_WorldConfig = From.m_WorldConfig;
+	m_vMapTimeline = From.m_vMapTimeline;
+	m_vLightSamples = From.m_vLightSamples;
 	m_Teams = From.m_Teams;
 	m_Core.m_vSwitchers = From.m_Core.m_vSwitchers;
 	m_PredictedEvents = From.m_PredictedEvents;
@@ -1109,6 +1525,8 @@ bool CGameWorld::CopyWorldForSimulation(const CGameWorld &From, bool ForSnapshot
 	m_Core.m_pPrng = From.m_Core.m_pPrng ? &m_pSimulationData->m_Prng : nullptr;
 	m_GameTick = From.m_GameTick;
 	m_WorldConfig = From.m_WorldConfig;
+	m_vMapTimeline = From.m_vMapTimeline;
+	m_vLightSamples = From.m_vLightSamples;
 	m_Teams = From.m_Teams;
 	m_Core.m_vSwitchers = From.m_Core.m_vSwitchers;
 	m_PredictedEvents = From.m_PredictedEvents;
@@ -1173,6 +1591,7 @@ bool CGameWorld::CopyWorldForSimulation(const CGameWorld &From, bool ForSnapshot
 size_t CGameWorld::SimulationMemoryUsage(bool IncludeShared) const
 {
 	size_t Bytes = sizeof(*this) + m_Core.m_vSwitchers.capacity() * sizeof(SSwitchers) + m_PredictedEvents.capacity() * sizeof(CPredictedEvent);
+	Bytes += m_vMapTimeline.capacity() * sizeof(SMapMotion) + m_vLightSamples.capacity() * sizeof(SLightSample);
 	if(m_pSimulationData)
 	{
 		Bytes += sizeof(*m_pSimulationData) + m_pSimulationData->m_Collision.SimulationMemoryUsage(IncludeShared) - sizeof(CCollision);
@@ -1300,6 +1719,8 @@ void CGameWorld::OnModified() const
 
 void CGameWorld::Clear()
 {
+	m_vMapTimeline.clear();
+	m_vLightSamples.clear();
 	// delete all entities
 	for(auto &pFirstEntityType : m_apFirstEntityTypes)
 		while(pFirstEntityType)

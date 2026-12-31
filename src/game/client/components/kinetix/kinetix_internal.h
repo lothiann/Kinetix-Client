@@ -89,6 +89,7 @@ struct PfChunkResult
         std::vector<CBotNet::PfAState> states;
         std::vector<int> freezes;
         std::vector<int> hookTicks;
+        std::shared_ptr<const std::vector<SMapMotion>> pMapTimeline;
 };
 
 // =========================================================
@@ -391,9 +392,80 @@ static inline bool PfCheckFreeze(CGameWorld *pWorld, CCharacter *pBot, vec2 prev
         return foundFreeze;
 }
 
-static inline bool PfLineTouchesForbidden(const unsigned char *pForbiddenGrid, int GridW, int GridH, vec2 From, vec2 To)
+static inline void PfCaptureOutsideTiles(CBotNet::PfAStarRunContext &Run, const std::vector<vec2> &vForbidden, const std::vector<vec2> &vFinish)
 {
-        if(!pForbiddenGrid)
+	auto Capture = [&](const std::vector<vec2> &vTiles, std::vector<vec2> &vOutside) {
+		vOutside.clear();
+		for(vec2 Center : vTiles)
+			if(Center.x < 0 || Center.y < 0 || Center.x >= Run.MapWidth * 32.f || Center.y >= Run.MapHeight * 32.f)
+				vOutside.push_back(Center);
+	};
+	Capture(vForbidden, Run.vOutsideForbidden);
+	Capture(vFinish, Run.vOutsideFinish);
+}
+
+// Keep the physical map and its indices unchanged. Extend only the search field
+// towards the actual root, goal and paint, leaving room to go around a mark.
+struct SPfSearchGrid
+{
+	int m_Width, m_Height;
+	vec2 m_Origin{0, 0};
+	const int m_MapWidth, m_MapHeight;
+
+	SPfSearchGrid(const CCollision &Collision, const CBotNet::PfAStarRunContext &Run) :
+		m_Width(Collision.GetWidth()), m_Height(Collision.GetHeight()), m_MapWidth(m_Width), m_MapHeight(m_Height)
+	{
+		int Left = 0, Top = 0;
+		auto Include = [](float Coord, int Size, int &Low, int &High) {
+			if(!std::isfinite(Coord))
+				return;
+			const int Tile = (int)std::floor(std::clamp(Coord / 32.f, -201.f, Size + 200.f));
+			if(Tile < 0)
+				Low = std::min(Low, std::max(-201, Tile - 2));
+			else if(Tile >= Size)
+				High = std::max(High, std::min(Size + 201, Tile + 3));
+		};
+		auto Extend = [&](vec2 Pos) {
+			Include(Pos.x, m_MapWidth, Left, m_Width);
+			Include(Pos.y, m_MapHeight, Top, m_Height);
+		};
+		Extend(Run.RootCore.Pos);
+		if(Run.TargetValid)
+			Extend(Run.TargetPoint);
+		else if(Run.pCustomFinishGrid)
+			for(vec2 Pos : Run.vOutsideFinish)
+				Extend(Pos);
+		for(vec2 Pos : Run.vOutsideForbidden)
+			Extend(Pos);
+		m_Origin = vec2(Left * 32, Top * 32);
+		m_Width -= Left;
+		m_Height -= Top;
+	}
+
+	vec2 Center(int Index) const { return m_Origin + vec2((Index % m_Width) * 32 + 16, (Index / m_Width) * 32 + 16); }
+	int Cell(vec2 Pos) const
+	{
+		Pos -= m_Origin;
+		return std::clamp(int(Pos.x / 32), 0, m_Width - 1) + m_Width * std::clamp(int(Pos.y / 32), 0, m_Height - 1);
+	}
+	bool Extended() const { return m_Width != m_MapWidth || m_Height != m_MapHeight; }
+	int Physical(const CCollision &Collision, int Index) const { return Extended() ? Collision.GetPureMapIndex(Center(Index)) : Index; }
+
+	std::vector<unsigned char> Mask(const unsigned char *pMap, const std::vector<vec2> &vOutside) const
+	{
+		std::vector<unsigned char> vMask((size_t)m_Width * m_Height);
+		if(pMap)
+			for(int Row = 0; Row < m_MapHeight; ++Row)
+				std::copy_n(pMap + Row * m_MapWidth, m_MapWidth, vMask.data() + Cell(vec2(0, Row * 32)));
+		for(vec2 Pos : vOutside)
+			vMask[Cell(Pos)] = 1;
+		return vMask;
+	}
+};
+
+static inline bool PfLineTouchesForbidden(const unsigned char *pForbiddenGrid, int GridW, int GridH, vec2 From, vec2 To, const std::vector<vec2> *pOutside = nullptr)
+{
+        if(!pForbiddenGrid && (!pOutside || pOutside->empty()))
                 return false;
         vec2 Delta = To - From;
         float Len = length(Delta);
@@ -405,8 +477,12 @@ static inline bool PfLineTouchesForbidden(const unsigned char *pForbiddenGrid, i
                 int tx = (int)floorf(p.x / 32.0f);
                 int ty = (int)floorf(p.y / 32.0f);
                 if(tx < 0 || ty < 0 || tx >= GridW || ty >= GridH)
+                {
+                        if(pOutside && std::find(pOutside->begin(), pOutside->end(), vec2(tx * 32 + 16, ty * 32 + 16)) != pOutside->end())
+                                return true;
                         continue;
-                if(pForbiddenGrid[ty * GridW + tx])
+                }
+                if(pForbiddenGrid && pForbiddenGrid[ty * GridW + tx])
                         return true;
         }
         return false;
