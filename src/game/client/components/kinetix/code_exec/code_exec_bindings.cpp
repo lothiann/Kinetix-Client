@@ -80,6 +80,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <base/windows.h>
 #include <windows.h>
 #else
 #include <sys/wait.h>
@@ -147,10 +148,10 @@ static std::string ExecShellCommandLine(const std::string &Cmd)
         const int Shell = g_Config.m_KxExecShell;
         const char *pExe = CCodeExec::ShellPath(Shell);
         if(Shell == CCodeExec::SHELL_POWERSHELL)
-                return std::string((pExe && pExe[0]) ? pExe : "powershell.exe") + " -NoProfile -Command \"" + Cmd + "\"";
+                return std::string("\"") + (pExe[0] ? pExe : "powershell.exe") + "\" -NoProfile -Command \"" + Cmd + "\"";
         if(Shell == CCodeExec::SHELL_CMD || !CCodeExec::ShellAvailable(Shell))
                 return "cmd.exe /c " + Cmd;
-        return std::string((pExe && pExe[0]) ? pExe : "bash.exe") + " -c \"" + Cmd + "\"";
+        return std::string("\"") + (pExe[0] ? pExe : "bash.exe") + "\" -c \"" + Cmd + "\"";
 #else
         return Cmd;
 #endif
@@ -1848,6 +1849,9 @@ void CCodeExec::RegisterRawAPI()
         };
         auto RunCommandNoWindow = [](const std::string &Cmd, std::string *pOut) -> int {
 #if defined(CONF_FAMILY_WINDOWS)
+                if(Cmd.find('\0') != std::string::npos || !str_utf8_check(Cmd.c_str()))
+                        return -1;
+                std::wstring MutableCmd = windows_utf8_to_wide(Cmd.c_str());
                 SECURITY_ATTRIBUTES sa;
                 sa.nLength = sizeof(sa);
                 sa.bInheritHandle = TRUE;
@@ -1864,7 +1868,7 @@ void CCodeExec::RegisterRawAPI()
                                 break;
                         SetHandleInformation(ReadPipe, HANDLE_FLAG_INHERIT, 0);
                         NullIn = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-                        STARTUPINFOA si;
+                        STARTUPINFOW si;
                         mem_zero(&si, sizeof(si));
                         si.cb = sizeof(si);
                         si.dwFlags = STARTF_USESTDHANDLES;
@@ -1873,8 +1877,7 @@ void CCodeExec::RegisterRawAPI()
                         si.hStdError = WritePipe;
                         PROCESS_INFORMATION pi;
                         mem_zero(&pi, sizeof(pi));
-                        std::string MutableCmd = Cmd; // CreateProcessA may modify the buffer
-                        if(!CreateProcessA(nullptr, MutableCmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+                        if(!CreateProcessW(nullptr, MutableCmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
                                 break;
                         Process = pi.hProcess;
                         ThreadHandle = pi.hThread;

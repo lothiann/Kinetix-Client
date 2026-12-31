@@ -211,6 +211,9 @@ public:
                 NUM_SHELLS,
         };
         static void DetectShells();
+#if defined(CONF_FAMILY_WINDOWS)
+        static std::vector<std::string> WindowsPathDirectories();
+#endif
         static bool ShellAvailable(int Id) { return Id >= 0 && Id < NUM_SHELLS && s_aShellFound[Id]; }
         static const char *ShellPath(int Id) { return (Id >= 0 && Id < NUM_SHELLS) ? s_aaShellPaths[Id] : ""; }
 

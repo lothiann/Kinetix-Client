@@ -56,6 +56,8 @@
 #include <base/io.h>
 
 #if defined(CONF_FAMILY_WINDOWS)
+#include <base/windows.h>
+#include <cwchar>
 #include <windows.h>
 #endif
 #include <base/time.h>
@@ -394,24 +396,40 @@ static bool ExecFileExists(const char *pPath)
         return pPath[0] && fs_is_file(pPath);
 }
 
+std::vector<std::string> CCodeExec::WindowsPathDirectories()
+{
+        // The ANSI environment uses the system code page, not the UTF-8 expected by fs_is_file.
+        const DWORD Size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if(Size == 0)
+                return {};
+        std::wstring Path(Size, L'\0');
+        const DWORD Length = GetEnvironmentVariableW(L"PATH", Path.data(), Size);
+        if(Length == 0 || Length >= Size)
+                return {};
+
+        std::vector<std::string> vDirectories;
+        wchar_t *pCtx = nullptr;
+        for(wchar_t *pDir = wcstok_s(Path.data(), L";", &pCtx); pDir; pDir = wcstok_s(nullptr, L";", &pCtx))
+        {
+                if(auto Dir = windows_wide_to_utf8(pDir))
+                        vDirectories.push_back(std::move(*Dir));
+        }
+        return vDirectories;
+}
+
 // Scans %PATH% for pExe; skips Windows system dirs so WSL's bash.exe is not
 // mistaken for Git Bash / MSYS.
-static bool ExecPathFind(const char *pExe, char *pOut, int OutSize)
+static bool ExecPathFind(const char *pExe, char *pOut, size_t OutSize)
 {
-        static char aPath[32768];
-        if(!GetEnvironmentVariableA("PATH", aPath, sizeof(aPath)) || !aPath[0])
-                return false;
-        char *pCtx = nullptr;
-        for(char *pTok = strtok_s(aPath, ";", &pCtx); pTok; pTok = strtok_s(nullptr, ";", &pCtx))
+        for(const auto &Dir : CCodeExec::WindowsPathDirectories())
         {
-                if((strstr(pTok, "System32") || strstr(pTok, "WindowsApps")) &&
+                if((Dir.find("System32") != std::string::npos || Dir.find("WindowsApps") != std::string::npos) &&
                         (str_comp(pExe, "bash.exe") == 0 || str_comp(pExe, "sh.exe") == 0))
                         continue;
-                char aCand[512];
-                str_format(aCand, sizeof(aCand), "%s\\%s", pTok, pExe);
-                if(ExecFileExists(aCand))
+                const std::string Candidate = Dir + "\\" + pExe;
+                if(Candidate.size() < OutSize && ExecFileExists(Candidate.c_str()))
                 {
-                        str_copy(pOut, aCand, OutSize);
+                        str_copy(pOut, Candidate.c_str(), OutSize);
                         return true;
                 }
         }

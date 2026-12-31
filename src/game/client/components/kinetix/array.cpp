@@ -3741,14 +3741,17 @@ static bool AgentShellInPath(const char *pExe)
 {
 	if(!pExe || !pExe[0])
 		return false;
+#if defined(CONF_FAMILY_WINDOWS)
+	for(const auto &Dir : CCodeExec::WindowsPathDirectories())
+	{
+		if(fs_is_file((Dir + "\\" + pExe).c_str()))
+			return true;
+	}
+#else
 	const char *pPath = getenv("PATH");
 	if(!pPath)
 		return false;
-#ifdef CONF_FAMILY_WINDOWS
-	const char Sep = ';';
-#else
 	const char Sep = ':';
-#endif
 	const char *p = pPath;
 	while(*p)
 	{
@@ -3766,6 +3769,7 @@ static bool AgentShellInPath(const char *pExe)
 			break;
 		p = pEnd + 1;
 	}
+#endif
 	return false;
 }
 
